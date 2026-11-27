@@ -105,13 +105,46 @@ impl Default for TelemetrySnapshot {
 }
 
 impl TelemetrySnapshot {
+    /// Load-weighted dominant surface across all grounded corners so an unloaded inside
+    /// corner during hard cornering doesn't flicker the HUD badge or BT fallback.
+    pub fn dominant_surface(&self) -> SurfaceType {
+        let mut weights = [0.0f32; 4];
+        for i in 0..4 {
+            if self.wheel_airborne[i] {
+                continue;
+            }
+            let w = self.susp_deflection_norm[i].max(0.05);
+            let idx = match self.surface[i] {
+                SurfaceType::Tarmac => 0,
+                SurfaceType::Gravel => 1,
+                SurfaceType::Snow => 2,
+                SurfaceType::DirtGrass => 3,
+            };
+            weights[idx] += w;
+        }
+        let best = weights
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        if weights[best] <= 0.0 {
+            return self.surface[FL];
+        }
+        [
+            SurfaceType::Tarmac,
+            SurfaceType::Gravel,
+            SurfaceType::Snow,
+            SurfaceType::DirtGrass,
+        ][best]
+    }
+
     /// Dominant surface badge for the HUD (shows `"AIRBORNE"` when all 4 corners are in full droop).
     pub fn hud_surface_badge(&self) -> &'static str {
         if self.wheel_airborne.iter().all(|&a| a) {
             return "AIRBORNE";
         }
-        // Prefer front-left surface or majority surface.
-        self.surface[FL].badge()
+        self.dominant_surface().badge()
     }
 
     pub fn is_all_airborne(&self) -> bool {

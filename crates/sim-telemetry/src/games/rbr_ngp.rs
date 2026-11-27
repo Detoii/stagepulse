@@ -860,8 +860,8 @@ mod tests {
             let mut bottom_out_hits = 0usize;
             for f in &frames {
                 if let Some(s) = st.update(&f.payload) {
-                    if s.ground_speed_kmh > 35.0 && !s.wheel_airborne[0] {
-                        let idx = match s.surface[0] {
+                    if s.ground_speed_kmh > 35.0 && !s.is_all_airborne() {
+                        let idx = match s.dominant_surface() {
                             SurfaceType::Tarmac => 0,
                             SurfaceType::Gravel => 1,
                             SurfaceType::Snow => 2,

@@ -34,7 +34,10 @@ pub fn compute_bt_rumble(telem: &TelemetrySnapshot, cfg: &HapticConfig) -> (u8, 
         .fold(0.0f32, f32::max)
         * cfg.suspension_gain;
 
-    let gravel_bed = if matches!(telem.surface[0], SurfaceType::Gravel | SurfaceType::DirtGrass) {
+    let gravel_bed = if matches!(
+        telem.dominant_surface(),
+        SurfaceType::Gravel | SurfaceType::DirtGrass
+    ) {
         let spd = (telem.ground_speed_kmh / cfg.speed_ref_kmh.max(1.0)).clamp(0.0, 1.0);
         0.14 * spd * cfg.surface_gain * (1.0 - cfg.surface_duck_amount * front_slip.max(rear_slip))
     } else {
@@ -114,8 +117,10 @@ pub fn compute_dsx_haptic_preset(
     }
 
     // 3. Subtle gravel/dirt ambient bed
-    if matches!(telem.surface[0], SurfaceType::Gravel | SurfaceType::DirtGrass)
-        && telem.ground_speed_kmh > 10.0
+    if matches!(
+        telem.dominant_surface(),
+        SurfaceType::Gravel | SurfaceType::DirtGrass
+    ) && telem.ground_speed_kmh > 10.0
         && cfg.surface_gain > 0.05
     {
         let spd = (telem.ground_speed_kmh / cfg.speed_ref_kmh.max(1.0)).clamp(0.0, 1.0);

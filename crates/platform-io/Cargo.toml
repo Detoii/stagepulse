@@ -1,0 +1,25 @@
+[package]
+name = "platform-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+dualsense-proto.workspace = true
+dsx-bridge.workspace = true
+haptics-dsp.workspace = true
+sim-telemetry.workspace = true
+triple_buffer.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+hidapi = { workspace = true, features = ["linux-static-hidraw"] }
+pipewire = "0.10"
+libspa-sys = "0.10"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+cpal = { workspace = true }
+hidapi = { workspace = true }

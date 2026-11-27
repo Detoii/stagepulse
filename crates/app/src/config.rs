@@ -1,0 +1,64 @@
+//! Persistent TOML configuration stored in standard OS config directories.
+
+use directories::ProjectDirs;
+use haptics_dsp::HapticConfig;
+use platform_io::ControllerConfig;
+use serde::{Deserialize, Serialize};
+use sim_telemetry::DEFAULT_RBR_PORT;
+use std::path::PathBuf;
+use telemetry_ui::HudConfig;
+use tracing::warn;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub haptics: HapticConfig,
+    pub controller: ControllerConfig,
+    pub hud: HudConfig,
+    pub preferred_audio_device: String,
+    pub rbr_udp_port: u16,
+    pub udp_relay_csv: String,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            haptics: HapticConfig::default(),
+            controller: ControllerConfig::default(),
+            hud: HudConfig::default(),
+            preferred_audio_device: String::new(),
+            rbr_udp_port: DEFAULT_RBR_PORT,
+            udp_relay_csv: String::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn config_path() -> Option<PathBuf> {
+        ProjectDirs::from("io", "Detoii", "StagePulse")
+            .map(|d| d.config_dir().join("config.toml"))
+    }
+
+    pub fn load() -> Self {
+        let Some(path) = Self::config_path() else {
+            return Self::default();
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(txt) => toml::from_str(&txt).unwrap_or_else(|e| {
+                warn!("Failed to parse {}: {e}; using defaults", path.display());
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) -> Result<PathBuf, String> {
+        let path = Self::config_path().ok_or_else(|| "Unable to determine config dir".to_string())?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let body = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(&path, body).map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+}

@@ -1,0 +1,8 @@
+# StagePulse udev rules — grants non-root user-session access (uaccess) to
+# Sony DualSense (054c:0ce6) and DualSense Edge (054c:0df2) hidraw devices.
+# Install:
+#   sudo cp packaging/70-stagepulse-dualsense.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+
+KERNEL=="hidraw*", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0ce6", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0df2", TAG+="uaccess"

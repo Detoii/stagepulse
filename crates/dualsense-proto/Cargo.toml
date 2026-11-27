@@ -1,0 +1,10 @@
+[package]
+name = "dualsense-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+crc32fast.workspace = true
+serde.workspace = true

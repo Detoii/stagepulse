@@ -1,0 +1,11 @@
+[package]
+name = "haptics-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+dsx-bridge.workspace = true
+serde.workspace = true
+sim-telemetry.workspace = true

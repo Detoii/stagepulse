@@ -1,0 +1,15 @@
+[package]
+name = "telemetry-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+dualsense-proto.workspace = true
+egui.workspace = true
+egui_plot.workspace = true
+haptics-dsp.workspace = true
+platform-io.workspace = true
+serde.workspace = true
+sim-telemetry.workspace = true

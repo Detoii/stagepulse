@@ -1,0 +1,34 @@
+[package]
+name = "stagepulse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "stagepulse"
+path = "src/main.rs"
+
+[dependencies]
+crossbeam-channel.workspace = true
+directories.workspace = true
+dualsense-proto.workspace = true
+dsx-bridge.workspace = true
+eframe.workspace = true
+egui.workspace = true
+haptics-dsp.workspace = true
+platform-io.workspace = true
+serde.workspace = true
+sim-telemetry.workspace = true
+telemetry-ui.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+triple_buffer.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+egui-wgpu.workspace = true
+raw-window-handle = "0.6"
+smithay-client-toolkit = "0.20"
+wayland-client = "0.31"
+wgpu.workspace = true

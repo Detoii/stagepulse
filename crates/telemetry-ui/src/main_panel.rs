@@ -26,6 +26,7 @@ pub enum MainTab {
 pub enum AppAction {
     Bench(BenchControl),
     SelectGameSource(GameId),
+    SetStageSurface(SurfaceType),
     ReconnectAudio(Option<String>),
     RefreshAudioDevices,
     StartImuSweep,
@@ -209,10 +210,19 @@ fn draw_live_telemetry_tab(
             }
         }
         ui.separator();
+        ui.label("Stage Surface:");
+        for s in [SurfaceType::Tarmac, SurfaceType::Gravel, SurfaceType::Snow] {
+            if ui
+                .selectable_label(view.hud_snap.telem.surface[0] == s, s.badge())
+                .clicked()
+            {
+                actions.push(AppAction::SetStageSurface(s));
+            }
+        }
+        ui.separator();
         ui.label(format!(
-            "Ground Speed: {:.1} km/h · Surface: {}",
-            view.hud_snap.telem.ground_speed_kmh,
-            view.hud_snap.telem.hud_surface_badge()
+            "Ground Speed: {:.1} km/h",
+            view.hud_snap.telem.ground_speed_kmh
         ));
     });
 

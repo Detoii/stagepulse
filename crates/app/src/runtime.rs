@@ -21,6 +21,7 @@ use tracing::{info, warn};
 
 pub enum RuntimeCommand {
     SetSource(GameId),
+    SetStageSurface(sim_telemetry::SurfaceType),
     Bench(BenchControl),
     UpdateHapticConfig(HapticConfig),
     UpdateControllerConfig(ControllerConfig),
@@ -175,6 +176,12 @@ fn run_engine_loop(
                 }
                 RuntimeCommand::SetSource(src) => {
                     active_source = src;
+                }
+                RuntimeCommand::SetStageSurface(surface) => {
+                    bench.apply_control(BenchControl::SetSurface(surface));
+                    if let Some(rx) = rbr_udp.as_mut() {
+                        rx.set_stage_surface(surface);
+                    }
                 }
                 RuntimeCommand::Bench(c) => {
                     bench.apply_control(c);

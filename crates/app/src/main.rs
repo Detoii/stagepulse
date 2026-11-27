@@ -173,6 +173,12 @@ impl eframe::App for StagePulseApp {
                 AppAction::SelectGameSource(g) => {
                     let _ = self.runtime.cmd_tx.try_send(RuntimeCommand::SetSource(g));
                 }
+                AppAction::SetStageSurface(s) => {
+                    let _ = self
+                        .runtime
+                        .cmd_tx
+                        .try_send(RuntimeCommand::SetStageSurface(s));
+                }
                 AppAction::ReconnectAudio(pref) => {
                     let _ = self
                         .runtime

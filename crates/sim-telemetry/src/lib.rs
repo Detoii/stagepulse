@@ -13,6 +13,9 @@ pub use bench::{
     BENCH_PATTERNS, BenchControl, BenchPattern, BenchScenario, BenchState, QuickPulseTarget,
     SlipPolarity, SyntheticBenchSource, eval_stepped_sine,
 };
-pub use games::rbr_ngp::{DEFAULT_RBR_PORT, NGP_PACKET_SIZE, RbrNgpReceiver, parse_rbr_ngp_packet};
+pub use games::rbr_ngp::{
+    DEFAULT_RBR_PORT, NGP_PACKET_SIZE, NgpTelemetryState, RawTelemetryData, RbrNgpReceiver,
+    decode_raw_ngp, parse_rbr_ngp_packet,
+};
 pub use recorder::{SimRecReader, SimRecWriter};
 pub use snapshot::{GameId, SurfaceType, TelemetrySnapshot};

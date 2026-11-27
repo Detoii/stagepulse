@@ -253,6 +253,7 @@ impl NgpTelemetryState {
             self.last_race_time = race_time;
         }
 
+        let steering = sanitize(raw.control.steering).clamp(-1.0, 1.0);
         let throttle = sanitize(raw.control.throttle).clamp(0.0, 1.0);
         let brake = sanitize(raw.control.brake).clamp(0.0, 1.0);
         let handbrake = sanitize(raw.control.handbrake).clamp(0.0, 1.0);
@@ -433,18 +434,24 @@ impl NgpTelemetryState {
                             w.last_seg = Some(cur_seg);
                             w.last_seg_change_time = race_time;
 
-                            // Auto-calibrate tire segment arc length during clean rolling
+                            // Auto-calibrate tire segment arc length strictly during straight,
+                            // low-G coasting so gravel power slip or inside/outside cornering
+                            // never biases tire circumference.
                             let clean_rolling = !airborne
-                                && ground_speed_mps > 8.0
-                                && throttle < 0.25
-                                && brake < 0.05
-                                && handbrake < 0.05
-                                && drift_ratio < 0.10
+                                && strut_f < -500.0
+                                && ground_speed_mps > 10.0
+                                && steering.abs() < 0.10
+                                && ax_g.abs() < 0.22
+                                && ay_g.abs() < 0.22
+                                && throttle < 0.15
+                                && brake < 0.02
+                                && handbrake < 0.02
+                                && drift_ratio < 0.08
                                 && seg_steps == 1;
                             if clean_rolling {
                                 let measured_seg_len = ground_speed_mps * seg_dt;
-                                if (0.17..=0.35).contains(&measured_seg_len) {
-                                    w.seg_length_m += 0.04 * (measured_seg_len - w.seg_length_m);
+                                if (0.20..=0.28).contains(&measured_seg_len) {
+                                    w.seg_length_m += 0.02 * (measured_seg_len - w.seg_length_m);
                                 }
                             }
 
@@ -495,6 +502,15 @@ impl NgpTelemetryState {
             w.smooth_slip_pct += slip_alpha * (raw_slip - w.smooth_slip_pct);
             slip_pct[i] = w.smooth_slip_pct.clamp(-100.0, 100.0);
         }
+
+        // Left & right tires on the same axle share identical nominal circumference;
+        // averaging keeps L/R wheel-speed calibration symmetric across corners.
+        let front_seg = 0.5 * (self.wheels[0].seg_length_m + self.wheels[1].seg_length_m);
+        self.wheels[0].seg_length_m = front_seg;
+        self.wheels[1].seg_length_m = front_seg;
+        let rear_seg = 0.5 * (self.wheels[2].seg_length_m + self.wheels[3].seg_length_m);
+        self.wheels[2].seg_length_m = rear_seg;
+        self.wheels[3].seg_length_m = rear_seg;
 
         Some(TelemetrySnapshot {
             game_id: GameId::RbrNgp,
@@ -824,6 +840,10 @@ mod tests {
             ),
             (
                 "recordings/rbr_stage33_car6_20261128_011805.simrec",
+                SurfaceType::Gravel,
+            ),
+            (
+                "recordings/rbr_stage34_car6_20261128_013128.simrec",
                 SurfaceType::Gravel,
             ),
         ];

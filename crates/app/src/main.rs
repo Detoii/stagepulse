@@ -312,8 +312,17 @@ fn run_self_check() {
         Err(e) => println!("DSX.Mod.v1 status      : not connected ({e})"),
     }
 
-    // 2. Native PipeWire / WASAPI 4-ch sink discovery
+    // 2. Native PipeWire / WASAPI 4-ch sink discovery & DSX audio loopback check
     let devs = platform_io::AudioEngine::enumerate_devices();
+    let dsx_loopback = platform_io::AudioEngine::detect_dsx_audio_loopback();
+    println!(
+        "DSX audio loopback     : {}",
+        if dsx_loopback {
+            "ACTIVE (WARNING: DSX Audio-to-Haptics is mixing desktop audio into DualSense haptics)"
+        } else {
+            "inactive"
+        }
+    );
     println!("Audio output sinks     : {} found", devs.len());
     for d in &devs {
         if d.is_likely_dualsense || d.supports_4ch_48k {

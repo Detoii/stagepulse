@@ -36,6 +36,9 @@ pub struct AudioHealth {
     pub channels: u16,
     pub format_label: String,
     pub diagnostic_hint: Option<String>,
+    /// True on Linux when `DSX_Persistent` has an active `Stream/Input/Audio` loopback capture node
+    /// (DSX Audio-to-Haptics mixing desktop audio into the DualSense haptic channels).
+    pub dsx_audio_loopback_active: bool,
 }
 
 /// Wait-free atomic peak meters updated from the real-time audio callback.
@@ -92,25 +95,35 @@ mod backend {
     }
 
     pub fn enumerate_devices() -> Vec<AudioDeviceInfo> {
+        scan_pipewire_graph().0
+    }
+
+    pub fn detect_dsx_audio_loopback() -> bool {
+        scan_pipewire_graph().1
+    }
+
+    fn scan_pipewire_graph() -> (Vec<AudioDeviceInfo>, bool) {
         pw::init();
         let Ok(mainloop) = pw::main_loop::MainLoopRc::new(None) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let Ok(context) = pw::context::ContextRc::new(&mainloop, None) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let Ok(core) = context.connect_rc(None) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let Ok(registry) = core.get_registry_rc() else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
 
         let found: Rc<RefCell<Vec<AudioDeviceInfo>>> = Rc::new(RefCell::new(Vec::new()));
+        let dsx_loopback: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
         // Keep bound PipeWire node proxies & listeners alive until the sync roundtrip completes.
         let bound_nodes: Rc<RefCell<Vec<(pw::node::Node, pw::node::NodeListener)>>> =
             Rc::new(RefCell::new(Vec::new()));
         let found_cb = Rc::clone(&found);
+        let loopback_cb = Rc::clone(&dsx_loopback);
         let bound_cb = Rc::clone(&bound_nodes);
         let reg_clone = registry.clone();
         let core_clone = core.clone();
@@ -127,7 +140,20 @@ mod backend {
                 let Some(props) = global.props else {
                     return;
                 };
-                if props.get("media.class") != Some("Audio/Sink") {
+                let media_class = props.get("media.class");
+                if media_class == Some("Stream/Input/Audio") {
+                    let is_dsx = props
+                        .get("node.name")
+                        .is_some_and(|n| n.to_ascii_lowercase().contains("dsx"))
+                        || props
+                            .get("application.name")
+                            .is_some_and(|n| n.to_ascii_lowercase().contains("dsx"));
+                    if is_dsx {
+                        *loopback_cb.borrow_mut() = true;
+                    }
+                    return;
+                }
+                if media_class != Some("Audio/Sink") {
                     return;
                 }
                 let Ok(node) = reg_clone.bind::<pw::node::Node, _>(global) else {
@@ -204,7 +230,9 @@ mod backend {
 
         mainloop.run();
         drop(bound_nodes);
-        found.borrow().clone()
+        let list = found.borrow().clone();
+        let has_loopback = *dsx_loopback.borrow();
+        (list, has_loopback)
     }
 
     pub fn start_stream(
@@ -213,7 +241,7 @@ mod backend {
         cfg_rx: triple_buffer::Output<HapticConfig>,
         meters: Arc<AudioMetersAtomic>,
     ) -> Result<(AudioStreamHandle, AudioHealth), AudioError> {
-        let devices = enumerate_devices();
+        let (devices, dsx_audio_loopback_active) = scan_pipewire_graph();
         let mut found_non_4ch: Option<String> = None;
         let mut chosen: Option<AudioDeviceInfo> = None;
 
@@ -276,6 +304,7 @@ mod backend {
                 channels: 4,
                 format_label: "PipeWire F32LE [FL,FR,RL,RR]".to_string(),
                 diagnostic_hint: None,
+                dsx_audio_loopback_active,
             },
         ))
     }
@@ -419,6 +448,10 @@ mod backend {
 
     pub struct AudioStreamHandle {
         _stream: Stream,
+    }
+
+    pub fn detect_dsx_audio_loopback() -> bool {
+        false
     }
 
     pub fn enumerate_devices() -> Vec<AudioDeviceInfo> {
@@ -570,6 +603,7 @@ mod backend {
                 channels,
                 format_label: format!("WASAPI {sample_format:?}"),
                 diagnostic_hint: None,
+                dsx_audio_loopback_active: false,
             },
         ))
     }
@@ -619,6 +653,14 @@ impl AudioEngine {
         backend::enumerate_devices()
     }
 
+    pub fn detect_dsx_audio_loopback() -> bool {
+        backend::detect_dsx_audio_loopback()
+    }
+
+    pub fn refresh_loopback_status(&mut self) {
+        self.health.dsx_audio_loopback_active = backend::detect_dsx_audio_loopback();
+    }
+
     pub fn stop(&mut self) {
         self.stream = None;
         self.health.connected = false;
@@ -642,6 +684,7 @@ impl AudioEngine {
                 self.health = AudioHealth {
                     connected: false,
                     diagnostic_hint: Some(err.to_string()),
+                    dsx_audio_loopback_active: backend::detect_dsx_audio_loopback(),
                     ..Default::default()
                 };
                 Err(err)

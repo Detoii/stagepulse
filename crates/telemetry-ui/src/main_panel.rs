@@ -694,6 +694,19 @@ fn draw_diagnostics_tab(
                     view.audio_health.format_label
                 ));
             }
+            if view.audio_health.dsx_audio_loopback_active {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 32))
+                    .stroke(egui::Stroke::new(1.0, Color32::from_rgb(245, 158, 11)))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.colored_label(
+                            Color32::from_rgb(253, 224, 71),
+                            "Warning: DSX Audio-to-Haptics loopback (DSX_Persistent input stream) is active — desktop audio (music/browser) is mixing into DualSense haptics. Disable Audio-to-Haptics in your DSX profile for clean StagePulse feedback.",
+                        );
+                    });
+            }
             if let Some(hint) = &view.audio_health.diagnostic_hint {
                 ui.colored_label(Color32::from_rgb(251, 191, 36), hint);
             }

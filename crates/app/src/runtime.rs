@@ -195,6 +195,7 @@ fn run_engine_loop(
                 }
                 RuntimeCommand::RefreshAudioDevices => {
                     audio_devices = AudioEngine::enumerate_devices();
+                    audio_engine.refresh_loopback_status();
                 }
                 RuntimeCommand::StartSweep => {
                     sweep.start();
@@ -228,15 +229,19 @@ fn run_engine_loop(
             break;
         }
 
-        // Periodic hotplug retry for 4-ch audio if disconnected
-        if !audio_engine.health.connected && last_audio_retry.elapsed() >= Duration::from_secs(4) {
+        // Periodic hotplug retry for 4-ch audio & DSX loopback health poll every 4 s
+        if last_audio_retry.elapsed() >= Duration::from_secs(4) {
             last_audio_retry = Instant::now();
-            let (t_tx, t_rx) = triple_buffer::triple_buffer(&TelemetrySnapshot::default());
-            let (c_tx, c_rx) = triple_buffer::triple_buffer(&haptic_cfg);
-            if audio_engine.start(None, t_rx, c_rx).is_ok() {
-                dsp_telem_tx = t_tx;
-                dsp_cfg_tx = c_tx;
-                audio_devices = AudioEngine::enumerate_devices();
+            if !audio_engine.health.connected {
+                let (t_tx, t_rx) = triple_buffer::triple_buffer(&TelemetrySnapshot::default());
+                let (c_tx, c_rx) = triple_buffer::triple_buffer(&haptic_cfg);
+                if audio_engine.start(None, t_rx, c_rx).is_ok() {
+                    dsp_telem_tx = t_tx;
+                    dsp_cfg_tx = c_tx;
+                    audio_devices = AudioEngine::enumerate_devices();
+                }
+            } else {
+                audio_engine.refresh_loopback_status();
             }
         }
 

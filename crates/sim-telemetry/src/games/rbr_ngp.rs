@@ -297,6 +297,39 @@ impl NgpTelemetryState {
         let mut surface_roughness = [0.0f32; 4];
 
         let raw_susps = raw.car.suspensions;
+
+        // Chassis G-shock impact (NGP `accelerations_` is in G; normal hard driving p99.9 <= 2.7 G,
+        // while real berm/tree/nose/roof impacts spike 12..1894 G even when struts don't bottom out).
+        // Sign conventions verified against real telemetry:
+        // - `surge < 0` = rearward decel -> FRONT impact
+        // - `sway > 0`  = rightward accel -> LEFT-side impact (wall/berm pushes car right)
+        let ax_g = sanitize(raw.car.accelerations.surge);
+        let ay_g = sanitize(raw.car.accelerations.sway);
+        let az_g = sanitize(raw.car.accelerations.heave);
+        let total_g = (ax_g * ax_g + ay_g * ay_g + az_g * az_g).sqrt();
+        let chassis_shock = if !paused && total_g > 7.5 {
+            ((total_g - 7.5) / 28.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let corner_chassis_shock: [f32; 4] = if chassis_shock > 0.0 {
+            let dir_den = total_g.max(1.0);
+            // Left bias when sway > 0, right bias when sway < 0
+            let left_w = (0.75 + 0.25 * (ay_g / dir_den)).clamp(0.45, 1.0);
+            let right_w = (0.75 - 0.25 * (ay_g / dir_den)).clamp(0.45, 1.0);
+            // Front bias when surge < 0, rear bias when surge > 0
+            let front_w = (0.80 - 0.20 * (ax_g / dir_den)).clamp(0.55, 1.0);
+            let rear_w = (0.80 + 0.20 * (ax_g / dir_den)).clamp(0.55, 1.0);
+            [
+                (chassis_shock * left_w * front_w).clamp(0.0, 1.0),
+                (chassis_shock * right_w * front_w).clamp(0.0, 1.0),
+                (chassis_shock * left_w * rear_w).clamp(0.0, 1.0),
+                (chassis_shock * right_w * rear_w).clamp(0.0, 1.0),
+            ]
+        } else {
+            [0.0; 4]
+        };
+
         // Studded snow tires run ~259-280 kPa on ALL 4 corners (even vintage Group B 911 SC RS
         // fronts sit at 259 kPa while rears hit 309 kPa), whereas Tarmac/Gravel `min` across all 4
         // corners stays <= 222 kPa (even when rear-engine 911 rears warm up to 277 kPa on Tarmac).
@@ -348,8 +381,13 @@ impl NgpTelemetryState {
             damper_vel[i] = (-pist_v).clamp(-12.0, 12.0);
             let vel_impact = ((comp_vel - 0.55) / 2.2).clamp(0.0, 1.0);
             let bottom_out = (((-strut_f) - 14_000.0) / 16_000.0).clamp(0.0, 1.0);
-            let inst_impact = vel_impact.max(0.72 * bottom_out + 0.28 * vel_impact).clamp(0.0, 1.0);
-            w.impact_hold = (w.impact_hold * imp_decay).max(inst_impact);
+            let susp_impact = vel_impact.max(0.72 * bottom_out + 0.28 * vel_impact);
+            let inst_impact = susp_impact.max(corner_chassis_shock[i]).clamp(0.0, 1.0);
+            w.impact_hold = if paused {
+                w.impact_hold * 0.85
+            } else {
+                (w.impact_hold * imp_decay).max(inst_impact)
+            };
             impact_intensity[i] = w.impact_hold;
 
             // 720 Hz per-corner road roughness from high-frequency damper jerk |d(pv)/tick|
@@ -783,6 +821,10 @@ mod tests {
             (
                 "recordings/rbr_stage259_car6_20261128_011208.simrec",
                 SurfaceType::Snow,
+            ),
+            (
+                "recordings/rbr_stage33_car6_20261128_011805.simrec",
+                SurfaceType::Gravel,
             ),
         ];
         for (rel, expected) in cases {

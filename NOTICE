@@ -1,0 +1,12 @@
+StagePulse — Cross-Platform DualSense Haptics, Adaptive Triggers & Telemetry HUD
+Copyright (c) 2026 Detoi
+
+Works with DSX.
+This project implements a client for the DSX Mod System protocol (DSX.Mod.v1 and
+Legacy protocol 2 UDP) documented in the DSX repository ("DSX by Paliverse") under
+the Apache License, Version 2.0.
+https://github.com/Paliverse/DSX
+
+"DSX" is the name of Paliverse's controller application. StagePulse is an independent
+open-source project and is not affiliated with, endorsed by, or sponsored by Paliverse
+or Sony Interactive Entertainment.

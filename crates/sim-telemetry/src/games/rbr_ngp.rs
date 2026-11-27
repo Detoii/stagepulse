@@ -297,6 +297,15 @@ impl NgpTelemetryState {
         let mut surface_roughness = [0.0f32; 4];
 
         let raw_susps = raw.car.suspensions;
+        // Studded snow tires run ~280 kPa on ALL 4 corners, whereas rear-engine cars (e.g. 911 SC RS)
+        // can hit ~258 kPa on warm rear tires while fronts stay ~200 kPa. Checking min across all 4
+        // corners prevents rear-engine false positives on tarmac!
+        let min_tire_pressure = raw_susps
+            .iter()
+            .map(|s| sanitize(s.wheel.tire.pressure))
+            .fold(f32::INFINITY, f32::min);
+        let is_studded_snow_tires = min_tire_pressure.is_finite() && min_tire_pressure > 255_000.0;
+
         for i in 0..4 {
             let s = raw_susps[i];
             let w = &mut self.wheels[i];
@@ -305,7 +314,6 @@ impl NgpTelemetryState {
             let strut_f = sanitize(s.strut_force);
             let spring_f = sanitize(s.spring_force);
             let pist_v = sanitize(s.damper.piston_velocity);
-            let tire_pressure = sanitize(s.wheel.tire.pressure);
             let cur_seg = s.wheel.tire.current_segment & 0x07;
 
             // Verified NGP sign convention:
@@ -354,14 +362,15 @@ impl NgpTelemetryState {
             }
             surface_roughness[i] = ((w.pv_jerk_ema - 0.002) / 0.022).clamp(0.0, 1.0);
 
-            // Auto surface classifier (empirically calibrated on Kolvenjaret Tarmac/Gravel + Koirakivi Snow):
+            // Auto surface classifier (validated across Fiesta Rally3 + Group B 911 SC RS,
+            // community & Warthog stages):
             // - Gravel: high 720 Hz damper jerk (3-4x tarmac/snow)
-            // - Snow: narrow studded snow tires run ~280 kPa vs ~207 kPa tarmac / ~225 kPa gravel (even when cold!)
+            // - Snow: narrow studded tires (>255 kPa on all 4 corners)
             surface[i] = if let Some(forced) = self.surface_override {
                 forced
             } else if w.pv_jerk_ema > 0.0090 {
                 SurfaceType::Gravel
-            } else if tire_pressure > 245_000.0 {
+            } else if is_studded_snow_tires {
                 SurfaceType::Snow
             } else {
                 SurfaceType::Tarmac
@@ -760,6 +769,10 @@ mod tests {
             ),
             (
                 "recordings/rbr_stage541_car6_20261127_235108.simrec",
+                SurfaceType::Gravel,
+            ),
+            (
+                "recordings/rbr_stage34_car6_20261128_004543.simrec",
                 SurfaceType::Gravel,
             ),
         ];

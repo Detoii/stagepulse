@@ -297,14 +297,15 @@ impl NgpTelemetryState {
         let mut surface_roughness = [0.0f32; 4];
 
         let raw_susps = raw.car.suspensions;
-        // Studded snow tires run ~280 kPa on ALL 4 corners, whereas rear-engine cars (e.g. 911 SC RS)
-        // can hit ~258 kPa on warm rear tires while fronts stay ~200 kPa. Checking min across all 4
-        // corners prevents rear-engine false positives on tarmac!
+        // Studded snow tires run ~259-280 kPa on ALL 4 corners (even vintage Group B 911 SC RS
+        // fronts sit at 259 kPa while rears hit 309 kPa), whereas Tarmac/Gravel `min` across all 4
+        // corners stays <= 222 kPa (even when rear-engine 911 rears warm up to 277 kPa on Tarmac).
+        // 242 kPa sits dead-center in that 37 kPa gap.
         let min_tire_pressure = raw_susps
             .iter()
             .map(|s| sanitize(s.wheel.tire.pressure))
             .fold(f32::INFINITY, f32::min);
-        let is_studded_snow_tires = min_tire_pressure.is_finite() && min_tire_pressure > 255_000.0;
+        let is_studded_snow_tires = min_tire_pressure.is_finite() && min_tire_pressure > 242_000.0;
 
         for i in 0..4 {
             let s = raw_susps[i];
@@ -778,6 +779,10 @@ mod tests {
             (
                 "recordings/rbr_stage234_car6_20261128_010019.simrec",
                 SurfaceType::Tarmac,
+            ),
+            (
+                "recordings/rbr_stage259_car6_20261128_011208.simrec",
+                SurfaceType::Snow,
             ),
         ];
         for (rel, expected) in cases {

@@ -119,6 +119,8 @@ impl eframe::App for StagePulseApp {
                 hud_snap: &snap.hud,
                 active_source: snap.active_source,
                 bench_state: &snap.bench_state,
+                replay_state: &snap.replay_state,
+                replay_files: &snap.replay_files,
                 controller: &snap.controller,
                 audio_health: &snap.audio_health,
                 audio_devices: &snap.audio_devices,
@@ -169,6 +171,15 @@ impl eframe::App for StagePulseApp {
             match action {
                 AppAction::Bench(b) => {
                     let _ = self.runtime.cmd_tx.try_send(RuntimeCommand::Bench(b));
+                }
+                AppAction::Replay(r) => {
+                    let _ = self.runtime.cmd_tx.try_send(RuntimeCommand::Replay(r));
+                }
+                AppAction::RefreshRecordings => {
+                    let _ = self
+                        .runtime
+                        .cmd_tx
+                        .try_send(RuntimeCommand::RefreshRecordings);
                 }
                 AppAction::SelectGameSource(g) => {
                     let _ = self.runtime.cmd_tx.try_send(RuntimeCommand::SetSource(g));

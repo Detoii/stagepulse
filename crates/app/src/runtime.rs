@@ -8,10 +8,12 @@ use platform_io::{
     ControllerRuntime, ControllerStatus,
 };
 use sim_telemetry::{
-    BenchControl, BenchState, DEFAULT_RBR_PORT, GameId, RbrNgpReceiver, SimRecWriter,
-    SyntheticBenchSource, TelemetrySnapshot,
+    BenchControl, BenchState, DEFAULT_RBR_PORT, GameId, RbrNgpReceiver, ReplayControl,
+    ReplayUiState, SimRecPlayer, SimRecWriter, SyntheticBenchSource, TelemetrySnapshot,
+    list_simrec_files,
 };
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -23,6 +25,8 @@ pub enum RuntimeCommand {
     SetSource(GameId),
     SetStageSurface(sim_telemetry::SurfaceType),
     Bench(BenchControl),
+    Replay(ReplayControl),
+    RefreshRecordings,
     UpdateHapticConfig(HapticConfig),
     UpdateControllerConfig(ControllerConfig),
     ReconnectAudio(Option<String>),
@@ -39,6 +43,8 @@ pub struct UiSharedSnapshot {
     pub hud: HudSnapshot,
     pub active_source: GameId,
     pub bench_state: BenchState,
+    pub replay_state: ReplayUiState,
+    pub replay_files: Vec<PathBuf>,
     pub controller: ControllerStatus,
     pub audio_health: AudioHealth,
     pub audio_devices: Vec<AudioDeviceInfo>,
@@ -55,6 +61,8 @@ impl Default for UiSharedSnapshot {
             hud: HudSnapshot::default(),
             active_source: GameId::SyntheticBench,
             bench_state: BenchState::default(),
+            replay_state: ReplayUiState::default(),
+            replay_files: Vec::new(),
             controller: ControllerStatus::default(),
             audio_health: AudioHealth::default(),
             audio_devices: Vec::new(),
@@ -133,6 +141,8 @@ fn run_engine_loop(
     let mut ctrl_cfg = init_cfg.controller;
     let mut active_source = GameId::SyntheticBench;
     let mut bench = SyntheticBenchSource::default();
+    let mut replay = SimRecPlayer::default();
+    let mut replay_files = list_simrec_files();
     let mut sweep = VcmSweepGenerator::default();
 
     // Audio DSP wait-free channels + engine
@@ -179,12 +189,21 @@ fn run_engine_loop(
                 }
                 RuntimeCommand::SetStageSurface(surface) => {
                     bench.apply_control(BenchControl::SetSurface(surface));
+                    replay.set_surface(surface);
                     if let Some(rx) = rbr_udp.as_mut() {
                         rx.set_stage_surface(surface);
                     }
                 }
                 RuntimeCommand::Bench(c) => {
                     bench.apply_control(c);
+                }
+                RuntimeCommand::Replay(c) => {
+                    if let Err(e) = replay.apply_control(c) {
+                        warn!("Replay control error: {e}");
+                    }
+                }
+                RuntimeCommand::RefreshRecordings => {
+                    replay_files = list_simrec_files();
                 }
                 RuntimeCommand::UpdateHapticConfig(cfg) => {
                     haptic_cfg = cfg;
@@ -252,14 +271,16 @@ fn run_engine_loop(
             }
         }
 
-        // 2. Acquire latest telemetry frame
+        // 2. Acquire latest telemetry frame (draining all buffered 720 Hz UDP packets!)
         let telem = match active_source {
             GameId::RbrNgp => {
                 if let Some(rx) = rbr_udp.as_mut() {
-                    let (snap, raw_opt) = rx.poll();
-                    if let (Some(raw), Some((writer, rec_start))) = (raw_opt, recorder.as_mut()) {
+                    let (snap, batch) = rx.poll_batch();
+                    if let Some((writer, rec_start)) = recorder.as_mut() {
                         let ms = rec_start.elapsed().as_millis() as u64;
-                        let _ = writer.write_frame(ms, &raw);
+                        for raw in batch {
+                            let _ = writer.write_frame(ms, &raw);
+                        }
                     }
                     snap
                 } else {
@@ -269,7 +290,8 @@ fn run_engine_loop(
                     }
                 }
             }
-            GameId::SyntheticBench | GameId::ReplayFile => bench.step(dt_s),
+            GameId::ReplayFile => replay.step(dt_s),
+            GameId::SyntheticBench => bench.step(dt_s),
         };
 
         // 3. Advance IMU sweep if running
@@ -318,6 +340,8 @@ fn run_engine_loop(
             hud,
             active_source,
             bench_state: bench.state.clone(),
+            replay_state: replay.state.clone(),
+            replay_files: replay_files.clone(),
             controller: controller.status.clone(),
             audio_health: audio_engine.health.clone(),
             audio_devices: audio_devices.clone(),

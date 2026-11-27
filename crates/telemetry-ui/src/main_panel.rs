@@ -10,8 +10,9 @@ use platform_io::{
 };
 use sim_telemetry::{
     BENCH_PATTERNS, BenchControl, BenchScenario, BenchState, GameId, QuickPulseTarget,
-    SlipPolarity, SurfaceType,
+    ReplayControl, ReplayUiState, SlipPolarity, SurfaceType,
 };
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MainTab {
@@ -25,6 +26,8 @@ pub enum MainTab {
 #[derive(Debug, Clone)]
 pub enum AppAction {
     Bench(BenchControl),
+    Replay(ReplayControl),
+    RefreshRecordings,
     SelectGameSource(GameId),
     SetStageSurface(SurfaceType),
     ReconnectAudio(Option<String>),
@@ -49,6 +52,8 @@ pub struct UiRuntimeView<'a> {
     pub hud_snap: &'a HudSnapshot,
     pub active_source: GameId,
     pub bench_state: &'a BenchState,
+    pub replay_state: &'a ReplayUiState,
+    pub replay_files: &'a [PathBuf],
     pub controller: &'a ControllerStatus,
     pub audio_health: &'a AudioHealth,
     pub audio_devices: &'a [AudioDeviceInfo],
@@ -199,9 +204,9 @@ fn draw_live_telemetry_tab(
     view: &UiRuntimeView<'_>,
     actions: &mut Vec<AppAction>,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Telemetry Source:").strong());
-        for src in [GameId::RbrNgp, GameId::SyntheticBench] {
+        for src in [GameId::RbrNgp, GameId::ReplayFile, GameId::SyntheticBench] {
             if ui
                 .selectable_label(view.active_source == src, src.display_name())
                 .clicked()
@@ -225,6 +230,62 @@ fn draw_live_telemetry_tab(
             view.hud_snap.telem.ground_speed_kmh
         ));
     });
+
+    if view.active_source == GameId::ReplayFile {
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Session Replay (.simrec):").strong());
+                egui::ComboBox::from_id_salt("simrec_picker")
+                    .selected_text(if view.replay_state.loaded_file.is_empty() {
+                        "Select a recording..."
+                    } else {
+                        view.replay_state.loaded_file.as_str()
+                    })
+                    .show_ui(ui, |ui| {
+                        for p in view.replay_files {
+                            let name = p
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("recording.simrec");
+                            if ui
+                                .selectable_label(view.replay_state.loaded_file == name, name)
+                                .clicked()
+                            {
+                                actions.push(AppAction::Replay(ReplayControl::Load(p.clone())));
+                            }
+                        }
+                    });
+                if ui.button("Refresh").clicked() {
+                    actions.push(AppAction::RefreshRecordings);
+                }
+                if view.replay_state.playing {
+                    if ui.button("Pause").clicked() {
+                        actions.push(AppAction::Replay(ReplayControl::Pause));
+                    }
+                } else if ui.button("Play").clicked() {
+                    actions.push(AppAction::Replay(ReplayControl::Play));
+                }
+                let mut looping = view.replay_state.looping;
+                if ui.checkbox(&mut looping, "Loop").changed() {
+                    actions.push(AppAction::Replay(ReplayControl::SetLoop(looping)));
+                }
+                if view.replay_state.duration_s > 0.0 {
+                    let mut pos = view.replay_state.position_s;
+                    let dur = view.replay_state.duration_s;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut pos, 0.0..=dur)
+                                .text(format!("/ {:.1}s ({} pkts)", dur, view.replay_state.frame_count)),
+                        )
+                        .changed()
+                    {
+                        actions.push(AppAction::Replay(ReplayControl::Seek(pos)));
+                    }
+                }
+            });
+        });
+    }
 
     ui.add_space(8.0);
     ui.columns(2, |cols| {

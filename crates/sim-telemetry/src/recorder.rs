@@ -1,11 +1,13 @@
-//! Binary `.simrec` session recorder and replayer for offline DSP & trigger tuning.
+//! Binary `.simrec` session recorder and real-time replayer for offline DSP & trigger tuning.
 //!
 //! Format: 8-byte magic `b"STGPULSE"`, `u32 LE` version (1), followed by frames:
 //! `[timestamp_ms: u64 LE][payload_len: u32 LE][raw_bytes...]`.
 
+use crate::games::rbr_ngp::NgpTelemetryState;
+use crate::snapshot::{GameId, SurfaceType, TelemetrySnapshot};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 const MAGIC: &[u8; 8] = b"STGPULSE";
@@ -91,6 +93,185 @@ impl SimRecReader {
         }
         Ok(frames)
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReplayUiState {
+    pub loaded_file: String,
+    pub playing: bool,
+    pub looping: bool,
+    pub position_s: f64,
+    pub duration_s: f64,
+    pub frame_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum ReplayControl {
+    Load(PathBuf),
+    Play,
+    Pause,
+    Seek(f64),
+    SetLoop(bool),
+}
+
+/// Real-time `.simrec` replayer that feeds recorded 720 Hz NGP packets sequentially through
+/// [`NgpTelemetryState`] so offline haptics/trigger tuning is 100% identical to live driving.
+pub struct SimRecPlayer {
+    frames: Vec<SimRecFrame>,
+    cursor: usize,
+    parser: NgpTelemetryState,
+    last_snap: TelemetrySnapshot,
+    pub state: ReplayUiState,
+}
+
+impl Default for SimRecPlayer {
+    fn default() -> Self {
+        Self {
+            frames: Vec::new(),
+            cursor: 0,
+            parser: NgpTelemetryState::default(),
+            last_snap: TelemetrySnapshot {
+                game_id: GameId::ReplayFile,
+                ..Default::default()
+            },
+            state: ReplayUiState {
+                looping: true,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+impl SimRecPlayer {
+    pub fn set_surface(&mut self, surface: SurfaceType) {
+        self.parser.stage_surface = surface;
+    }
+
+    pub fn apply_control(&mut self, ctrl: ReplayControl) -> Result<(), RecorderError> {
+        match ctrl {
+            ReplayControl::Load(path) => {
+                let frames = SimRecReader::open(&path)?.read_all()?;
+                let duration_s = frames
+                    .last()
+                    .map(|f| f.timestamp_ms as f64 / 1000.0)
+                    .unwrap_or(0.0);
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("recording.simrec")
+                    .to_string();
+                let count = frames.len();
+                self.frames = frames;
+                self.cursor = 0;
+                let surf = self.parser.stage_surface;
+                self.parser = NgpTelemetryState::default();
+                self.parser.stage_surface = surf;
+                self.state = ReplayUiState {
+                    loaded_file: name,
+                    playing: count > 0,
+                    looping: self.state.looping,
+                    position_s: 0.0,
+                    duration_s,
+                    frame_count: count,
+                };
+            }
+            ReplayControl::Play => {
+                if !self.frames.is_empty() {
+                    if self.state.position_s >= self.state.duration_s - 0.05 {
+                        self.seek_internal(0.0);
+                    }
+                    self.state.playing = true;
+                }
+            }
+            ReplayControl::Pause => {
+                self.state.playing = false;
+            }
+            ReplayControl::Seek(sec) => {
+                self.seek_internal(sec);
+            }
+            ReplayControl::SetLoop(l) => {
+                self.state.looping = l;
+            }
+        }
+        Ok(())
+    }
+
+    fn seek_internal(&mut self, sec: f64) {
+        if self.frames.is_empty() {
+            return;
+        }
+        let target_ms = (sec.clamp(0.0, self.state.duration_s) * 1000.0) as u64;
+        let idx = self
+            .frames
+            .partition_point(|f| f.timestamp_ms < target_ms)
+            .min(self.frames.len().saturating_sub(1));
+        self.cursor = idx;
+        self.state.position_s = self.frames[idx].timestamp_ms as f64 / 1000.0;
+        let surf = self.parser.stage_surface;
+        self.parser = NgpTelemetryState::default();
+        self.parser.stage_surface = surf;
+        // Prime estimator with up to 40 preceding frames (~55 ms) so wheel speeds are immediately warm
+        let warm_start = idx.saturating_sub(40);
+        for f in &self.frames[warm_start..=idx] {
+            if let Some(mut s) = self.parser.update(&f.payload) {
+                s.game_id = GameId::ReplayFile;
+                self.last_snap = s;
+            }
+        }
+    }
+
+    /// Advances playback by `dt_s`, feeding every intermediate 720 Hz frame into the NGP parser.
+    pub fn step(&mut self, dt_s: f64) -> TelemetrySnapshot {
+        if self.frames.is_empty() || !self.state.playing {
+            let mut s = self.last_snap;
+            s.paused = true;
+            s.active = false;
+            return s;
+        }
+
+        self.state.position_s += dt_s;
+        if self.state.position_s >= self.state.duration_s {
+            if self.state.looping {
+                self.seek_internal(0.0);
+            } else {
+                self.state.position_s = self.state.duration_s;
+                self.state.playing = false;
+                let mut s = self.last_snap;
+                s.paused = true;
+                s.active = false;
+                return s;
+            }
+        }
+
+        let target_ms = (self.state.position_s * 1000.0) as u64;
+        while self.cursor < self.frames.len() && self.frames[self.cursor].timestamp_ms <= target_ms
+        {
+            if let Some(mut s) = self.parser.update(&self.frames[self.cursor].payload) {
+                s.game_id = GameId::ReplayFile;
+                self.last_snap = s;
+            }
+            self.cursor += 1;
+        }
+
+        self.last_snap
+    }
+}
+
+/// Lists available `.simrec` files inside `recordings/` (or current directory).
+pub fn list_simrec_files() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in [Path::new("recordings"), Path::new(".")] {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|ext| ext == "simrec") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 #[cfg(test)]

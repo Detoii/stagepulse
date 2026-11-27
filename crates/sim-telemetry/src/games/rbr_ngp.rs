@@ -1,14 +1,18 @@
 //! Richard Burns Rally (NGP / RallySimFans) UDP Telemetry receiver, UDP relay, and parser.
 //!
 //! Struct layout matches `/Plugins/NGP/sdk/rbr.telemetry.data.TelemetryData.h` (`#pragma pack(push, 1)`),
-//! verified at compile time to be **exactly 664 bytes**.
+//! verified at compile time to be **exactly 664 bytes**, and validated against live 720.5 Hz
+//! RallySimFans NGP stage recordings (Limnis Plastiras / Clio Rally 3):
 //!
-//! Because NGP's 664-byte UDP struct does not include a direct per-wheel RPM float, StagePulse
-//! computes per-wheel rotational speed and signed slip (`+spin` / `-lockup`) from:
-//! - `Tire::currentSegment_` (`0..=7`, 8 radial segments around the tire circumference)
-//! - `Stage::raceTime_` (exact NGP physics clock in seconds)
-//! - `Car::velocities_` (`surge_`, `sway_` in m/s -> unit-independent ground speed & drift angle)
-//! - Automatic tire circumference calibration during clean low-slip rolling for any rally car.
+//! Verified NGP physics sign conventions:
+//! - UDP rate: **720.5 Hz** (`1` step per packet, `dt ≈ 1.388 ms`)
+//! - `Car::velocities_` (`surge_, sway_, heave_` in m/s): true 3D ground velocity
+//!   (`Car::speed_` is driven-wheel speedo and drops during lockups / rises during spin!)
+//! - `Suspension::springDeflection_`: **larger = droop/extension** (`~0.302 m` full droop, `~0.23 m` ride, `~0.08 m` bumpstop)
+//! - `Suspension::strutForce_`: **negative under ground compression** (`~-3500 N` ride, `-71,500 N` hard hit; `>= -50 N` = unloaded/airborne)
+//! - `Suspension::springForce_`: positive under load (`~+3500 N` ride, `<= 50 N` at full droop)
+//! - `Damper::pistonVelocity_`: **negative = compression**, positive = rebound (`-2.8..-4.5 m/s` on hard hits)
+//! - `Tire::currentSegment_` (`0..=7`): 8 radial segments around the tire circumference (~16k ticks/stage)
 
 use crate::snapshot::{GameId, SurfaceType, TelemetrySnapshot};
 use std::net::{SocketAddr, UdpSocket};
@@ -164,7 +168,11 @@ struct WheelEstimator {
     smooth_slip_pct: f32,
     /// Auto-calibrated arc length per 1/8th tire revolution (meters). Default ~2.00 m / 8 = 0.25 m.
     seg_length_m: f32,
-    max_deflection_seen: f32,
+    /// Adaptive droop/bumpstop bounds for `springDeflection_` (larger = droop, smaller = compressed).
+    droop_defl: f32,
+    bump_defl: f32,
+    /// Peak-hold decay for HUD/DSP impact visibility across 720 Hz -> 60 Hz UI sampling.
+    impact_hold: f32,
 }
 
 impl Default for WheelEstimator {
@@ -175,12 +183,14 @@ impl Default for WheelEstimator {
             est_wheel_speed_mps: 0.0,
             smooth_slip_pct: 0.0,
             seg_length_m: 0.25,
-            max_deflection_seen: 0.22,
+            droop_defl: 0.30,
+            bump_defl: 0.08,
+            impact_hold: 0.0,
         }
     }
 }
 
-/// Stateful NGP physics telemetry interpreter tracking wheel segment rotation rates,
+/// Stateful NGP physics telemetry interpreter tracking 720 Hz wheel segment rotation rates,
 /// auto-calibrated tire circumference, per-car redline RPM, and stage pause detection.
 pub struct NgpTelemetryState {
     last_steps: Option<u32>,
@@ -198,7 +208,7 @@ impl Default for NgpTelemetryState {
             last_steps: None,
             last_race_time: 0.0,
             last_car_index: None,
-            peak_rpm: 7500.0,
+            peak_rpm: 7400.0,
             wheels: Default::default(),
             stage_surface: SurfaceType::Gravel,
             frame_counter: 0,
@@ -209,9 +219,10 @@ impl Default for NgpTelemetryState {
 impl NgpTelemetryState {
     pub fn reset_for_car(&mut self, car_index: i32) {
         self.last_car_index = Some(car_index);
-        self.peak_rpm = 7500.0;
+        self.peak_rpm = 7400.0;
         self.wheels = Default::default();
         self.last_race_time = 0.0;
+        self.last_steps = None;
     }
 
     pub fn update(&mut self, buf: &[u8]) -> Option<TelemetrySnapshot> {
@@ -238,16 +249,11 @@ impl NgpTelemetryState {
         let brake = sanitize(raw.control.brake).clamp(0.0, 1.0);
         let handbrake = sanitize(raw.control.handbrake).clamp(0.0, 1.0);
 
-        // Linear body-frame velocity in m/s (unit-independent of kph/mph game setting!)
+        // True 3D linear ground velocity in m/s from Car::velocities_ (independent of wheel spin/lockup & kph/mph!)
         let surge_mps = sanitize(raw.car.velocities.surge);
         let sway_mps = sanitize(raw.car.velocities.sway);
-        let vel_ground_mps = surge_mps.hypot(sway_mps);
-        let raw_car_speed_kmh = sanitize(raw.car.speed).abs();
-        let ground_speed_mps = if vel_ground_mps > 0.2 {
-            vel_ground_mps
-        } else {
-            raw_car_speed_kmh / 3.6
-        };
+        let heave_mps = sanitize(raw.car.velocities.heave);
+        let ground_speed_mps = (surge_mps * surge_mps + sway_mps * sway_mps + heave_mps * heave_mps).sqrt();
         let ground_speed_kmh = (ground_speed_mps * 3.6).min(360.0);
 
         // Adaptive per-car RPM normalization
@@ -257,12 +263,20 @@ impl NgpTelemetryState {
         }
         let rpm_norm = (rpm / self.peak_rpm.max(5000.0)).clamp(0.0, 1.0);
 
-        // Lateral chassis drift scrub contribution (e.g., 4-wheel gravel slide)
+        // Lateral chassis drift ratio (sideways slip on gravel/tarmac powerslides)
         let drift_ratio = if ground_speed_mps > 4.0 {
             (sway_mps.abs() / ground_speed_mps).clamp(0.0, 1.0)
         } else {
             0.0
         };
+
+        // Smooth decay constant for 720 Hz -> ~12 ms slip smoothing and ~40 ms impact hold
+        let slip_alpha = if dt > 0.0 {
+            1.0 - (-dt / 0.018).exp()
+        } else {
+            0.08
+        };
+        let imp_decay = if dt > 0.0 { (-dt / 0.045).exp() } else { 0.97 };
 
         let mut wheel_speed_kmh = [ground_speed_kmh; 4];
         let mut wheel_delta_kmh = [0.0f32; 4];
@@ -283,27 +297,38 @@ impl NgpTelemetryState {
             let pist_v = sanitize(s.damper.piston_velocity);
             let cur_seg = s.wheel.tire.current_segment & 0x07;
 
-            // Exact physical airborne / unloaded detection via vertical strut + spring force
-            let airborne = strut_f <= 45.0 && spring_f <= 45.0;
+            // Verified NGP sign convention:
+            // - strutForce_ is NEGATIVE under ground compression (~ -3500 N at ride, -71k N hard hit)
+            // - springForce_ is POSITIVE under compression (~ +3500 N at ride, <= 0 at full droop)
+            let airborne = strut_f >= -50.0 || spring_f <= 50.0;
             wheel_airborne[i] = airborne;
 
-            if defl > w.max_deflection_seen && defl < 0.8 {
-                w.max_deflection_seen = defl;
+            // springDeflection_: larger = droop (~0.302 m), smaller = full compression (~0.075 m)
+            if defl > 0.01 && defl < 0.8 {
+                if defl > w.droop_defl {
+                    w.droop_defl = defl;
+                }
+                if defl < w.bump_defl {
+                    w.bump_defl = defl;
+                }
             }
             susp_deflection_norm[i] = if airborne {
                 0.02
             } else {
-                // Blend normalized spring deflection with vertical load (~3200 N static corner weight)
-                let defl_n = (defl / w.max_deflection_seen.max(0.15)).clamp(0.0, 1.0);
-                let load_n = (strut_f / 6500.0).clamp(0.0, 1.0);
-                (0.65 * defl_n + 0.35 * load_n).clamp(0.08, 1.0)
+                let span = (w.droop_defl - w.bump_defl).max(0.08);
+                let comp_norm = ((w.droop_defl - defl) / span).clamp(0.0, 1.0);
+                let load_norm = ((-strut_f).max(0.0) / 8500.0).clamp(0.0, 1.0);
+                (0.70 * comp_norm + 0.30 * load_norm).clamp(0.06, 1.0)
             };
 
-            damper_vel[i] = pist_v.clamp(-12.0, 12.0);
-            // Compression spikes (>0.35 m/s) drive Layer 2 impacts & HUD rail flash
-            impact_intensity[i] = ((pist_v.max(0.0) - 0.30) / 2.2).clamp(0.0, 1.0);
+            // Verified NGP sign convention: NEGATIVE pistonVelocity_ = compression!
+            let comp_vel = (-pist_v).max(0.0);
+            damper_vel[i] = (-pist_v).clamp(-12.0, 12.0);
+            let inst_impact = ((comp_vel - 0.45) / 2.2).clamp(0.0, 1.0);
+            w.impact_hold = (w.impact_hold * imp_decay).max(inst_impact);
+            impact_intensity[i] = w.impact_hold;
 
-            // Per-wheel rotational speed estimation via Tire::currentSegment_ (0..=7)
+            // Per-wheel rotational speed estimation via 720 Hz Tire::currentSegment_ (0..=7)
             if !paused {
                 match w.last_seg {
                     None => {
@@ -317,29 +342,28 @@ impl NgpTelemetryState {
                         let seg_steps = step_fwd.min(step_rev);
 
                         if seg_steps > 0 {
-                            let seg_dt = (race_time - w.last_seg_change_time).max(0.0025);
+                            let seg_dt = (race_time - w.last_seg_change_time).max(0.0012);
                             w.last_seg = Some(cur_seg);
                             w.last_seg_change_time = race_time;
 
                             // Auto-calibrate tire segment arc length during clean rolling
                             let clean_rolling = !airborne
-                                && ground_speed_mps > 7.0
-                                && throttle < 0.30
+                                && ground_speed_mps > 8.0
+                                && throttle < 0.25
                                 && brake < 0.05
                                 && handbrake < 0.05
-                                && drift_ratio < 0.12
-                                && seg_steps <= 2;
+                                && drift_ratio < 0.10
+                                && seg_steps == 1;
                             if clean_rolling {
-                                let measured_seg_len =
-                                    (ground_speed_mps * seg_dt) / (seg_steps as f32);
-                                if (0.16..=0.36).contains(&measured_seg_len) {
-                                    w.seg_length_m += 0.06 * (measured_seg_len - w.seg_length_m);
+                                let measured_seg_len = ground_speed_mps * seg_dt;
+                                if (0.17..=0.35).contains(&measured_seg_len) {
+                                    w.seg_length_m += 0.04 * (measured_seg_len - w.seg_length_m);
                                 }
                             }
 
                             let inst_mps =
                                 ((seg_steps as f32) * w.seg_length_m / seg_dt).clamp(0.0, 110.0);
-                            w.est_wheel_speed_mps += 0.42 * (inst_mps - w.est_wheel_speed_mps);
+                            w.est_wheel_speed_mps += 0.32 * (inst_mps - w.est_wheel_speed_mps);
                         } else {
                             // No segment transition yet: if stalled longer than expected -> lockup decay!
                             let since_change = (race_time - w.last_seg_change_time).max(0.0);
@@ -348,10 +372,10 @@ impl NgpTelemetryState {
                                     (w.seg_length_m / since_change.max(0.004)).min(110.0);
                                 if upper_bound_mps < w.est_wheel_speed_mps {
                                     w.est_wheel_speed_mps +=
-                                        0.55 * (upper_bound_mps - w.est_wheel_speed_mps);
+                                        0.35 * (upper_bound_mps - w.est_wheel_speed_mps);
                                 }
                             } else if dt > 0.0 {
-                                w.est_wheel_speed_mps *= 0.8;
+                                w.est_wheel_speed_mps *= (-dt / 0.05).exp();
                             }
                         }
                     }
@@ -363,18 +387,16 @@ impl NgpTelemetryState {
             let delta_kmh = wspd_kmh - ground_speed_kmh;
             wheel_delta_kmh[i] = delta_kmh;
 
-            let raw_slip = if airborne || ground_speed_kmh < 4.0 && throttle < 0.15 {
+            let raw_slip = if airborne || (ground_speed_kmh < 4.0 && throttle < 0.15) {
                 0.0
             } else {
                 let denom = ground_speed_kmh.max(10.0);
                 let long_slip = ((delta_kmh / denom) * 100.0).clamp(-100.0, 100.0);
-                // Reinforce handbrake rear lockup cleanly if handbrake is pulled at speed
                 let hb_lock = if i >= 2 && handbrake > 0.4 && ground_speed_kmh > 10.0 {
                     long_slip.min(-handbrake * 85.0)
                 } else {
                     long_slip
                 };
-                // Blend subtle lateral drift scrub when sliding sideways with low longitudinal slip
                 if drift_ratio > 0.18 && hb_lock.abs() < drift_ratio * 65.0 {
                     let sign = if brake > 0.25 { -1.0 } else { 1.0 };
                     sign * (drift_ratio * 65.0)
@@ -383,7 +405,7 @@ impl NgpTelemetryState {
                 }
             };
 
-            w.smooth_slip_pct += 0.35 * (raw_slip - w.smooth_slip_pct);
+            w.smooth_slip_pct += slip_alpha * (raw_slip - w.smooth_slip_pct);
             slip_pct[i] = w.smooth_slip_pct.clamp(-100.0, 100.0);
         }
 
@@ -421,7 +443,10 @@ pub fn parse_rbr_ngp_packet(
     state.update(buf)
 }
 
-/// Non-blocking / timeout UDP receiver for RBR NGP with built-in zero-copy UDP Relay Forwarder.
+/// Non-blocking / timeout UDP receiver for 720.5 Hz RBR NGP packets with built-in UDP Relay.
+///
+/// Drains all queued datagrams per poll so 720 Hz tire-segment transitions are processed
+/// without kernel socket backlog while controller/UI threads pace cleanly at ~60 Hz.
 pub struct RbrNgpReceiver {
     socket: UdpSocket,
     relay_targets: Vec<SocketAddr>,
@@ -434,7 +459,7 @@ pub struct RbrNgpReceiver {
 impl RbrNgpReceiver {
     pub fn bind(port: u16, relay_targets: Vec<SocketAddr>) -> std::io::Result<Self> {
         let socket = UdpSocket::bind(("0.0.0.0", port))?;
-        socket.set_read_timeout(Some(Duration::from_millis(25)))?;
+        socket.set_read_timeout(Some(Duration::from_millis(12)))?;
         Ok(Self {
             socket,
             relay_targets,
@@ -456,20 +481,25 @@ impl RbrNgpReceiver {
         self.parser_state.stage_surface = surface;
     }
 
-    /// Polls for the next RBR NGP datagram, forwards raw bytes to all relay targets,
-    /// and auto-idles cleanly if >150 ms elapses without a packet.
-    pub fn poll(&mut self) -> (TelemetrySnapshot, Option<Vec<u8>>) {
+    /// Waits briefly for the first packet, then drains all currently buffered 720 Hz packets
+    /// in non-blocking mode. Returns `(latest_snapshot, all_raw_packets_received)`.
+    pub fn poll_batch(&mut self) -> (TelemetrySnapshot, Vec<Vec<u8>>) {
+        let mut received = Vec::new();
+
+        // First read uses short timeout (~12 ms) so idle CPU stays low
         match self.socket.recv_from(&mut self.rx_buf) {
-            Ok((n, _src)) => {
-                let raw = &self.rx_buf[..n];
-                for target in &self.relay_targets {
-                    let _ = self.socket.send_to(raw, target);
+            Ok((n, _)) => {
+                self.ingest_datagram(n, &mut received);
+                // Drain any remaining buffered 720 Hz packets without blocking
+                let _ = self.socket.set_nonblocking(true);
+                for _ in 0..64 {
+                    match self.socket.recv_from(&mut self.rx_buf) {
+                        Ok((m, _)) => self.ingest_datagram(m, &mut received),
+                        Err(_) => break,
+                    }
                 }
-                if let Some(snap) = self.parser_state.update(raw) {
-                    self.last_packet_at = Some(Instant::now());
-                    self.last_snapshot = snap;
-                    return (snap, Some(raw.to_vec()));
-                }
+                let _ = self.socket.set_nonblocking(false);
+                let _ = self.socket.set_read_timeout(Some(Duration::from_millis(12)));
             }
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
@@ -485,7 +515,26 @@ impl RbrNgpReceiver {
             }
             Err(_) => {}
         }
-        (self.last_snapshot, None)
+
+        (self.last_snapshot, received)
+    }
+
+    /// Convenience single-packet poll wrapper (returns latest packet if any arrived).
+    pub fn poll(&mut self) -> (TelemetrySnapshot, Option<Vec<u8>>) {
+        let (snap, mut batch) = self.poll_batch();
+        (snap, batch.pop())
+    }
+
+    fn ingest_datagram(&mut self, n: usize, out: &mut Vec<Vec<u8>>) {
+        let raw = &self.rx_buf[..n];
+        for target in &self.relay_targets {
+            let _ = self.socket.send_to(raw, target);
+        }
+        if let Some(snap) = self.parser_state.update(raw) {
+            self.last_packet_at = Some(Instant::now());
+            self.last_snapshot = snap;
+            out.push(raw.to_vec());
+        }
     }
 }
 
@@ -508,13 +557,34 @@ mod tests {
     fn ngp_struct_offsets_match_sdk_header_exactly() {
         assert_eq!(std::mem::size_of::<RawTelemetryData>(), 664);
         assert_eq!(offset_of!(RawTelemetryData, total_steps), 0);
-        assert_eq!(offset_of!(RawTelemetryData, stage) + offset_of!(RawStage, race_time), 12);
-        assert_eq!(offset_of!(RawTelemetryData, control) + offset_of!(RawControl, throttle), 28);
-        assert_eq!(offset_of!(RawTelemetryData, control) + offset_of!(RawControl, brake), 32);
-        assert_eq!(offset_of!(RawTelemetryData, car) + offset_of!(RawCar, speed), 60);
-        assert_eq!(offset_of!(RawTelemetryData, car) + offset_of!(RawCar, velocities), 88);
-        assert_eq!(offset_of!(RawTelemetryData, car) + offset_of!(RawCar, engine), 136);
-        assert_eq!(offset_of!(RawTelemetryData, car) + offset_of!(RawCar, suspensions), 152);
+        assert_eq!(
+            offset_of!(RawTelemetryData, stage) + offset_of!(RawStage, race_time),
+            12
+        );
+        assert_eq!(
+            offset_of!(RawTelemetryData, control) + offset_of!(RawControl, throttle),
+            28
+        );
+        assert_eq!(
+            offset_of!(RawTelemetryData, control) + offset_of!(RawControl, brake),
+            32
+        );
+        assert_eq!(
+            offset_of!(RawTelemetryData, car) + offset_of!(RawCar, speed),
+            60
+        );
+        assert_eq!(
+            offset_of!(RawTelemetryData, car) + offset_of!(RawCar, velocities),
+            88
+        );
+        assert_eq!(
+            offset_of!(RawTelemetryData, car) + offset_of!(RawCar, engine),
+            136
+        );
+        assert_eq!(
+            offset_of!(RawTelemetryData, car) + offset_of!(RawCar, suspensions),
+            152
+        );
         assert_eq!(offset_of!(RawSuspension, strut_force), 16);
         assert_eq!(
             offset_of!(RawSuspension, damper) + offset_of!(RawDamper, piston_velocity),
@@ -529,33 +599,34 @@ mod tests {
     }
 
     #[test]
-    fn detects_front_lockup_and_rear_wheelspin_from_tire_segments() {
+    fn detects_front_lockup_and_rear_wheelspin_at_720hz() {
         let mut st = NgpTelemetryState::default();
         let mut raw = zero_raw_packet();
-        raw.car.index = 7;
-        raw.car.velocities.surge = 25.0; // 90 km/h (segment period @ 0.25m = 10 ms)
+        raw.car.index = 6;
+        raw.car.velocities.surge = 25.0; // 90 km/h (0.25m seg -> 10 ms/seg)
         raw.control.brake = 0.7;
         for i in 0..4 {
-            raw.car.suspensions[i].strut_force = 3200.0;
-            raw.car.suspensions[i].spring_deflection = 0.11;
+            raw.car.suspensions[i].strut_force = -3500.0; // grounded (negative in NGP!)
+            raw.car.suspensions[i].spring_force = 3500.0;
+            raw.car.suspensions[i].spring_deflection = 0.22;
         }
 
         let mut last = TelemetrySnapshot::default();
-        // Simulate 200 ms at 200 Hz (5 ms ticks):
-        // FL locked (seg stays 0), FR rolling normally (1 seg / 10 ms), RL spinning 2x (1 seg / 5 ms)
-        for tick in 0..40u32 {
+        // Simulate 250 ms at 720 Hz (~1.388 ms ticks):
+        // FL locked (seg stays 0), FR rolling (~1 seg / 7 ticks), RL spinning 2x (~1 seg / 3.5 ticks)
+        for tick in 0..180u32 {
             raw.total_steps = tick + 1;
-            raw.stage.race_time = tick as f32 * 0.005;
-            raw.car.suspensions[0].wheel.tire.current_segment = 0; // FL locked!
-            raw.car.suspensions[1].wheel.tire.current_segment = (tick / 2) & 7; // FR ~90 km/h
-            raw.car.suspensions[2].wheel.tire.current_segment = tick & 7; // RL ~180 km/h spin!
-            raw.car.suspensions[3].wheel.tire.current_segment = (tick / 2) & 7;
+            raw.stage.race_time = tick as f32 / 720.0;
+            raw.car.suspensions[0].wheel.tire.current_segment = 0; // FL locked
+            raw.car.suspensions[1].wheel.tire.current_segment = (tick / 7) & 7; // FR normal
+            raw.car.suspensions[2].wheel.tire.current_segment = ((tick * 2) / 7) & 7; // RL spin 2x
+            raw.car.suspensions[3].wheel.tire.current_segment = (tick / 7) & 7;
             last = st.update(&to_bytes(&raw)).unwrap();
         }
 
         assert!(
-            last.slip_pct[0] < -40.0,
-            "FL lockup expected <-40%, got {}",
+            last.slip_pct[0] < -45.0,
+            "FL lockup expected <-45%, got {}",
             last.slip_pct[0]
         );
         assert!(
@@ -564,26 +635,44 @@ mod tests {
             last.slip_pct[1]
         );
         assert!(
-            last.slip_pct[2] > 40.0,
-            "RL wheelspin expected >+40%, got {}",
+            last.slip_pct[2] > 45.0,
+            "RL wheelspin expected >+45%, got {}",
             last.slip_pct[2]
         );
     }
 
     #[test]
-    fn detects_airborne_wheel_from_zero_strut_force() {
+    fn detects_airborne_droop_and_negative_pv_compression_impact() {
         let mut st = NgpTelemetryState::default();
         let mut raw = zero_raw_packet();
         raw.total_steps = 10;
         raw.stage.race_time = 1.0;
-        raw.car.velocities.surge = 30.0;
-        raw.car.suspensions[0].strut_force = 0.0;
-        raw.car.suspensions[0].spring_force = 0.0;
-        raw.car.suspensions[1].strut_force = 3400.0;
+        raw.car.velocities.surge = 25.0;
+
+        // FL airborne (droop: strut >= 0, spring <= 0, defl = 0.302)
+        raw.car.suspensions[0].strut_force = 265.0;
+        raw.car.suspensions[0].spring_force = -290.0;
+        raw.car.suspensions[0].spring_deflection = 0.302;
+
+        // LB hard compression hit (negative strut & negative piston_velocity!)
+        raw.car.suspensions[2].strut_force = -25000.0;
+        raw.car.suspensions[2].spring_force = 8500.0;
+        raw.car.suspensions[2].spring_deflection = 0.086;
+        raw.car.suspensions[2].damper.piston_velocity = -2.85;
 
         let snap = st.update(&to_bytes(&raw)).unwrap();
-        assert!(snap.wheel_airborne[0], "FL should be detected airborne");
-        assert!(!snap.wheel_airborne[1], "FR should be grounded");
+        assert!(snap.wheel_airborne[0], "FL droop should be airborne");
+        assert!(!snap.wheel_airborne[2], "LB compressed hit must be grounded");
+        assert!(
+            snap.susp_deflection_norm[2] > 0.85,
+            "LB compression expected >0.85, got {}",
+            snap.susp_deflection_norm[2]
+        );
+        assert!(
+            snap.impact_intensity[2] > 0.90,
+            "LB negative pv=-2.85 should produce high impact, got {}",
+            snap.impact_intensity[2]
+        );
     }
 
     #[test]

@@ -17,5 +17,7 @@ pub use games::rbr_ngp::{
     DEFAULT_RBR_PORT, NGP_PACKET_SIZE, NgpTelemetryState, RawTelemetryData, RbrNgpReceiver,
     decode_raw_ngp, parse_rbr_ngp_packet,
 };
-pub use recorder::{SimRecReader, SimRecWriter};
+pub use recorder::{
+    ReplayControl, ReplayUiState, SimRecPlayer, SimRecReader, SimRecWriter, list_simrec_files,
+};
 pub use snapshot::{GameId, SurfaceType, TelemetrySnapshot};

@@ -143,8 +143,8 @@ impl Default for SimRecPlayer {
 }
 
 impl SimRecPlayer {
-    pub fn set_surface(&mut self, surface: SurfaceType) {
-        self.parser.stage_surface = surface;
+    pub fn set_surface(&mut self, surface: Option<SurfaceType>) {
+        self.parser.surface_override = surface;
     }
 
     pub fn apply_control(&mut self, ctrl: ReplayControl) -> Result<(), RecorderError> {
@@ -163,9 +163,9 @@ impl SimRecPlayer {
                 let count = frames.len();
                 self.frames = frames;
                 self.cursor = 0;
-                let surf = self.parser.stage_surface;
+                let surf = self.parser.surface_override;
                 self.parser = NgpTelemetryState::default();
-                self.parser.stage_surface = surf;
+                self.parser.surface_override = surf;
                 self.state = ReplayUiState {
                     loaded_file: name,
                     playing: count > 0,
@@ -207,9 +207,9 @@ impl SimRecPlayer {
             .min(self.frames.len().saturating_sub(1));
         self.cursor = idx;
         self.state.position_s = self.frames[idx].timestamp_ms as f64 / 1000.0;
-        let surf = self.parser.stage_surface;
+        let surf = self.parser.surface_override;
         self.parser = NgpTelemetryState::default();
-        self.parser.stage_surface = surf;
+        self.parser.surface_override = surf;
         // Prime estimator with up to 40 preceding frames (~55 ms) so wheel speeds are immediately warm
         let warm_start = idx.saturating_sub(40);
         for f in &self.frames[warm_start..=idx] {

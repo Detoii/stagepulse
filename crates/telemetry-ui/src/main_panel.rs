@@ -29,7 +29,7 @@ pub enum AppAction {
     Replay(ReplayControl),
     RefreshRecordings,
     SelectGameSource(GameId),
-    SetStageSurface(SurfaceType),
+    SetStageSurface(Option<SurfaceType>),
     ReconnectAudio(Option<String>),
     RefreshAudioDevices,
     StartImuSweep,
@@ -215,13 +215,13 @@ fn draw_live_telemetry_tab(
             }
         }
         ui.separator();
-        ui.label("Stage Surface:");
+        ui.label(format!("Surface ({}):", view.hud_snap.telem.hud_surface_badge()));
+        if ui.button("Auto").clicked() {
+            actions.push(AppAction::SetStageSurface(None));
+        }
         for s in [SurfaceType::Tarmac, SurfaceType::Gravel, SurfaceType::Snow] {
-            if ui
-                .selectable_label(view.hud_snap.telem.surface[0] == s, s.badge())
-                .clicked()
-            {
-                actions.push(AppAction::SetStageSurface(s));
+            if ui.button(s.badge()).clicked() {
+                actions.push(AppAction::SetStageSurface(Some(s)));
             }
         }
         ui.separator();

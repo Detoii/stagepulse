@@ -266,11 +266,17 @@ impl DualSenseHapticSynth {
                         c.imp_freq = 44.0 + if is_right { 3.0 } else { 0.0 };
                     }
                 } else if imp > 0.20 && imp_rising > 0.08 {
-                    let punch = (imp * 0.85 * cfg.suspension_gain).min(0.90);
+                    let punch = (imp * 0.88 * cfg.suspension_gain).min(0.95);
                     if punch > c.imp_env {
                         c.imp_env = punch;
-                        c.imp_freq = if is_front { 54.0 } else { 44.0 }
-                            + if is_right { 3.0 } else { 0.0 };
+                        // Heavy bump-stop bottom-out (>=0.80) drops deeper to 38-42 Hz chassis thud
+                        c.imp_freq = if imp >= 0.80 {
+                            39.0 + if is_right { 3.0 } else { 0.0 }
+                        } else if is_front {
+                            54.0 + if is_right { 3.0 } else { 0.0 }
+                        } else {
+                            45.0 + if is_right { 3.0 } else { 0.0 }
+                        };
                     }
                     if matches!(telem.surface[i], SurfaceType::Tarmac) && imp > 0.45 {
                         c.curb_env = (imp * 0.45 * cfg.suspension_gain).min(0.50);
@@ -278,22 +284,28 @@ impl DualSenseHapticSynth {
                 }
             }
 
-            // Layer 3: Configure per-surface spectral band & stone-grain rate
+            // Layer 3: Per-corner surface texture modulated by live 720 Hz road roughness!
             if active && cfg.surface_gain > 0.01 {
+                let rough = telem.surface_roughness[i].clamp(0.0, 1.0);
                 let (bp_hz, q, base_level, grain_rate) = match telem.surface[i] {
-                    SurfaceType::Tarmac => (98.0, 2.2, 0.03 * spd_global, 0.0),
+                    SurfaceType::Tarmac => (
+                        98.0,
+                        2.2,
+                        (0.02 + 0.08 * rough) * spd_global,
+                        0.00010 * rough * spd_global,
+                    ),
                     SurfaceType::Gravel => (
                         142.0 + if is_right { 8.0 } else { 0.0 },
                         1.8,
-                        0.16 * spd_global.sqrt(),
-                        0.00045 * (0.3 + spd_global),
+                        (0.07 + 0.12 * rough.max(0.35)) * spd_global.sqrt(),
+                        0.00050 * (0.25 + rough) * (0.3 + spd_global),
                     ),
-                    SurfaceType::Snow => (92.0, 1.5, 0.09 * spd_global.sqrt(), 0.0),
+                    SurfaceType::Snow => (92.0, 1.5, 0.08 * spd_global.sqrt(), 0.0),
                     SurfaceType::DirtGrass => (
                         126.0,
                         1.6,
-                        0.13 * spd_global.sqrt(),
-                        0.00022 * spd_global,
+                        (0.06 + 0.10 * rough.max(0.3)) * spd_global.sqrt(),
+                        0.00025 * (0.3 + rough) * spd_global,
                     ),
                 };
                 c.bp.configure(bp_hz, q, sr);

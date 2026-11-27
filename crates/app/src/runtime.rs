@@ -23,7 +23,7 @@ use tracing::{info, warn};
 
 pub enum RuntimeCommand {
     SetSource(GameId),
-    SetStageSurface(sim_telemetry::SurfaceType),
+    SetStageSurface(Option<sim_telemetry::SurfaceType>),
     Bench(BenchControl),
     Replay(ReplayControl),
     RefreshRecordings,
@@ -188,7 +188,9 @@ fn run_engine_loop(
                     active_source = src;
                 }
                 RuntimeCommand::SetStageSurface(surface) => {
-                    bench.apply_control(BenchControl::SetSurface(surface));
+                    if let Some(s) = surface {
+                        bench.apply_control(BenchControl::SetSurface(s));
+                    }
                     replay.set_surface(surface);
                     if let Some(rx) = rbr_udp.as_mut() {
                         rx.set_stage_surface(surface);

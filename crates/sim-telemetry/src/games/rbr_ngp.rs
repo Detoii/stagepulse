@@ -173,6 +173,10 @@ struct WheelEstimator {
     bump_defl: f32,
     /// Peak-hold decay for HUD/DSP impact visibility across 720 Hz -> 60 Hz UI sampling.
     impact_hold: f32,
+    /// Previous raw damper piston velocity for 720 Hz high-frequency road-roughness jerk.
+    prev_pv: f32,
+    /// Exponential moving average of `|d(pv)/tick|` (Tarmac ~0.004, Gravel ~0.014, Snow ~0.003).
+    pv_jerk_ema: f32,
 }
 
 impl Default for WheelEstimator {
@@ -186,19 +190,23 @@ impl Default for WheelEstimator {
             droop_defl: 0.30,
             bump_defl: 0.08,
             impact_hold: 0.0,
+            prev_pv: 0.0,
+            pv_jerk_ema: 0.004,
         }
     }
 }
 
 /// Stateful NGP physics telemetry interpreter tracking 720 Hz wheel segment rotation rates,
-/// auto-calibrated tire circumference, per-car redline RPM, and stage pause detection.
+/// auto-calibrated tire circumference, per-corner roughness & auto surface detection,
+/// per-car redline RPM, and stage pause detection.
 pub struct NgpTelemetryState {
     last_steps: Option<u32>,
     last_race_time: f32,
     last_car_index: Option<i32>,
     peak_rpm: f32,
     wheels: [WheelEstimator; 4],
-    pub stage_surface: SurfaceType,
+    /// `None` = automatic per-corner surface classification from 720 Hz damper jerk + tire telemetry.
+    pub surface_override: Option<SurfaceType>,
     frame_counter: u64,
 }
 
@@ -210,7 +218,7 @@ impl Default for NgpTelemetryState {
             last_car_index: None,
             peak_rpm: 7400.0,
             wheels: Default::default(),
-            stage_surface: SurfaceType::Gravel,
+            surface_override: None,
             frame_counter: 0,
         }
     }
@@ -285,6 +293,8 @@ impl NgpTelemetryState {
         let mut damper_vel = [0.0f32; 4];
         let mut impact_intensity = [0.0f32; 4];
         let mut wheel_airborne = [false; 4];
+        let mut surface = [SurfaceType::Tarmac; 4];
+        let mut surface_roughness = [0.0f32; 4];
 
         let raw_susps = raw.car.suspensions;
         for i in 0..4 {
@@ -295,6 +305,7 @@ impl NgpTelemetryState {
             let strut_f = sanitize(s.strut_force);
             let spring_f = sanitize(s.spring_force);
             let pist_v = sanitize(s.damper.piston_velocity);
+            let tire_pressure = sanitize(s.wheel.tire.pressure);
             let cur_seg = s.wheel.tire.current_segment & 0x07;
 
             // Verified NGP sign convention:
@@ -322,11 +333,39 @@ impl NgpTelemetryState {
             };
 
             // Verified NGP sign convention: NEGATIVE pistonVelocity_ = compression!
+            // Raised normal threshold to 0.55 m/s (above Kolvenjaret gravel p95=0.53 m/s) +
+            // explicit bump-stop bottom-out boost when -strutForce exceeds 14,000 N!
             let comp_vel = (-pist_v).max(0.0);
             damper_vel[i] = (-pist_v).clamp(-12.0, 12.0);
-            let inst_impact = ((comp_vel - 0.45) / 2.2).clamp(0.0, 1.0);
+            let vel_impact = ((comp_vel - 0.55) / 2.2).clamp(0.0, 1.0);
+            let bottom_out = (((-strut_f) - 14_000.0) / 16_000.0).clamp(0.0, 1.0);
+            let inst_impact = vel_impact.max(0.72 * bottom_out + 0.28 * vel_impact).clamp(0.0, 1.0);
             w.impact_hold = (w.impact_hold * imp_decay).max(inst_impact);
             impact_intensity[i] = w.impact_hold;
+
+            // 720 Hz per-corner road roughness from high-frequency damper jerk |d(pv)/tick|
+            // Measured Kolvenjaret A/B: Tarmac p50=0.0043, Gravel p50=0.0164 (4x), Snow p50=0.0029
+            let jerk = (pist_v - w.prev_pv).abs();
+            w.prev_pv = pist_v;
+            if !paused && !airborne && ground_speed_kmh > 20.0 {
+                // Smooth over ~0.35 s so left/right shoulder drops react crisply without flickering
+                let j_alpha = if dt > 0.0 { 1.0 - (-dt / 0.35).exp() } else { 0.004 };
+                w.pv_jerk_ema += j_alpha * (jerk.min(0.12) - w.pv_jerk_ema);
+            }
+            surface_roughness[i] = ((w.pv_jerk_ema - 0.002) / 0.022).clamp(0.0, 1.0);
+
+            // Auto surface classifier (empirically calibrated on Kolvenjaret Tarmac/Gravel + Koirakivi Snow):
+            // - Gravel: high 720 Hz damper jerk (3-4x tarmac/snow)
+            // - Snow: narrow studded snow tires run ~280 kPa vs ~207 kPa tarmac / ~225 kPa gravel (even when cold!)
+            surface[i] = if let Some(forced) = self.surface_override {
+                forced
+            } else if w.pv_jerk_ema > 0.0090 {
+                SurfaceType::Gravel
+            } else if tire_pressure > 245_000.0 {
+                SurfaceType::Snow
+            } else {
+                SurfaceType::Tarmac
+            };
 
             // Per-wheel rotational speed estimation via 720 Hz Tire::currentSegment_ (0..=7)
             if !paused {
@@ -422,7 +461,8 @@ impl NgpTelemetryState {
             damper_vel,
             impact_intensity,
             wheel_airborne,
-            surface: [self.stage_surface; 4],
+            surface,
+            surface_roughness,
             rpm_norm,
             throttle,
             brake,
@@ -477,8 +517,8 @@ impl RbrNgpReceiver {
         self.relay_targets = targets;
     }
 
-    pub fn set_stage_surface(&mut self, surface: SurfaceType) {
-        self.parser_state.stage_surface = surface;
+    pub fn set_stage_surface(&mut self, surface: Option<SurfaceType>) {
+        self.parser_state.surface_override = surface;
     }
 
     /// Waits briefly for the first packet, then drains all currently buffered 720 Hz packets
@@ -700,5 +740,74 @@ mod tests {
         let (n, _) = sink.recv_from(&mut relayed).unwrap();
         assert_eq!(n, NGP_PACKET_SIZE);
         assert_eq!(&relayed[0..4], &42u32.to_le_bytes());
+    }
+
+    #[test]
+    fn auto_surface_classifier_validates_against_local_recordings_if_present() {
+        use crate::recorder::SimRecReader;
+        let cases = [
+            (
+                "recordings/rbr_stage341_car6_20261128_002254.simrec",
+                SurfaceType::Tarmac,
+            ),
+            (
+                "recordings/rbr_stage339_car6_20261128_001549.simrec",
+                SurfaceType::Gravel,
+            ),
+            (
+                "recordings/rbr_stage538_car6_20261128_000806.simrec",
+                SurfaceType::Snow,
+            ),
+            (
+                "recordings/rbr_stage541_car6_20261127_235108.simrec",
+                SurfaceType::Gravel,
+            ),
+        ];
+        for (rel, expected) in cases {
+            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(rel);
+            if !p.exists() {
+                continue;
+            }
+            let frames = SimRecReader::open(&p).unwrap().read_all().unwrap();
+            let mut st = NgpTelemetryState::default();
+            let mut counts = [0usize; 4];
+            let mut bottom_out_hits = 0usize;
+            for f in &frames {
+                if let Some(s) = st.update(&f.payload) {
+                    if s.ground_speed_kmh > 35.0 && !s.wheel_airborne[0] {
+                        let idx = match s.surface[0] {
+                            SurfaceType::Tarmac => 0,
+                            SurfaceType::Gravel => 1,
+                            SurfaceType::Snow => 2,
+                            SurfaceType::DirtGrass => 3,
+                        };
+                        counts[idx] += 1;
+                    }
+                    if s.impact_intensity.iter().any(|&v| v >= 0.80) {
+                        bottom_out_hits += 1;
+                    }
+                }
+            }
+            let total: usize = counts.iter().sum();
+            let dom_idx = counts
+                .iter()
+                .enumerate()
+                .max_by_key(|&(_, c)| *c)
+                .map(|(i, _)| i)
+                .unwrap();
+            let got = [
+                SurfaceType::Tarmac,
+                SurfaceType::Gravel,
+                SurfaceType::Snow,
+                SurfaceType::DirtGrass,
+            ][dom_idx];
+            let acc = (counts[dom_idx] as f32 / total.max(1) as f32) * 100.0;
+            println!(
+                "[REAL DATA] {rel} -> classified={got:?} ({acc:.1}% of {total} moving frames, counts={counts:?}, heavy_hits={bottom_out_hits})"
+            );
+            assert_eq!(got, expected, "misclassified {rel}");
+        }
     }
 }

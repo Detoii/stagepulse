@@ -386,6 +386,7 @@ impl SyntheticBenchSource {
             impact_intensity: [0.0; 4],
             wheel_airborne: [false; 4],
             surface: [self.state.surface; 4],
+            surface_roughness: [default_bench_roughness(self.state.surface); 4],
             rpm_norm: (0.25 + 0.72 * (eval.mag_pct as f32 / 100.0)).clamp(0.0, 1.0),
             throttle: if sign > 0.0 {
                 (eval.mag_pct as f32 / 100.0).clamp(0.0, 1.0)
@@ -492,6 +493,7 @@ impl SyntheticBenchSource {
         match sc {
             BenchScenario::FrontLockup => {
                 snap.surface = [SurfaceType::Tarmac; 4];
+                snap.surface_roughness = [0.15; 4];
                 snap.brake = 0.82;
                 snap.rpm_norm = 0.62;
                 apply(
@@ -503,6 +505,7 @@ impl SyntheticBenchSource {
             }
             BenchScenario::GravelDrift => {
                 snap.surface = [SurfaceType::Gravel; 4];
+                snap.surface_roughness = [0.75; 4];
                 snap.throttle = 0.92;
                 snap.rpm_norm = 0.88;
                 apply(
@@ -514,6 +517,7 @@ impl SyntheticBenchSource {
             }
             BenchScenario::CrestJump => {
                 snap.surface = [SurfaceType::Gravel; 4];
+                snap.surface_roughness = [0.75; 4];
                 snap.throttle = 0.45;
                 snap.rpm_norm = 0.74;
                 if t_in_sc < 2.2 {
@@ -536,6 +540,7 @@ impl SyntheticBenchSource {
             }
             BenchScenario::FlCurbHit => {
                 snap.surface = [SurfaceType::Tarmac; 4];
+                snap.surface_roughness = [0.15; 4];
                 snap.throttle = 0.65;
                 snap.brake = 0.18;
                 snap.rpm_norm = 0.70;
@@ -559,6 +564,7 @@ impl SyntheticBenchSource {
             }
             BenchScenario::CleanGravel => {
                 snap.surface = [SurfaceType::Gravel; 4];
+                snap.surface_roughness = [0.75; 4];
                 snap.ground_speed_kmh = 112.0;
                 snap.throttle = 0.78;
                 snap.rpm_norm = 0.72;
@@ -571,6 +577,15 @@ impl SyntheticBenchSource {
             }
         }
         snap
+    }
+}
+
+fn default_bench_roughness(s: SurfaceType) -> f32 {
+    match s {
+        SurfaceType::Tarmac => 0.15,
+        SurfaceType::Gravel => 0.78,
+        SurfaceType::Snow => 0.12,
+        SurfaceType::DirtGrass => 0.65,
     }
 }
 

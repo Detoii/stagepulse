@@ -70,6 +70,8 @@ pub struct TelemetrySnapshot {
     pub wheel_airborne: [bool; 4],
     /// Per-wheel road surface classification.
     pub surface: [SurfaceType; 4],
+    /// Per-wheel high-frequency road roughness (`0.0..=1.0`, derived from 720 Hz damper jerk).
+    pub surface_roughness: [f32; 4],
     /// Normalized engine RPM (`0.0..=1.0`, `>= 0.96` = shift flash / limiter).
     pub rpm_norm: f32,
     /// Driver throttle input (`0.0..=1.0`).
@@ -94,6 +96,7 @@ impl Default for TelemetrySnapshot {
             impact_intensity: [0.0; 4],
             wheel_airborne: [false; 4],
             surface: [SurfaceType::Tarmac; 4],
+            surface_roughness: [0.0; 4],
             rpm_norm: 0.0,
             throttle: 0.0,
             brake: 0.0,

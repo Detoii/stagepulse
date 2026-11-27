@@ -775,6 +775,10 @@ mod tests {
                 "recordings/rbr_stage34_car6_20261128_004543.simrec",
                 SurfaceType::Gravel,
             ),
+            (
+                "recordings/rbr_stage234_car6_20261128_010019.simrec",
+                SurfaceType::Tarmac,
+            ),
         ];
         for (rel, expected) in cases {
             let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

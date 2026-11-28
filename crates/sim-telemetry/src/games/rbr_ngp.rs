@@ -315,12 +315,30 @@ impl NgpTelemetryState {
         };
         let corner_chassis_shock: [f32; 4] = if chassis_shock > 0.0 {
             let dir_den = total_g.max(1.0);
-            // Left bias when sway > 0, right bias when sway < 0
-            let left_w = (0.75 + 0.25 * (ay_g / dir_den)).clamp(0.45, 1.0);
-            let right_w = (0.75 - 0.25 * (ay_g / dir_den)).clamp(0.45, 1.0);
-            // Front bias when surge < 0, rear bias when surge > 0
-            let front_w = (0.80 - 0.20 * (ax_g / dir_den)).clamp(0.55, 1.0);
-            let rear_w = (0.80 + 0.20 * (ax_g / dir_den)).clamp(0.55, 1.0);
+            let lat_ratio = (ay_g / dir_den).clamp(-1.0, 1.0);
+            let long_ratio = (ax_g / dir_den).clamp(-1.0, 1.0);
+            // Pure frontal hit (lat_ratio=0) keeps 1.0 on both grips; pure side swipe
+            // (lat_ratio=+1 left / -1 right) pans strongly (1.0 vs 0.30) to the struck side.
+            let left_w = if lat_ratio < 0.0 {
+                (1.0 + 0.70 * lat_ratio).clamp(0.30, 1.0)
+            } else {
+                1.0
+            };
+            let right_w = if lat_ratio > 0.0 {
+                (1.0 - 0.70 * lat_ratio).clamp(0.30, 1.0)
+            } else {
+                1.0
+            };
+            let front_w = if long_ratio > 0.0 {
+                (1.0 - 0.35 * long_ratio).clamp(0.65, 1.0)
+            } else {
+                1.0
+            };
+            let rear_w = if long_ratio < 0.0 {
+                (1.0 + 0.35 * long_ratio).clamp(0.65, 1.0)
+            } else {
+                1.0
+            };
             [
                 (chassis_shock * left_w * front_w).clamp(0.0, 1.0),
                 (chassis_shock * right_w * front_w).clamp(0.0, 1.0),
@@ -845,6 +863,10 @@ mod tests {
             (
                 "recordings/rbr_stage34_car6_20261128_013128.simrec",
                 SurfaceType::Gravel,
+            ),
+            (
+                "recordings/rbr_stage259_car6_20261128_015013.simrec",
+                SurfaceType::Snow,
             ),
         ];
         for (rel, expected) in cases {

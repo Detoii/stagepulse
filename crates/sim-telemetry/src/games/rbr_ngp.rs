@@ -202,6 +202,9 @@ impl Default for WheelEstimator {
 pub struct NgpTelemetryState {
     last_steps: Option<u32>,
     last_race_time: f32,
+    /// Penalty-free monotonic simulation clock (seconds) so RBR's +35s CFH / cut penalties
+    /// on `stage.race_time` never corrupt 720 Hz wheel-segment velocity timing.
+    sim_time: f64,
     last_car_index: Option<i32>,
     peak_rpm: f32,
     wheels: [WheelEstimator; 4],
@@ -215,6 +218,7 @@ impl Default for NgpTelemetryState {
         Self {
             last_steps: None,
             last_race_time: 0.0,
+            sim_time: 0.0,
             last_car_index: None,
             peak_rpm: 7400.0,
             wheels: Default::default(),
@@ -230,6 +234,7 @@ impl NgpTelemetryState {
         self.peak_rpm = 7400.0;
         self.wheels = Default::default();
         self.last_race_time = 0.0;
+        self.sim_time = 0.0;
         self.last_steps = None;
     }
 
@@ -245,13 +250,25 @@ impl NgpTelemetryState {
             self.reset_for_car(car_index);
         }
 
-        let paused = self.last_steps.is_some_and(|prev| prev == total_steps);
+        let prev_steps = self.last_steps;
+        let paused = prev_steps.is_some_and(|prev| prev == total_steps);
         self.last_steps = Some(total_steps);
 
-        let dt = (race_time - self.last_race_time).clamp(0.0, 0.25);
+        let raw_drt = race_time - self.last_race_time;
+        let dt = if raw_drt > 0.5 {
+            // CFH (+35s) or cut penalty jump on `race_time`: derive true tick dt from `total_steps`.
+            let dsteps = prev_steps.map_or(1, |p| total_steps.saturating_sub(p));
+            (dsteps as f32 / 720.5).clamp(0.0, 0.25)
+        } else {
+            raw_drt.clamp(0.0, 0.25)
+        };
         if race_time > self.last_race_time {
             self.last_race_time = race_time;
         }
+        if !paused {
+            self.sim_time += dt as f64;
+        }
+        let sim_t = self.sim_time as f32;
 
         let steering = sanitize(raw.control.steering).clamp(-1.0, 1.0);
         let throttle = sanitize(raw.control.throttle).clamp(0.0, 1.0);
@@ -440,7 +457,7 @@ impl NgpTelemetryState {
                 match w.last_seg {
                     None => {
                         w.last_seg = Some(cur_seg);
-                        w.last_seg_change_time = race_time;
+                        w.last_seg_change_time = sim_t;
                         w.est_wheel_speed_mps = ground_speed_mps;
                     }
                     Some(prev_seg) => {
@@ -449,9 +466,9 @@ impl NgpTelemetryState {
                         let seg_steps = step_fwd.min(step_rev);
 
                         if seg_steps > 0 {
-                            let seg_dt = (race_time - w.last_seg_change_time).max(0.0012);
+                            let seg_dt = (sim_t - w.last_seg_change_time).max(0.0012);
                             w.last_seg = Some(cur_seg);
-                            w.last_seg_change_time = race_time;
+                            w.last_seg_change_time = sim_t;
 
                             // Auto-calibrate tire segment arc length strictly during straight,
                             // low-G coasting so gravel power slip or inside/outside cornering
@@ -479,7 +496,7 @@ impl NgpTelemetryState {
                             w.est_wheel_speed_mps += 0.32 * (inst_mps - w.est_wheel_speed_mps);
                         } else {
                             // No segment transition yet: if stalled longer than expected -> lockup decay!
-                            let since_change = (race_time - w.last_seg_change_time).max(0.0);
+                            let since_change = (sim_t - w.last_seg_change_time).max(0.0);
                             if ground_speed_mps > 2.0 {
                                 let upper_bound_mps =
                                     (w.seg_length_m / since_change.max(0.004)).min(110.0);
@@ -831,52 +848,55 @@ mod tests {
         let cases = [
             (
                 "recordings/rbr_stage341_car6_20261128_002254.simrec",
-                SurfaceType::Tarmac,
+                Some(SurfaceType::Tarmac),
             ),
             (
                 "recordings/rbr_stage339_car6_20261128_001549.simrec",
-                SurfaceType::Gravel,
+                Some(SurfaceType::Gravel),
             ),
             (
                 "recordings/rbr_stage538_car6_20261128_000806.simrec",
-                SurfaceType::Snow,
+                Some(SurfaceType::Snow),
             ),
             (
                 "recordings/rbr_stage541_car6_20261127_235108.simrec",
-                SurfaceType::Gravel,
+                Some(SurfaceType::Gravel),
             ),
             (
                 "recordings/rbr_stage34_car6_20261128_004543.simrec",
-                SurfaceType::Gravel,
+                Some(SurfaceType::Gravel),
             ),
             (
                 "recordings/rbr_stage234_car6_20261128_010019.simrec",
-                SurfaceType::Tarmac,
+                Some(SurfaceType::Tarmac),
             ),
             (
                 "recordings/rbr_stage259_car6_20261128_011208.simrec",
-                SurfaceType::Snow,
+                Some(SurfaceType::Snow),
             ),
             (
                 "recordings/rbr_stage33_car6_20261128_011805.simrec",
-                SurfaceType::Gravel,
+                Some(SurfaceType::Gravel),
             ),
             (
                 "recordings/rbr_stage34_car6_20261128_013128.simrec",
-                SurfaceType::Gravel,
+                Some(SurfaceType::Gravel),
             ),
             (
                 "recordings/rbr_stage259_car6_20261128_015013.simrec",
-                SurfaceType::Snow,
+                Some(SurfaceType::Snow),
             ),
             (
                 "recordings/rbr_stage234_car6_20261128_020330.simrec",
-                SurfaceType::Tarmac,
+                Some(SurfaceType::Tarmac),
             ),
             (
                 "recordings/rbr_stage437_car6_20261128_024515.simrec",
-                SurfaceType::Snow,
+                Some(SurfaceType::Snow),
             ),
+            // Mixed ~50/50 Tarmac+BlackIce+SnowOnGravel on Tarmac Dry/Wet tires
+            ("recordings/rbr_stage565_car6_20261128_025400.simrec", None),
+            ("recordings/rbr_stage565_car6_20261128_025854.simrec", None),
         ];
         for (rel, expected) in cases {
             let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -891,6 +911,9 @@ mod tests {
             let mut bottom_out_hits = 0usize;
             for f in &frames {
                 if let Some(s) = st.update(&f.payload) {
+                    assert!(s.ground_speed_kmh.is_finite());
+                    assert!(s.slip_pct.iter().all(|v| v.is_finite()));
+                    assert!(s.impact_intensity.iter().all(|v| v.is_finite()));
                     if s.ground_speed_kmh > 35.0 && !s.is_all_airborne() {
                         let idx = match s.dominant_surface() {
                             SurfaceType::Tarmac => 0,
@@ -922,7 +945,9 @@ mod tests {
             println!(
                 "[REAL DATA] {rel} -> classified={got:?} ({acc:.1}% of {total} moving frames, counts={counts:?}, heavy_hits={bottom_out_hits})"
             );
-            assert_eq!(got, expected, "misclassified {rel}");
+            if let Some(exp) = expected {
+                assert_eq!(got, exp, "misclassified {rel}");
+            }
         }
     }
 }

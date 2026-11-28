@@ -2,7 +2,7 @@
 
 use crate::hud::{HudAnchor, HudConfig, HudLayout, HudSnapshot, draw_hud_in_ui};
 use egui::{Color32, RichText, Ui};
-use egui_plot::{Line, Plot, PlotPoints};
+use egui_plot::{Legend, Line, Plot, PlotPoints};
 use haptics_dsp::{HapticConfig, SweepPoint};
 use platform_io::{
     ActiveBackend, AudioDeviceInfo, AudioHealth, BackendPreference, ControllerConfig,
@@ -70,6 +70,7 @@ pub struct UiRuntimeView<'a> {
     pub udp_relay_csv: &'a mut String,
     pub recording_active: bool,
     pub auto_record_live: &'a mut bool,
+    pub has_unsaved_changes: bool,
     pub overlay_backend_label: &'a str,
 }
 
@@ -160,7 +161,21 @@ pub fn draw_main_panel(
             ui.selectable_value(active_tab, MainTab::BenchCalibration, "Bench & IMU Calibration");
             ui.selectable_value(active_tab, MainTab::OverlayDiagnostics, "Overlay & Diagnostics");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Save Config").clicked() {
+                let save_btn = if view.has_unsaved_changes {
+                    egui::Button::new(
+                        RichText::new("Save Config *")
+                            .strong()
+                            .color(Color32::from_rgb(15, 23, 42)),
+                    )
+                    .fill(Color32::from_rgb(250, 204, 21))
+                } else {
+                    egui::Button::new("Save Config")
+                };
+                if ui
+                    .add(save_btn)
+                    .on_hover_text("Persist current haptics, trigger, HUD, and UDP settings to config.toml")
+                    .clicked()
+                {
                     actions.push(AppAction::SaveConfig);
                 }
             });
@@ -342,12 +357,27 @@ fn draw_live_telemetry_tab(
 
     ui.add_space(8.0);
     ui.group(|ui| {
-        ui.label(RichText::new("Rolling Slip & VCM Output Trace").strong());
+        ui.label(RichText::new("Rolling Slip & VCM Output Trace (6 s window)").strong());
         let plot_h = (ui.available_height() - 12.0).clamp(180.0, 440.0);
+        let x_max = view
+            .slip_history
+            .last()
+            .map(|p| p[0])
+            .unwrap_or(6.0)
+            .max(6.0);
+        let x_min = (x_max - 6.0).max(0.0);
         Plot::new("live_trace_plot")
             .height(plot_h)
-            .include_y(-1.0)
-            .include_y(1.0)
+            .allow_drag(false)
+            .allow_zoom(false)
+            .allow_scroll(false)
+            .allow_boxed_zoom(false)
+            .reset()
+            .include_x(x_min)
+            .include_x(x_max)
+            .include_y(-1.05)
+            .include_y(1.05)
+            .legend(Legend::default())
             .show(ui, |plot_ui| {
                 plot_ui.line(
                     Line::new(
@@ -380,21 +410,46 @@ fn draw_tuning_tab(
     ctrl_cfg: &mut ControllerConfig,
     _actions: &mut Vec<AppAction>,
 ) {
-    // Quick surface presets
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Surface Presets:").strong());
-        if ui.button("Tarmac").clicked() {
-            *haptic_cfg = HapticConfig::preset_tarmac();
-        }
-        if ui.button("Gravel").clicked() {
-            *haptic_cfg = HapticConfig::preset_gravel();
-        }
-        if ui.button("Snow").clicked() {
-            *haptic_cfg = HapticConfig::preset_snow();
-        }
-        if ui.button("Reset Default").clicked() {
-            *haptic_cfg = HapticConfig::default();
-        }
+    // Quick-load starting presets (clear live vs. saved semantics)
+    ui.group(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Load Starting Preset:").strong());
+            if ui
+                .button("Tarmac")
+                .on_hover_text("Copy Tarmac starting gains into the live VCM sliders below")
+                .clicked()
+            {
+                *haptic_cfg = HapticConfig::preset_tarmac();
+            }
+            if ui
+                .button("Gravel")
+                .on_hover_text("Copy Gravel starting gains into the live VCM sliders below")
+                .clicked()
+            {
+                *haptic_cfg = HapticConfig::preset_gravel();
+            }
+            if ui
+                .button("Snow")
+                .on_hover_text("Copy Snow starting gains into the live VCM sliders below")
+                .clicked()
+            {
+                *haptic_cfg = HapticConfig::preset_snow();
+            }
+            if ui
+                .button("Reset Default")
+                .on_hover_text("Restore factory default VCM gains")
+                .clicked()
+            {
+                *haptic_cfg = HapticConfig::default();
+            }
+        });
+        ui.label(
+            RichText::new(
+                "All changes apply live to your DualSense immediately. Presets load starting values into the sliders below; click 'Save Config' in the top bar to persist across restarts.",
+            )
+            .small()
+            .weak(),
+        );
     });
 
     ui.add_space(8.0);
@@ -403,39 +458,61 @@ fn draw_tuning_tab(
         cols[0].group(|ui| {
             ui.label(RichText::new("3-Layer Procedural VCM Haptics").strong());
             ui.checkbox(&mut haptic_cfg.enabled, "Enable Procedural Haptics");
-            ui.add(egui::Slider::new(&mut haptic_cfg.master_gain, 0.0..=1.0).text("Master Gain"));
-            ui.add(
-                egui::Slider::new(&mut haptic_cfg.slip_threshold_pct, 2.0..=25.0)
-                    .text("Slip Deadzone (%)"),
+            wide_slider(ui, "Master Gain", &mut haptic_cfg.master_gain, 0.0..=1.0, "");
+            wide_slider(
+                ui,
+                "Slip Deadzone",
+                &mut haptic_cfg.slip_threshold_pct,
+                2.0..=25.0,
+                "%",
             );
             ui.separator();
             ui.label(RichText::new("Layer 1: Wheel-Speed Slip (Equal-Force Balance)").weak());
-            ui.add(
-                egui::Slider::new(&mut haptic_cfg.front_gain, 0.0..=1.2)
-                    .text("Front Axle Gain (100-138 Hz)"),
+            wide_slider(
+                ui,
+                "Front Axle Gain (100-138 Hz)",
+                &mut haptic_cfg.front_gain,
+                0.0..=1.2,
+                "",
             );
-            ui.add(
-                egui::Slider::new(&mut haptic_cfg.rear_gain, 0.0..=1.2)
-                    .text("Rear Axle Gain (54-78 Hz, ~0.68 balanced)"),
+            wide_slider(
+                ui,
+                "Rear Axle Gain (54-78 Hz, ~0.68 balanced)",
+                &mut haptic_cfg.rear_gain,
+                0.0..=1.2,
+                "",
             );
-            ui.add(
-                egui::Slider::new(&mut haptic_cfg.right_detune_hz, 0.0..=8.0)
-                    .text("Right Grip Detune (Hz)"),
+            wide_slider(
+                ui,
+                "Right Grip Detune",
+                &mut haptic_cfg.right_detune_hz,
+                0.0..=8.0,
+                " Hz",
             );
             ui.separator();
             ui.label(RichText::new("Layers 2 & 3: Suspension & Road Surface").weak());
-            ui.add(
-                egui::Slider::new(&mut haptic_cfg.suspension_gain, 0.0..=1.0)
-                    .text("Suspension & Curb Impacts"),
+            wide_slider(
+                ui,
+                "Suspension & Curb Impacts",
+                &mut haptic_cfg.suspension_gain,
+                0.0..=1.0,
+                "",
             );
-            ui.add(
-                egui::Slider::new(&mut haptic_cfg.surface_gain, 0.0..=1.0)
-                    .text("Road Surface Texture Bed"),
+            wide_slider(
+                ui,
+                "Road Surface Texture Bed",
+                &mut haptic_cfg.surface_gain,
+                0.0..=1.0,
+                "",
             );
-            ui.add(
-                egui::Slider::new(&mut haptic_cfg.surface_duck_amount, 0.0..=0.95)
-                    .text("Slip Sidechain Ducking"),
+            wide_slider(
+                ui,
+                "Slip Sidechain Ducking",
+                &mut haptic_cfg.surface_duck_amount,
+                0.0..=0.95,
+                "",
             );
+            ui.add_space(2.0);
             ui.checkbox(
                 &mut haptic_cfg.airborne_droop_gate,
                 "Airborne Droop Gating (weightless silence mid-jump)",
@@ -459,13 +536,19 @@ fn draw_tuning_tab(
                     .weak(),
             );
             ui.add_space(4.0);
-            ui.add(
-                egui::Slider::new(&mut ctrl_cfg.triggers.strength, 0.0..=1.0)
-                    .text("Trigger Intensity"),
+            wide_slider(
+                ui,
+                "Trigger Intensity",
+                &mut ctrl_cfg.triggers.strength,
+                0.0..=1.0,
+                "",
             );
-            ui.add(
-                egui::Slider::new(&mut ctrl_cfg.triggers.slip_threshold_pct, 2.0..=30.0)
-                    .text("Trigger Slip Threshold (%)"),
+            wide_slider(
+                ui,
+                "Trigger Slip Threshold",
+                &mut ctrl_cfg.triggers.slip_threshold_pct,
+                2.0..=30.0,
+                "%",
             );
             ui.checkbox(
                 &mut ctrl_cfg.triggers.rev_limiter_pulse,
@@ -476,13 +559,19 @@ fn draw_tuning_tab(
                 "Optional L2 Soft Bite-Point Cue (off by default)",
             );
             if ctrl_cfg.triggers.soft_bite_point_enabled {
-                ui.add(
-                    egui::Slider::new(&mut ctrl_cfg.triggers.soft_bite_point_pos, 2..=7)
-                        .text("Bite Zone (2..7)"),
+                wide_slider(
+                    ui,
+                    "Bite Zone (2..7)",
+                    &mut ctrl_cfg.triggers.soft_bite_point_pos,
+                    2..=7,
+                    "",
                 );
-                ui.add(
-                    egui::Slider::new(&mut ctrl_cfg.triggers.soft_bite_point_strength, 1..=3)
-                        .text("Bite Cue Strength (1..3)"),
+                wide_slider(
+                    ui,
+                    "Bite Cue Strength (1..3)",
+                    &mut ctrl_cfg.triggers.soft_bite_point_strength,
+                    1..=3,
+                    "",
                 );
             }
 
@@ -493,13 +582,19 @@ fn draw_tuning_tab(
                 &mut ctrl_cfg.leds.player_leds_rpm_bar,
                 "Progressive 5-LED Touchpad RPM Bar",
             );
-            ui.add(
-                egui::Slider::new(&mut ctrl_cfg.leds.yellow_rpm_pct, 0.50..=0.90)
-                    .text("Yellow RPM Threshold"),
+            wide_slider(
+                ui,
+                "Yellow RPM Threshold",
+                &mut ctrl_cfg.leds.yellow_rpm_pct,
+                0.50..=0.90,
+                "",
             );
-            ui.add(
-                egui::Slider::new(&mut ctrl_cfg.leds.red_rpm_pct, 0.70..=0.98)
-                    .text("Red RPM Threshold"),
+            wide_slider(
+                ui,
+                "Red RPM Threshold",
+                &mut ctrl_cfg.leds.red_rpm_pct,
+                0.70..=0.98,
+                "",
             );
         });
     });
@@ -540,10 +635,7 @@ fn draw_bench_tab(
                 "Phase: {} ({:.1}s / 60.0s)",
                 view.bench_state.phase_label, t
             ));
-            if ui
-                .add(egui::Slider::new(&mut t, 0.0..=60.0).text("Seek (s)"))
-                .changed()
-            {
+            if wide_slider(ui, "Seek Timeline", &mut t, 0.0..=60.0, " s") {
                 actions.push(AppAction::Bench(BenchControl::Seek(t)));
             }
 
@@ -662,6 +754,14 @@ fn draw_bench_tab(
 
             Plot::new("imu_sweep_plot")
                 .height(220.0)
+                .allow_drag(false)
+                .allow_zoom(false)
+                .allow_scroll(false)
+                .allow_boxed_zoom(false)
+                .reset()
+                .include_x(40.0)
+                .include_x(180.0)
+                .include_y(0.0)
                 .x_axis_label("Frequency (Hz)")
                 .y_axis_label("IMU accelStd")
                 .show(ui, |plot_ui| {
@@ -723,10 +823,10 @@ fn draw_diagnostics_tab(
                         ui.selectable_value(&mut hud_cfg.anchor, a, a.display_name());
                     }
                 });
-            ui.add(egui::Slider::new(&mut hud_cfg.margin_x, -400..=400).text("Offset X (px)"));
-            ui.add(egui::Slider::new(&mut hud_cfg.margin_y, 0..=400).text("Margin Y (px)"));
-            ui.add(egui::Slider::new(&mut hud_cfg.scale, 0.7..=2.0).text("HUD Scale"));
-            ui.add(egui::Slider::new(&mut hud_cfg.opacity, 0.30..=1.0).text("Opacity"));
+            wide_slider(ui, "Offset X", &mut hud_cfg.margin_x, -400..=400, " px");
+            wide_slider(ui, "Margin Y", &mut hud_cfg.margin_y, 0..=400, " px");
+            wide_slider(ui, "HUD Scale", &mut hud_cfg.scale, 0.7..=2.0, "x");
+            wide_slider(ui, "Opacity", &mut hud_cfg.opacity, 0.30..=1.0, "");
             ui.checkbox(&mut hud_cfg.show_suspension_rails, "Show Suspension Travel Rails");
             ui.checkbox(&mut hud_cfg.show_actuator_mirror, "Show Actuator Mirror Strip");
             ui.checkbox(&mut hud_cfg.show_numbers, "Show Signed Slip % Numbers");
@@ -889,4 +989,26 @@ fn draw_meter_bar(ui: &mut Ui, frac: f32, fill: Color32) {
         fill_rect.max.x = rect.min.x + rect.width() * frac;
         p.rect_filled(fill_rect, 3.0, fill);
     }
+}
+
+/// Full-width slider with clean top label so controls use available horizontal space
+/// cleanly across Tuning, Bench, and Overlay panels.
+fn wide_slider<Num: egui::emath::Numeric>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut Num,
+    range: std::ops::RangeInclusive<Num>,
+    suffix: &str,
+) -> bool {
+    ui.add_space(3.0);
+    ui.label(RichText::new(label).color(Color32::from_rgb(203, 213, 225)));
+    let prev_w = ui.spacing().slider_width;
+    ui.spacing_mut().slider_width = (ui.available_width() - 82.0).clamp(160.0, 440.0);
+    let mut slider = egui::Slider::new(value, range);
+    if !suffix.is_empty() {
+        slider = slider.suffix(suffix);
+    }
+    let resp = ui.add(slider);
+    ui.spacing_mut().slider_width = prev_w;
+    resp.changed()
 }

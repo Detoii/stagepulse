@@ -27,6 +27,7 @@ struct StagePulseApp {
     vcm_right_history: VecDeque<[f64; 2]>,
     last_sent_haptics: haptics_dsp::HapticConfig,
     last_sent_ctrl: platform_io::ControllerConfig,
+    saved_cfg_toml: String,
     status_toast: Option<String>,
 }
 
@@ -34,6 +35,7 @@ impl StagePulseApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_dark_motorsport_theme(&cc.egui_ctx);
         let cfg = AppConfig::load();
+        let saved_cfg_toml = toml::to_string(&cfg).unwrap_or_default();
         let mut runtime = StagePulseRuntime::spawn(&cfg);
 
         #[cfg(target_os = "linux")]
@@ -56,6 +58,7 @@ impl StagePulseApp {
             vcm_right_history: VecDeque::with_capacity(HISTORY_LEN),
             last_sent_haptics,
             last_sent_ctrl,
+            saved_cfg_toml,
             status_toast: None,
         }
     }
@@ -113,6 +116,8 @@ impl eframe::App for StagePulseApp {
         let lv_vec: Vec<[f64; 2]> = self.vcm_left_history.iter().copied().collect();
         let rv_vec: Vec<[f64; 2]> = self.vcm_right_history.iter().copied().collect();
         let overlay_label = self.overlay_backend_label();
+        let has_unsaved_changes =
+            toml::to_string(&self.cfg).unwrap_or_default() != self.saved_cfg_toml;
 
         let actions = {
             let mut view = UiRuntimeView {
@@ -136,6 +141,7 @@ impl eframe::App for StagePulseApp {
                 udp_relay_csv: &mut self.cfg.udp_relay_csv,
                 recording_active: snap.recording_active,
                 auto_record_live: &mut self.cfg.auto_record_live,
+                has_unsaved_changes,
                 overlay_backend_label: overlay_label,
             };
 
@@ -221,6 +227,7 @@ impl eframe::App for StagePulseApp {
                 AppAction::SaveConfig => match self.cfg.save() {
                     Ok(p) => {
                         info!("Saved config to {}", p.display());
+                        self.saved_cfg_toml = toml::to_string(&self.cfg).unwrap_or_default();
                         self.status_toast = Some(format!("Saved {}", p.display()));
                     }
                     Err(e) => {
@@ -296,6 +303,30 @@ fn apply_dark_motorsport_theme(ctx: &egui::Context) {
     visuals.extreme_bg_color = egui::Color32::from_rgb(9, 12, 18);
     visuals.selection.bg_fill = egui::Color32::from_rgb(14, 116, 144);
     ctx.set_visuals(visuals);
+
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        use egui::{FontFamily, FontId, TextStyle};
+        style.text_styles.insert(
+            TextStyle::Heading,
+            FontId::new(18.5, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Body,
+            FontId::new(14.5, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Button,
+            FontId::new(14.0, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Small,
+            FontId::new(12.5, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Monospace,
+            FontId::new(13.5, FontFamily::Monospace),
+        );
+    });
 }
 
 fn run_self_check() {

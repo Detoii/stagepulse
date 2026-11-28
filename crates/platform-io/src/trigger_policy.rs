@@ -38,7 +38,7 @@ impl TriggerPhilosophy {
     pub fn description(self) -> &'static str {
         match self {
             Self::MotorsportPurist => {
-                "Light 1→2/8 brake slope, crisp scrub chatter at incipient lockup, deeper chatter at full lockup; R2 vibrates on wheelspin."
+                "Light 1-to-2/8 brake slope, crisp scrub chatter at incipient lockup, deeper chatter at full lockup; R2 vibrates on wheelspin."
             }
             Self::DynamicLoadAware => {
                 "Modulates light resistance from real suspension load—goes weightless over crests so you feel unloaded tires instantly."

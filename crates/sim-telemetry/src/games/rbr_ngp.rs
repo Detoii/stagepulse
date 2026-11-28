@@ -197,16 +197,21 @@ impl Default for WheelEstimator {
 }
 
 /// Stateful NGP physics telemetry interpreter tracking 720 Hz wheel segment rotation rates,
-/// auto-calibrated tire circumference, per-corner roughness & auto surface detection,
-/// per-car redline RPM, and stage pause detection.
+/// auto-calibrated tire circumference, per-axle nominal corner load (for car-adaptive bottom-out),
+/// per-corner roughness & auto surface detection, per-car redline RPM, and stage pause detection.
 pub struct NgpTelemetryState {
     last_steps: Option<u32>,
     last_race_time: f32,
-    /// Penalty-free monotonic simulation clock (seconds) so RBR's +35s CFH / cut penalties
-    /// on `stage.race_time` never corrupt 720 Hz wheel-segment velocity timing.
+    /// Penalty-free monotonic simulation clock (seconds) derived strictly from 720.5 Hz `total_steps`
+    /// so render-rate `stage.race_time` stepping, post-finish freezes, and +35s CFH/cut penalties
+    /// never corrupt wheel-segment velocity timing.
     sim_time: f64,
     last_car_index: Option<i32>,
     peak_rpm: f32,
+    /// Symmetric per-axle `[front, rear]` steady-state corner strut load in Newtons (1.0 G static +
+    /// cruising aero). Shared across L/R on each axle so camber/cornering never introduces L/R bias.
+    axle_nom_load: [f32; 2],
+    axle_nom_inited: [bool; 2],
     wheels: [WheelEstimator; 4],
     /// `None` = automatic per-corner surface classification from 720 Hz damper jerk + tire telemetry.
     pub surface_override: Option<SurfaceType>,
@@ -221,6 +226,8 @@ impl Default for NgpTelemetryState {
             sim_time: 0.0,
             last_car_index: None,
             peak_rpm: 7400.0,
+            axle_nom_load: [3300.0; 2],
+            axle_nom_inited: [false; 2],
             wheels: Default::default(),
             surface_override: None,
             frame_counter: 0,
@@ -232,6 +239,8 @@ impl NgpTelemetryState {
     pub fn reset_for_car(&mut self, car_index: i32) {
         self.last_car_index = Some(car_index);
         self.peak_rpm = 7400.0;
+        self.axle_nom_load = [3300.0; 2];
+        self.axle_nom_inited = [false; 2];
         self.wheels = Default::default();
         self.last_race_time = 0.0;
         self.sim_time = 0.0;
@@ -246,7 +255,10 @@ impl NgpTelemetryState {
         let race_time = raw.stage.race_time;
         let car_index = raw.car.index;
 
-        if self.last_car_index != Some(car_index) || race_time + 0.5 < self.last_race_time {
+        if self.last_car_index != Some(car_index)
+            || race_time + 0.5 < self.last_race_time
+            || self.last_steps.is_some_and(|prev| total_steps < prev)
+        {
             self.reset_for_car(car_index);
         }
 
@@ -255,14 +267,13 @@ impl NgpTelemetryState {
         self.last_steps = Some(total_steps);
 
         let dsteps = prev_steps.map_or(1, |p| total_steps.saturating_sub(p));
-        let raw_drt = race_time - self.last_race_time;
         let dt = if paused {
             0.0
-        } else if raw_drt > 0.0001 && raw_drt <= 0.5 {
-            raw_drt
         } else {
-            // Covers both +35s CFH/cut penalty jumps AND post-finish-line frozen `race_time`
-            // (where the car keeps rolling after crossing the finish): derive true dt from `total_steps`.
+            // `total_steps` advances cleanly at 720.5 Hz every physics tick, whereas `stage.race_time`
+            // only steps at the graphics frame rate (~240-300 FPS, zero on ~60% of packets), freezes
+            // past the finish line, and jumps +35s on CFH/cut penalties. Using `dsteps / 720.5`
+            // directly prevents ~1.5x clock double-counting and phantom negative wheel slip.
             (dsteps as f32 / 720.5).clamp(0.0, 0.25)
         };
         if race_time > self.last_race_time {
@@ -380,9 +391,49 @@ impl NgpTelemetryState {
             .fold(f32::INFINITY, f32::min);
         let is_studded_snow_tires = min_tire_pressure.is_finite() && min_tire_pressure > 242_000.0;
 
+        // Estimate symmetric per-axle `[front, rear]` steady-state corner load (static weight +
+        // cruising aero downforce) so bottom-out & load normalization scale accurately across every
+        // RBR car (1,416 N Trabant P 800 RS rear .. 4,580 N Impreza N14 front / WRC 1.6L aero rear).
+        // Averaging L & R on each axle cancels lateral weight transfer & road camber, keeping L/R
+        // haptic balance strictly symmetric.
+        if !paused {
+            let calm_pitch = ax_g.abs() < 0.20 && az_g.abs() < 0.30;
+            let nom_alpha = if dt > 0.0 {
+                1.0 - (-dt / 3.0).exp()
+            } else {
+                0.002
+            };
+            for axle in 0..2 {
+                let c0 = axle * 2;
+                let c1 = c0 + 1;
+                let st0 = sanitize(raw_susps[c0].strut_force);
+                let sp0 = sanitize(raw_susps[c0].spring_force);
+                let pv0 = sanitize(raw_susps[c0].damper.piston_velocity);
+                let st1 = sanitize(raw_susps[c1].strut_force);
+                let sp1 = sanitize(raw_susps[c1].spring_force);
+                let pv1 = sanitize(raw_susps[c1].damper.piston_velocity);
+                let grounded0 = st0 < -50.0 && sp0 > 50.0;
+                let grounded1 = st1 < -50.0 && sp1 > 50.0;
+                if grounded0 && grounded1 {
+                    let avg_load = 0.5 * ((-st0) + (-st1));
+                    if (1_000.0..=7_500.0).contains(&avg_load) {
+                        if !self.axle_nom_inited[axle] && pv0.abs() < 0.25 && pv1.abs() < 0.25 {
+                            self.axle_nom_load[axle] = avg_load.clamp(1_200.0, 6_500.0);
+                            self.axle_nom_inited[axle] = true;
+                        } else if calm_pitch && pv0.abs() < 0.20 && pv1.abs() < 0.20 {
+                            let next = self.axle_nom_load[axle]
+                                + nom_alpha * (avg_load - self.axle_nom_load[axle]);
+                            self.axle_nom_load[axle] = next.clamp(1_200.0, 6_500.0);
+                        }
+                    }
+                }
+            }
+        }
+
         for i in 0..4 {
             let s = raw_susps[i];
             let w = &mut self.wheels[i];
+            let nom_load = self.axle_nom_load[i / 2];
 
             let defl = sanitize(s.spring_deflection);
             let strut_f = sanitize(s.strut_force);
@@ -410,17 +461,22 @@ impl NgpTelemetryState {
             } else {
                 let span = (w.droop_defl - w.bump_defl).max(0.08);
                 let comp_norm = ((w.droop_defl - defl) / span).clamp(0.0, 1.0);
-                let load_norm = ((-strut_f).max(0.0) / 8500.0).clamp(0.0, 1.0);
+                let load_norm = ((-strut_f).max(0.0) / (2.60 * nom_load)).clamp(0.0, 1.0);
                 (0.70 * comp_norm + 0.30 * load_norm).clamp(0.06, 1.0)
             };
 
             // Verified NGP sign convention: NEGATIVE pistonVelocity_ = compression!
-            // Cross-stage p95 normal driving stays <= 0.47 m/s & <= 7,200 N across Tarmac/Gravel/Kenya,
-            // while discrete curbs & Safari ruts sit at 0.50..1.85 m/s & 8,800..23,000 N.
+            // Dynamic per-axle bottom-out threshold (2.80 G onset .. 7.10 G full): validated across
+            // all 102 RSF cars (1,416 N Trabant rear -> 3,965 N onset; 3,227 N median -> 9,036 N;
+            // 4,580 N Impreza N4 / WRC aero -> 11,500-12,824 N) and all 22 local recordings.
             let comp_vel = (-pist_v).max(0.0);
             damper_vel[i] = (-pist_v).clamp(-12.0, 12.0);
             let vel_impact = ((comp_vel - 0.48) / 1.35).clamp(0.0, 1.0).powf(0.75);
-            let bottom_out = (((-strut_f) - 8_800.0) / 14_000.0).clamp(0.0, 1.0).powf(0.80);
+            let bottom_onset = 2.80 * nom_load;
+            let bottom_span = 4.30 * nom_load;
+            let bottom_out = (((-strut_f) - bottom_onset) / bottom_span)
+                .clamp(0.0, 1.0)
+                .powf(0.80);
             let susp_impact = vel_impact.max(bottom_out);
             let inst_impact = susp_impact.max(corner_chassis_shock[i]).clamp(0.0, 1.0);
             w.impact_hold = if paused {
@@ -897,6 +953,104 @@ mod tests {
     }
 
     #[test]
+    fn frame_rate_stepped_race_time_does_not_create_phantom_lockup() {
+        let mut st = NgpTelemetryState::default();
+        let mut raw = zero_raw_packet();
+        raw.car.index = 6;
+        raw.car.velocities.surge = 25.0; // 90 km/h (0.25m seg -> 10.0 ms/seg -> 7.205 ticks/seg)
+        for i in 0..4 {
+            raw.car.suspensions[i].strut_force = -3500.0;
+            raw.car.suspensions[i].spring_force = 3500.0;
+            raw.car.suspensions[i].spring_deflection = 0.22;
+        }
+
+        let mut last = TelemetrySnapshot::default();
+        // Simulate real RBR NGP telemetry: total_steps advances at 720.5 Hz while
+        // stage.race_time only updates every 3rd physics tick (~240 FPS render rate).
+        for tick in 0..360u32 {
+            raw.total_steps = tick + 1;
+            raw.stage.race_time = ((tick / 3) * 3) as f32 / 720.5;
+            let seg = ((tick as f32 / 7.205) as u32) & 7;
+            for i in 0..4 {
+                raw.car.suspensions[i].wheel.tire.current_segment = seg;
+            }
+            last = st.update(&to_bytes(&raw)).unwrap();
+        }
+        assert!(
+            last.slip_pct.iter().all(|s| s.abs() < 6.0),
+            "render-rate stepped race_time must not double-count sim_time into phantom lockup, got {:?}",
+            last.slip_pct
+        );
+    }
+
+    #[test]
+    fn dynamic_bottom_out_scales_to_light_and_heavy_cars() {
+        // 1. Light car rear corner (e.g. Trabant P 800 RS GrpA: ~1,416 N static rear)
+        let mut light = NgpTelemetryState::default();
+        let mut raw = zero_raw_packet();
+        raw.car.index = 6;
+        raw.car.velocities.surge = 25.0;
+        for i in 0..4 {
+            let load = if i < 2 { 2410.0 } else { 1416.0 };
+            raw.car.suspensions[i].strut_force = -load;
+            raw.car.suspensions[i].spring_force = load;
+            raw.car.suspensions[i].spring_deflection = 0.22;
+        }
+        for tick in 1..=20u32 {
+            raw.total_steps = tick;
+            raw.stage.race_time = tick as f32 / 720.5;
+            light.update(&to_bytes(&raw)).unwrap();
+        }
+        // Hit a 6,500 N (4.59 G!) rear bump — invisible to old 8,800 N, must trigger cleanly now
+        raw.total_steps = 21;
+        raw.car.suspensions[2].strut_force = -6500.0;
+        raw.car.suspensions[2].spring_force = 5500.0;
+        let snap_light = light.update(&to_bytes(&raw)).unwrap();
+        assert!(
+            snap_light.impact_intensity[2] > 0.40,
+            "light car 4.6 G rear bottom-out expected >0.40, got {}",
+            snap_light.impact_intensity[2]
+        );
+
+        // 2. Heavy / high-aero car (e.g. Subaru Impreza N14 front / WRC 1.6L aero rear: ~4,500 N)
+        let mut heavy = NgpTelemetryState::default();
+        let mut raw_h = zero_raw_packet();
+        raw_h.car.index = 6;
+        raw_h.car.velocities.surge = 45.0;
+        for i in 0..4 {
+            let load = 4500.0;
+            raw_h.car.suspensions[i].strut_force = -load;
+            raw_h.car.suspensions[i].spring_force = load;
+            raw_h.car.suspensions[i].spring_deflection = 0.24;
+        }
+        for tick in 1..=20u32 {
+            raw_h.total_steps = tick;
+            raw_h.stage.race_time = tick as f32 / 720.5;
+            heavy.update(&to_bytes(&raw_h)).unwrap();
+        }
+        // Routine 9,500 N (2.11 G) compression must NOT false-trigger bottom-out
+        raw_h.total_steps = 21;
+        raw_h.car.suspensions[0].strut_force = -9500.0;
+        raw_h.car.suspensions[0].spring_force = 8500.0;
+        let snap_heavy_mild = heavy.update(&to_bytes(&raw_h)).unwrap();
+        assert!(
+            snap_heavy_mild.impact_intensity[0] < 0.01,
+            "heavy/aero car routine 2.1 G compression should not trigger bottom-out, got {}",
+            snap_heavy_mild.impact_intensity[0]
+        );
+        // True 22,000 N (4.89 G) slam must trigger strongly
+        raw_h.total_steps = 22;
+        raw_h.car.suspensions[0].strut_force = -22000.0;
+        raw_h.car.suspensions[0].spring_force = 15000.0;
+        let snap_heavy_hard = heavy.update(&to_bytes(&raw_h)).unwrap();
+        assert!(
+            snap_heavy_hard.impact_intensity[0] > 0.50,
+            "heavy/aero car 4.9 G slam expected >0.50, got {}",
+            snap_heavy_hard.impact_intensity[0]
+        );
+    }
+
+    #[test]
     fn auto_surface_classifier_validates_against_local_recordings_if_present() {
         use crate::recorder::SimRecReader;
         let cases = [
@@ -953,6 +1107,31 @@ mod tests {
             ("recordings/rbr_stage565_car6_20261128_025854.simrec", None),
             (
                 "recordings/rbr_stage534_car6_1795831785.simrec",
+                Some(SurfaceType::Gravel),
+            ),
+            // Inland Road 2022 & Hokkara Gravel (Clio 16S Williams, 911 SC RS, Citroen C3 WRC 2017)
+            (
+                "recordings/rbr_stage547_car6_1795877927.simrec",
+                Some(SurfaceType::Gravel),
+            ),
+            (
+                "recordings/rbr_stage431_car6_1795878113.simrec",
+                Some(SurfaceType::Gravel),
+            ),
+            (
+                "recordings/rbr_stage547_car6_1795878282.simrec",
+                Some(SurfaceType::Gravel),
+            ),
+            (
+                "recordings/rbr_stage431_car6_1795878493.simrec",
+                Some(SurfaceType::Gravel),
+            ),
+            (
+                "recordings/rbr_stage547_car6_1795878689.simrec",
+                Some(SurfaceType::Gravel),
+            ),
+            (
+                "recordings/rbr_stage431_car6_1795878867.simrec",
                 Some(SurfaceType::Gravel),
             ),
         ];

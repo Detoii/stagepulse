@@ -681,16 +681,31 @@ fn draw_bench_tab(
             }
 
             ui.separator();
-            ui.label(RichText::new("Instant Corner / Impact Pulses (0.85 s)").strong());
+            ui.label(RichText::new("Instant Wheel-Slip Pulses (0.85 s)").strong());
             ui.horizontal_wrapped(|ui| {
                 for (lbl, tgt) in [
-                    ("FL", QuickPulseTarget::FL),
-                    ("FR", QuickPulseTarget::FR),
-                    ("RL", QuickPulseTarget::RL),
-                    ("RR", QuickPulseTarget::RR),
-                    ("Left Side", QuickPulseTarget::LeftSide),
-                    ("Right Side", QuickPulseTarget::RightSide),
+                    ("FL Lock", QuickPulseTarget::FL),
+                    ("FR Lock", QuickPulseTarget::FR),
+                    ("RL Spin", QuickPulseTarget::RL),
+                    ("RR Spin", QuickPulseTarget::RR),
+                    ("Left Slip", QuickPulseTarget::LeftSide),
+                    ("Right Slip", QuickPulseTarget::RightSide),
+                ] {
+                    if ui.button(lbl).clicked() {
+                        actions.push(AppAction::SelectGameSource(GameId::SyntheticBench));
+                        actions.push(AppAction::Bench(BenchControl::QuickPulse(tgt)));
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.label(RichText::new("Instant Impact & Crash Pulses (Heavy Thump)").strong());
+            ui.horizontal_wrapped(|ui| {
+                for (lbl, tgt) in [
                     ("FL Curb Hit", QuickPulseTarget::CurbHitFL),
+                    ("Left Crash", QuickPulseTarget::CrashLeft),
+                    ("Right Crash", QuickPulseTarget::CrashRight),
+                    ("Head-On Crash", QuickPulseTarget::CrashHeadOn),
                     ("Crest + Landing", QuickPulseTarget::JumpLanding),
                 ] {
                     if ui.button(lbl).clicked() {

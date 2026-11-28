@@ -80,6 +80,9 @@ pub enum QuickPulseTarget {
     LeftSide,
     RightSide,
     CurbHitFL,
+    CrashLeft,
+    CrashRight,
+    CrashHeadOn,
     JumpLanding,
 }
 
@@ -452,6 +455,24 @@ impl SyntheticBenchSource {
                 snap.susp_deflection_norm[FL] = if fresh { 0.96 } else { 0.56 };
                 snap.damper_vel[FL] = if fresh { 2.8 } else { 0.0 };
                 snap.impact_intensity[FL] = if fresh { 0.95 } else { 0.1 };
+            }
+            QuickPulseTarget::CrashLeft => {
+                let fresh = self.pulse_remaining_s > 0.72;
+                snap.ground_speed_kmh = 0.0;
+                snap.susp_deflection_norm = if fresh { [0.98, 0.35, 0.95, 0.35] } else { [0.5; 4] };
+                snap.impact_intensity = if fresh { [1.0, 0.30, 1.0, 0.30] } else { [0.0; 4] };
+            }
+            QuickPulseTarget::CrashRight => {
+                let fresh = self.pulse_remaining_s > 0.72;
+                snap.ground_speed_kmh = 0.0;
+                snap.susp_deflection_norm = if fresh { [0.35, 0.98, 0.35, 0.95] } else { [0.5; 4] };
+                snap.impact_intensity = if fresh { [0.30, 1.0, 0.30, 1.0] } else { [0.0; 4] };
+            }
+            QuickPulseTarget::CrashHeadOn => {
+                let fresh = self.pulse_remaining_s > 0.72;
+                snap.ground_speed_kmh = 0.0;
+                snap.susp_deflection_norm = if fresh { [1.0, 1.0, 0.75, 0.75] } else { [0.5; 4] };
+                snap.impact_intensity = if fresh { [1.0, 1.0, 0.75, 0.75] } else { [0.0; 4] };
             }
             QuickPulseTarget::JumpLanding => {
                 // First 0.85 s airborne (weightless), then landing impact!

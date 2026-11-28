@@ -71,8 +71,8 @@ struct CornerState {
     imp_phase: f32,
     imp_sub_phase: f32,
     imp_freq: f32,
+    imp_end_freq: f32,
     imp_decay_tau: f32,
-    crunch_env: f32,
     curb_env: f32,
     curb_phase: f32,
     prev_impact: f32,
@@ -97,9 +97,9 @@ impl Default for CornerState {
             imp_env: 0.0,
             imp_phase: 0.0,
             imp_sub_phase: 0.0,
-            imp_freq: 62.0,
-            imp_decay_tau: 0.045,
-            crunch_env: 0.0,
+            imp_freq: 76.0,
+            imp_end_freq: 44.0,
+            imp_decay_tau: 0.055,
             curb_env: 0.0,
             curb_phase: 0.0,
             prev_impact: 0.0,
@@ -193,7 +193,7 @@ impl DualSenseHapticSynth {
         let alpha_slip = 1.0 - (-1.0 / (0.008 * sr)).exp();
         let alpha_gate = 1.0 - (-1.0 / (0.015 * sr)).exp();
         let alpha_duck = 1.0 - (-1.0 / (0.025 * sr)).exp();
-        let crunch_decay = (-1.0 / (0.072 * sr)).exp();
+        let alpha_pitch_drop = 1.0 - (-1.0 / (0.032 * sr)).exp();
         let curb_decay = (-1.0 / (0.014 * sr)).exp();
         let grain_decay = (-1.0 / (0.010 * sr)).exp();
 
@@ -269,34 +269,34 @@ impl DualSenseHapticSynth {
             if engine_active && cfg.suspension_gain > 0.01 {
                 let retrigger_heavy = imp >= 0.78 && c.imp_env < 0.40;
                 if touchdown {
-                    let punch = (0.78 + 0.22 * imp) * cfg.suspension_gain;
+                    let punch = (0.80 + 0.20 * imp) * cfg.suspension_gain;
                     if punch > c.imp_env {
                         c.imp_env = punch.min(0.98);
-                        c.imp_freq = 60.0 + if is_right { 3.0 } else { 0.0 };
-                        c.imp_decay_tau = 0.075 + 0.050 * imp;
-                    }
-                    if imp >= 0.70 {
-                        c.crunch_env = c.crunch_env.max((imp * 0.42 * cfg.suspension_gain).min(0.45));
+                        c.imp_freq = 78.0 + if is_right { 3.0 } else { 0.0 };
+                        c.imp_end_freq = 44.0 + if is_right { 2.0 } else { 0.0 };
+                        c.imp_decay_tau = 0.085 + 0.055 * imp;
                     }
                 } else if (imp > 0.18 && imp_rising > 0.04) || retrigger_heavy {
-                    let punch = (imp * 0.96 * cfg.suspension_gain).min(0.98);
+                    let punch = (imp * 0.98 * cfg.suspension_gain).min(0.98);
                     if punch > c.imp_env {
                         c.imp_env = punch;
-                        // Heavy crash / bump-stop (>=0.70): resonant 62-66 Hz VCM body slam + 125 ms hold
+                        // Heavy crash / bump-stop (>=0.70): pure kick-drum pitch-drop thump
+                        // (84 Hz VCM snap -> 42 Hz deep chest-thump tail, zero buzzy slip noise!)
                         if imp >= 0.70 {
-                            c.imp_freq = 62.0 + if is_right { 3.5 } else { 0.0 };
-                            c.imp_decay_tau = 0.095 + 0.045 * ((imp - 0.70) / 0.30);
-                            c.crunch_env =
-                                c.crunch_env.max((imp * 0.48 * cfg.suspension_gain).min(0.50));
+                            c.imp_freq = 84.0 + if is_right { 3.0 } else { 0.0 };
+                            c.imp_end_freq = 42.0 + if is_right { 2.0 } else { 0.0 };
+                            c.imp_decay_tau = 0.115 + 0.045 * ((imp - 0.70) / 0.30);
                         } else if is_front {
-                            c.imp_freq = 66.0 + if is_right { 3.0 } else { 0.0 };
-                            c.imp_decay_tau = 0.045;
+                            c.imp_freq = 72.0 + if is_right { 3.0 } else { 0.0 };
+                            c.imp_end_freq = 50.0 + if is_right { 2.0 } else { 0.0 };
+                            c.imp_decay_tau = 0.050;
                         } else {
-                            c.imp_freq = 56.0 + if is_right { 3.0 } else { 0.0 };
-                            c.imp_decay_tau = 0.052;
+                            c.imp_freq = 64.0 + if is_right { 3.0 } else { 0.0 };
+                            c.imp_end_freq = 44.0 + if is_right { 2.0 } else { 0.0 };
+                            c.imp_decay_tau = 0.058;
                         }
                     }
-                    if matches!(telem.surface[i], SurfaceType::Tarmac) && imp > 0.45 {
+                    if matches!(telem.surface[i], SurfaceType::Tarmac) && imp > 0.45 && imp < 0.75 {
                         c.curb_env = (imp * 0.45 * cfg.suspension_gain).min(0.50);
                     }
                 }
@@ -380,17 +380,12 @@ impl DualSenseHapticSynth {
                 let mut imp_sig = 0.0f32;
                 if c.imp_env > 1e-4 {
                     let imp_decay = (-1.0 / (c.imp_decay_tau.max(0.025) * sr)).exp();
+                    c.imp_freq += alpha_pitch_drop * (c.imp_end_freq - c.imp_freq);
                     c.imp_phase = (c.imp_phase + TAU * c.imp_freq / sr) % TAU;
-                    c.imp_sub_phase = (c.imp_sub_phase + TAU * (0.68 * c.imp_freq) / sr) % TAU;
+                    c.imp_sub_phase = (c.imp_sub_phase + TAU * (0.65 * c.imp_freq) / sr) % TAU;
                     let body = 0.72 * c.imp_phase.sin() + 0.28 * c.imp_sub_phase.sin();
                     imp_sig += body * c.imp_env;
                     c.imp_env *= imp_decay;
-                }
-                if c.crunch_env > 1e-4 {
-                    // Chassis crunch rattle layered on heavy collisions (>0.70 impact)
-                    let crunch_mod = (c.imp_phase * 2.1).sin();
-                    imp_sig += (0.55 * noise + 0.45 * crunch_mod) * c.crunch_env;
-                    c.crunch_env *= crunch_decay;
                 }
                 if c.curb_env > 1e-4 {
                     c.curb_phase = (c.curb_phase + TAU * 142.0 / sr) % TAU;

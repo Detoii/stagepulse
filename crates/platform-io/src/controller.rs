@@ -170,6 +170,28 @@ impl ControllerRuntime {
         self.status.backend = ActiveBackend::Disconnected;
     }
 
+    /// Non-blocking drain of all queued native HID Input Reports (up to 16 per call, ~250 Hz USB)
+    /// so high-rate IMU telemetry can be logged in sync with `.simrec` recordings.
+    pub fn poll_imu_batch(&mut self, out: &mut Vec<InputFeedback>) {
+        let ConnectedBackend::Native(h) = &self.backend else {
+            return;
+        };
+        let mut buf = [0u8; 80];
+        for _ in 0..16 {
+            match h.device.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    if let Some(fb) = parse_input_report(&buf[..n], h.bus) {
+                        self.status.battery_pct = fb.battery_pct;
+                        self.status.charging = fb.charging;
+                        self.status.latest_imu_mag = Some(fb.accel_magnitude());
+                        out.push(fb);
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
     /// Runs one tick (~60 Hz) of controller I/O: reconnects if needed, reads IMU/battery,
     /// computes triggers + LEDs (+ BT/DSX fallback haptics), and sends updates.
     pub fn tick(

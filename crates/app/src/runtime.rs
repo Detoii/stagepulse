@@ -5,13 +5,15 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use haptics_dsp::{HapticConfig, SweepPoint, VcmSweepGenerator};
 use platform_io::{
     AudioDeviceInfo, AudioEngine, AudioHealth, AudioMetersAtomic, ControllerConfig,
-    ControllerRuntime, ControllerStatus,
+    ControllerRuntime, ControllerStatus, InputFeedback,
 };
 use sim_telemetry::{
     BenchControl, BenchState, DEFAULT_RBR_PORT, GameId, RbrNgpReceiver, ReplayControl,
     ReplayUiState, SimRecPlayer, SimRecWriter, SyntheticBenchSource, TelemetrySnapshot,
     list_simrec_files,
 };
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -166,12 +168,72 @@ fn run_engine_loop(
     let mut rbr_udp = RbrNgpReceiver::bind(init_cfg.rbr_udp_port, relays.clone()).ok();
     struct ActiveRecording {
         writer: SimRecWriter,
+        imu_writer: Option<BufWriter<File>>,
         started_at: Instant,
         last_pkt_at: Instant,
         stage_car: Option<(i32, i32)>,
         is_auto: bool,
     }
+    impl ActiveRecording {
+        fn open(
+            simrec_path: &str,
+            now: Instant,
+            stage_car: Option<(i32, i32)>,
+            is_auto: bool,
+        ) -> Result<Self, String> {
+            let writer = SimRecWriter::create(simrec_path).map_err(|e| e.to_string())?;
+            let imu_path = simrec_path
+                .strip_suffix(".simrec")
+                .map(|b| format!("{b}.imu.csv"))
+                .unwrap_or_else(|| format!("{simrec_path}.imu.csv"));
+            let imu_writer = File::create(&imu_path).ok().map(|f| {
+                let mut bw = BufWriter::new(f);
+                let _ = writeln!(
+                    bw,
+                    "timestamp_ms,gyro_x,gyro_y,gyro_z,accel_x,accel_y,accel_z,accel_mag,l2_raw,r2_raw,left_vcm,right_vcm"
+                );
+                bw
+            });
+            Ok(Self {
+                writer,
+                imu_writer,
+                started_at: now,
+                last_pkt_at: now,
+                stage_car,
+                is_auto,
+            })
+        }
+
+        fn write_imu(&mut self, fb: &InputFeedback, left_vcm: f32, right_vcm: f32) {
+            if let Some(w) = self.imu_writer.as_mut() {
+                let ms = self.started_at.elapsed().as_millis() as u64;
+                let _ = writeln!(
+                    w,
+                    "{ms},{},{},{},{},{},{},{:.2},{},{},{:.4},{:.4}",
+                    fb.gyro[0],
+                    fb.gyro[1],
+                    fb.gyro[2],
+                    fb.accel[0],
+                    fb.accel[1],
+                    fb.accel[2],
+                    fb.accel_magnitude(),
+                    fb.l2_analog,
+                    fb.r2_analog,
+                    left_vcm,
+                    right_vcm
+                );
+            }
+        }
+
+        fn flush(&mut self) {
+            let _ = self.writer.flush();
+            if let Some(w) = self.imu_writer.as_mut() {
+                let _ = w.flush();
+            }
+        }
+    }
     let mut recorder: Option<ActiveRecording> = None;
+    let mut imu_batch: Vec<InputFeedback> = Vec::with_capacity(16);
 
     // Controller I/O runtime (Auto -> DSX v3 if active, else Native HID)
     let mut controller = ControllerRuntime::default();
@@ -247,9 +309,9 @@ fn run_engine_loop(
                 }
                 RuntimeCommand::ToggleRecording => {
                     if let Some(mut rec) = recorder.take() {
-                        let _ = rec.writer.flush();
+                        rec.flush();
                         replay_files = list_simrec_files();
-                        info!("Stopped .simrec recording");
+                        info!("Stopped .simrec + .imu.csv recording");
                     } else {
                         let _ = std::fs::create_dir_all("recordings");
                         let ts = std::time::SystemTime::now()
@@ -257,17 +319,10 @@ fn run_engine_loop(
                             .map(|d| d.as_secs())
                             .unwrap_or_else(|_| start_time.elapsed().as_secs());
                         let fname = format!("recordings/stagepulse_session_{ts}.simrec");
-                        match SimRecWriter::create(&fname) {
-                            Ok(writer) => {
-                                info!("Started manual recording to {fname}");
-                                let now = Instant::now();
-                                recorder = Some(ActiveRecording {
-                                    writer,
-                                    started_at: now,
-                                    last_pkt_at: now,
-                                    stage_car: None,
-                                    is_auto: false,
-                                });
+                        match ActiveRecording::open(&fname, Instant::now(), None, false) {
+                            Ok(rec) => {
+                                info!("Started manual recording to {fname} (+ .imu.csv)");
+                                recorder = Some(rec);
                             }
                             Err(e) => warn!("Failed to start recording: {e}"),
                         }
@@ -277,9 +332,9 @@ fn run_engine_loop(
                     auto_record_live = enabled;
                     if !enabled && recorder.as_ref().is_some_and(|r| r.is_auto) {
                         if let Some(mut rec) = recorder.take() {
-                            let _ = rec.writer.flush();
+                            rec.flush();
                             replay_files = list_simrec_files();
-                            info!("Stopped auto .simrec recording");
+                            info!("Stopped auto .simrec + .imu.csv recording");
                         }
                     }
                 }
@@ -322,9 +377,9 @@ fn run_engine_loop(
                                 };
                                 if need_new {
                                     if let Some(mut old) = recorder.take() {
-                                        let _ = old.writer.flush();
+                                        old.flush();
                                         replay_files = list_simrec_files();
-                                        info!("Auto-split .simrec recording on stage/car change");
+                                        info!("Auto-split .simrec + .imu.csv recording on stage/car change");
                                     }
                                     let _ = std::fs::create_dir_all("recordings");
                                     let ts = std::time::SystemTime::now()
@@ -332,16 +387,15 @@ fn run_engine_loop(
                                         .map(|d| d.as_secs())
                                         .unwrap_or_else(|_| start_time.elapsed().as_secs());
                                     let fname = format!("recordings/rbr_stage{stage_id}_car{car_id}_{ts}.simrec");
-                                    match SimRecWriter::create(&fname) {
-                                        Ok(writer) => {
-                                            info!("Auto-recording live stage to {fname}");
-                                            recorder = Some(ActiveRecording {
-                                                writer,
-                                                started_at: now,
-                                                last_pkt_at: now,
-                                                stage_car: Some((stage_id, car_id)),
-                                                is_auto: true,
-                                            });
+                                    match ActiveRecording::open(
+                                        &fname,
+                                        now,
+                                        Some((stage_id, car_id)),
+                                        true,
+                                    ) {
+                                        Ok(rec) => {
+                                            info!("Auto-recording live stage to {fname} (+ .imu.csv)");
+                                            recorder = Some(rec);
                                         }
                                         Err(e) => warn!("Failed to auto-create recording {fname}: {e}"),
                                     }
@@ -358,9 +412,9 @@ fn run_engine_loop(
                         .is_some_and(|r| r.is_auto && r.last_pkt_at.elapsed() > Duration::from_secs(5))
                     {
                         if let Some(mut rec) = recorder.take() {
-                            let _ = rec.writer.flush();
+                            rec.flush();
                             replay_files = list_simrec_files();
-                            info!("Auto-saved .simrec recording after 5s idle");
+                            info!("Auto-saved .simrec + .imu.csv recording after 5s idle");
                         }
                     }
                     snap
@@ -387,6 +441,18 @@ fn run_engine_loop(
         // 4. Publish wait-free snapshots into the real-time 4-ch Audio DSP callback (full 720 Hz!)
         dsp_telem_tx.write(telem);
         dsp_cfg_tx.write(effective_haptic);
+
+        // 4b. Drain full-rate (~250 Hz USB) DualSense IMU reports synced to `.simrec` clock
+        if let Some(rec) = recorder.as_mut() {
+            imu_batch.clear();
+            controller.poll_imu_batch(&mut imu_batch);
+            if !imu_batch.is_empty() {
+                let (lv, rv, _) = meters.load();
+                for fb in &imu_batch {
+                    rec.write_imu(fb, lv, rv);
+                }
+            }
+        }
 
         // 5. Pace Controller I/O & UI/HUD snapshots cleanly to ~60-70 Hz (never flood USB HID
         //    or clone UI vectors at 720 Hz during live RBR telemetry!)
@@ -449,6 +515,6 @@ fn run_engine_loop(
     audio_engine.stop();
     controller.disconnect_cleanly();
     if let Some(mut rec) = recorder.take() {
-        let _ = rec.writer.flush();
+        rec.flush();
     }
 }

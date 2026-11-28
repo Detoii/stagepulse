@@ -57,7 +57,7 @@ Default port: **UDP `6776`**, nominal rate **720.5 Hz** (`1` physics step per da
 | `0` | 4 | `total_steps` | `u32` | Monotonic physics tick counter (`720.5 Hz`). **Freezes only when paused**; keeps ticking after finish line! |
 | `4` | 4 | `stage.index` | `i32` | RBR / RSF stage ID |
 | `8` | 4 | `stage.progress` | `f32` | Stage distance progress (m) |
-| `12` | 4 | `stage.race_time` | `f32` | Stage clock (s) — **has `+35 s` penalty jumps & post-finish freeze!** (see §3) |
+| `12` | 4 | `stage.race_time` | `f32` | Stage clock (s) — **render-rate stepped (~240–300 FPS), `+35 s` penalty jumps & post-finish freeze!** (see §3) |
 | `16` | 4 | `stage.drive_line_location` | `f32` | Position along driveline (m) |
 | `20` | 4 | `stage.distance_to_end` | `f32` | Remaining distance to finish (m) |
 | `24` | 4 | `control.steering` | `f32` | `-1.0 .. +1.0` |
@@ -104,13 +104,15 @@ Every item below was discovered and verified directly against real 720.5 Hz RSF 
 
 1. **`car.index` is useless for car identification in RSF:** RSF always slots the chosen custom car into `car.index == 6`. Identify vehicle class/drivetrain from physics signals instead (see §5).
 2. **Never use `car.speed` as ground speed:** `car.speed` is the driven-wheel speedometer (signed; negative in reverse) — it spikes massively during wheelspin (e.g. `45.4 km/h` at `2.8 km/h` ground speed in 1st gear) and collapses to `0` during lockups. Always compute true 3D ground speed from `car.velocities`: `sqrt(surge^2 + sway^2 + heave^2) * 3.6`.
-3. **Two `stage.race_time` traps — use penalty-free monotonic `sim_time`:**
-   - **Call-For-Help / cut penalties:** `stage.race_time` jumps instantaneously by **`+35.00 s`** (or other large deltas), which ruins wheel-segment `dt` if used directly.
-   - **Post-finish-line freeze:** After crossing the finish line, `stage.race_time` freezes at the final stage time while the car keeps rolling and `total_steps` keeps incrementing at `720.5 Hz`. If `dt` is taken from `race_time`, `seg_dt` clamps to `1.2 ms` and produces fake `+100%` wheelspin on all 4 wheels while coasting down!
-   - **Solution (`NgpTelemetryState`):** Only trust `d(race_time)` when `0.0001 < raw_drt <= 0.5`; otherwise derive `dt = d(total_steps) / 720.5`. Detect pause strictly via `total_steps == prev_steps` (and decay `impact_hold` while paused so a mid-crash pause doesn't freeze haptics).
-4. **Inverted suspension signs:**
+3. **Three `stage.race_time` traps — derive `dt` strictly from `total_steps`:**
+   - **Render-rate stepping (~1.5× clock inflation!):** `stage.race_time` only advances at the graphics frame rate (~240–300 FPS), so **`57–61%` of 720.5 Hz UDP packets have `raw_drt == 0.0`**. Falling back to `dsteps / 720.5` on zero-`drt` ticks while *also* adding the full multi-tick `raw_drt` jump on the next render frame double-counts `sim_time` by **`1.48×–1.54×`**, making wheel speed read ~33% slow and injecting **`~ -29%` phantom lockup** (plus constant `R2` `rear_lock` trigger chatter) across all cars and stages.
+   - **Call-For-Help / cut penalties:** `stage.race_time` jumps instantaneously by **`+35.00 s`** (or other large deltas).
+   - **Post-finish-line freeze:** After crossing the finish line, `stage.race_time` freezes at the final stage time while the car keeps rolling and `total_steps` keeps incrementing at `720.5 Hz`.
+   - **Solution (`NgpTelemetryState`):** Never mix `d(race_time)` into `dt`. Derive `dt = (dsteps as f32 / 720.5).clamp(0.0, 0.25)` strictly from `total_steps` on every unpaused tick, detect pause via `total_steps == prev_steps`, and reset estimator state on stage restarts (`race_time + 0.5 < last_race_time` or `total_steps < prev_steps`).
+4. **Inverted suspension signs & exact strut force identity:**
    - `strut_force` is **negative** when loaded (`-3,500 N` ride; `-25,000 .. -71,500 N` slams) and `>= -50 N` (often slightly positive `+200 N` from droop stop) when airborne.
-   - `spring_deflection` is **larger at droop** (`~0.29–0.45 m`) and **smaller at bumpstop** (`~0.07–0.11 m`). Because modern long-travel AWD cars reach `0.45 m` droop while vintage cars stop at `0.245–0.291 m`, normalize per-corner using adaptive `[bump_defl, droop_defl]` bounds.
+   - **Exact NGP force balance (`0.0 N` residual verified across all cars):** `-strut_force ≡ spring_force - damper_force + rollbar_force`, where `spring_force` includes bumpstop rubber spring force and `-damper_force` includes bumpstop rubber damping (`DampingBumpRubber`) once `spring_deflection <= InnerBumpRubberPos`.
+   - `spring_deflection` is **larger at droop** (`~0.29–0.45 m`) and **smaller at bumpstop** (`~0.07–0.16 m`). Because modern long-travel AWD cars reach `0.45–0.47 m` droop while vintage cars stop at `0.245–0.32 m`, normalize per-corner using adaptive `[bump_defl, droop_defl]` bounds.
    - `damper.piston_velocity` is **negative during compression** (`comp_vel = (-piston_velocity).max(0.0)`).
 5. **Chassis G-shock directional sign conventions (`car.accelerations` is in `G`):**
    - Normal hard rally driving `p99.9 <= 2.7 G`; real berm/tree/wall/nose/roof hits spike **`12 .. 1,894 G`** even when struts never bottom out. Onset threshold: **`total_g > 5.5 G`**.
@@ -142,9 +144,12 @@ Validated across **22 local recordings** (~4.5M+ frames, 100% classification acc
 3. **Load-weighted `dominant_surface()`:** For single-surface badges (HUD / BT fallback), vote across grounded corners (`!wheel_airborne`) so an unloaded/curb-hopping corner doesn't flicker the stage surface badge.
 
 ### 4.2 Impact / Rut / Curb Calibration
-- Normal cross-stage driving `p95` stays `<= 0.47 m/s` compression velocity and `<= 7,200 N` strut force.
-- Discrete curbs, Kenya Safari ruts, and crest landings sit at **`0.50 – 1.85+ m/s`** and **`8,800 – 23,000+ N`**.
-- Onset thresholds: `comp_vel > 0.48 m/s` (normalized over `1.35 m/s`, `powf(0.75)`), `-strut_f > 8,800 N` (over `14,000 N`, `powf(0.80)`), or `total_g > 5.5 G` (over `20 G`).
+- Normal cross-stage driving `p95` stays `<= 0.47 m/s` compression velocity on Rally3/Group B/Kit cars (up to `0.68 m/s` on long-travel blow-off WRC 1.6L dampers).
+- **Car-adaptive per-axle bottom-out threshold (`rbr_ngp.rs`):** Because static + aero corner loads span **3.23×** across the 102-car RSF roster (`1,416 N` Trabant rear → `4,580 N` Impreza N14 front / `4,150+ N` WRC 1.6L aero rear), `NgpTelemetryState` tracks a symmetric per-axle `[front, rear]` steady-state load `axle_nom_load` (clamped `1,200..6,500 N`) by averaging Left & Right grounded strut forces on each axle during pitch/heave-calm frames (`|ax| < 0.20 G`, `|az| < 0.30 G`, `|pv| < 0.20 m/s`, `τ = 3.0 s`, seeded immediately on the first calm grounded frame).
+  - Averaging L & R per axle cancels lateral weight transfer and road camber (preserving strict L/R haptic symmetry) while naturally absorbing cruising aerodynamic downforce on WRC/Rally2 cars.
+  - Bottom-out onset: **`2.80 × axle_nom_load`** (normalized over **`4.30 × axle_nom_load`**, reaching `1.0` at `7.10 G`, `powf(0.80)`) — gives `9,036..22,912 N` on the median `3,227 N` RSF car, `3,965..10,054 N` on the lightest `1,416 N` rear corner, and `12,824..32,518 N` on the heaviest `4,580 N` front corner.
+  - HUD/trigger `load_norm` scales by the same axle baseline: `(-strut_f) / (2.60 × axle_nom_load)`.
+- Other impact channels: `comp_vel > 0.48 m/s` (normalized over `1.35 m/s`, `powf(0.75)`) and chassis G-shock `total_g > 5.5 G` (over `20 G`).
 - **Critical pipeline rule:** 1–2 tick rut spikes at `720.5 Hz` will be lost between `poll_batch()` / `SimRecPlayer::step()` and the `187.5 Hz` (`5.33 ms`) audio callback unless peak-latched at every handoff (`batch_peak_impact` + `AudioMetersAtomic::latch_impacts`).
 
 ---
@@ -171,7 +176,7 @@ Because `car.index` is always `6` in RSF, you can reliably infer **engine placem
 | `259` | **Snow** stage | Rear-engine RWD (911 SC RS), FWD Kit Car | `0.0028 – 0.0031` |
 | `339` | Gravel stage | Front-engine AWD (Rally3) | `0.0205` |
 | `341` | Tarmac stage (with `122.96 s` 426 ms jump touchdown) | Front-engine AWD (Rally3) | `0.0049` |
-| `431`, `547` | Fast Gravel stages (paired 3-car A/B/C runs, with `.imu.csv`!) | FWD (`63%` F, 6-spd), Mid-RWD (`41–45%` F, 5-spd), Long-Travel AWD (`47–49%` F, `0.45 m` droop, 6-spd) | `0.0144 – 0.0226` |
+| `431`, `547` | **Inland Road 2022** (NZ, right-sloping road camber `+0.6°..+1.3°` on straights) & **Hokkara Gravel** (FI) — paired 3-car A/B/C runs with `.imu.csv` | Clio 16S Williams GrpA (`64%` F, 6-spd), Porsche 911 SC RS GrpB (`43%` F, 5-spd), Citroen C3 WRC 2017 (`49%` F + `3,700` DF, `0.45 m` droop, 6-spd) | `0.0144 – 0.0226` |
 | `437` | Rough / icy **Snow** stage | Front-engine AWD (Rally3, `280 kPa` studs) | `0.0109` |
 | `534` | Kenya Safari **Gravel** (heavy washboard ruts + finish radiator hit, with `.imu.csv`) | Front-engine RWD (Fiat 131 Abarth) | `0.0167` |
 | `538` | **Snow** stage | Front-engine AWD (Rally3, `280 kPa` studs) | `0.0036` |
@@ -180,7 +185,40 @@ Because `car.index` is always `6` in RSF, you can reliably infer **engine placem
 
 ---
 
-## 6. Copy-Paste Python Analysis Snippets
+## 6. RBR / RSF Car Physics Config Survey (`rsfdata/cars/` & `cars_data.json`)
+
+Direct read-only survey of the game's NGP physics files (`common.lsp`, `gravel.lsp`, `tarmac.lsp`, `setups/d_{tarmac,gravel,snow}.lsp` across all 8 locally installed NGP cars) plus the full **102-car RSF catalog** (`rsfdata/cache/cars_data.json`) established hard physical bounds for StagePulse's auto-calibration and thresholds:
+
+### 6.1 Installed NGP Car Physics Matrix (`rsfdata/cars/`)
+
+| Car (`rsfdata/cars/`) | Mass (`kg`) | Static Corner `F / R` (`N`) | Aero DF `F / R` (`_NGP`) | Gravel Travel (`Inner..Outer`, span) | Gravel Spring `F / R` (`N/m`) | Hi-Speed Blow-Off (`Break`) | Gravel Bumpstop Spring `F_bs` `F / R` (`N`) | Gravel Tire `R` (`seg_len`) | `RPMLimit` | Default Pressures `T / G / S` (`kPa`) |
+|---|---:|---:|---:|---|---:|---|---:|---|---:|---|
+| **Citroen C3 WRC 2017** | `1,391` | `3,357 / 3,464` | **`1800 / 1900`** | **`0.160..0.470 m` (`310 mm`)** | `27.2k / 28.0k` | `3060 / 3130` (`0.30 m/s`) | `5,603 / 5,824` | `0.325 m` (`0.255 m`) | `8,500` | `200 / 220 / 280` |
+| **Hyundai i20 N Rally2** | `1,431` | `3,876 / 3,141` | `1395 / 1705` | `0.160..0.410 m` (`250 mm`) | `22.4k / 17.6k` | `3000 / 2360` (`0.30 m/s`) | `6,630 / 5,280` | `0.315 m` (`0.247 m`) | `7,500` | `200 / 220 / 280` |
+| **Ford Fiesta Rally3** | `1,410` | `4,013 / 2,906` | `0 / 0` | `0.120..0.370 m` (`250 mm`) | `40.8k / 29.2k` | `4080 / 2930` (`0.30 m/s`) | `7,997 / 5,782` | `0.305 m` (`0.240 m`) | `7,500` | `200 / 220 / 280` |
+| **Renault Clio Rally3** | `1,410` | `3,991 / 2,927` | `180 / 220` | `0.120..0.325 m` (`205 mm`) | `34.0k / 30.0k` | `3730 / 2980` (`0.30 m/s`) | `7,684 / 6,300` | `0.295 m` (`0.232 m`) | `7,400` | `200 / 220 / 280` |
+| **Peugeot 306 Maxi Kit Car** | `1,160` | `3,502 / 2,189` | `200 / 300` | `0.160..0.320 m` (`160 mm`) | `35.6k / 22.0k` | `3220 / 1980` (`0.30 m/s`) | `4,664 / 2,926` | `0.315 m` (`0.247 m`) | `9,600` | `220/200 \| 220 \| 280` |
+| **Porsche 911 SC RS GrpB** | `1,160` | `2,440 / 3,250` | `100 / 300` | `0.150..0.320 m` (`170 mm`) | `20.0k / 26.0k` | none (`0`) | `3,300 / 4,680` | `0.313 m` (`0.246 m`) | `8,200` | `200/260 \| 200/240 \| 260/300` |
+| **Renault Clio 16S Williams** | `1,190` | `3,744 / 2,096` | `0 / 0` | `0.140..0.320 m` (`180 mm`) | `44.0k / 24.8k` | none (`0`) | `6,072 / 3,422` | `0.285 m` (`0.224 m`) | `8,500` | `240/220 \| 240/220 \| 280/260` |
+| **Fiat 131 Abarth Grp4** | `1,230` | `3,011 / 3,023` | `0 / 0` | `0.160..0.320 m` (`160 mm`) | `24.4k / 24.4k` | none (`0`) | `3,782 / 4,636` | `0.285 m` (`0.224 m`) | `8,600` | `200 / 220 / 280` |
+
+### 6.2 Full 102-Car RSF Roster Envelope (`rsfdata/cache/cars_data.json`)
+
+- **Static corner weight span (204 axles across 102 cars):** **`1,416 N`** (*Trabant P 800 RS GrpA*, `780 kg`, `63% F`, rear) → **`3,227 N`** median → **`4,580 N`** (*Subaru Impreza N14 N4*, `1,610 kg`, `58% F`, front) — a **3.23×** spread.
+  - Lightest extremes: *Trabant P 800 RS* (`1,416 N` R), *Fiat 126 Grp2* (`1,573 N` F), *Skoda Favorit 136 L* (`1,704 N` R), *Peugeot 106 Rallye* (`1,715 N` R), *Renault 5 GT Turbo* (`1,768 N` R), *Skoda 130 LR* (`1,901 N` F).
+  - Heaviest extremes: *Impreza N14 N4* (`4,580 N` F), *Evo IX N4* (`4,464 N` F), *Lancia Delta HF 4WD* (`4,326 N` F), *Impreza N15 / Evo IX / Evo X R4* (`4,321 N` F), *Porsche 911 GT3 RS RGT* (`4,279 N` R), plus high-aero *WRC 1.6L* (`~4,150+ N` cruising rear at stage speed).
+
+### 6.3 Key Engineering Takeaways Validated for StagePulse
+
+1. **Strict lateral car symmetry:** Every surveyed NGP car has `vecCenterOfGravity.x == 0.0` and identical Left/Right springs, dampers, bump rubbers, geometry, and tire pressures — confirming that persistent L/R telemetry bias comes from stage camber/line/damage rather than the car model, and justifying symmetric per-axle averaging for both `seg_length_m` and `axle_nom_load`.
+2. **Tire circumference calibration bounds (`0.20..=0.28 m`):** Effective gravel radius (`CarcassRadius_NGP + TreadDepth_NGP`) spans `0.285–0.325 m`, giving `seg_len = 2πR / 8 = 0.224–0.255 m` across all 8 cars — well centered inside `[0.20, 0.28] m`.
+3. **Studded-snow tire pressure gap (`242 kPa`):** Across all 8 cars' default setups, `min(FL, FR, RL, RR)` pressure is `<= 220 kPa` on Tarmac/Gravel (even when 911 SC RS rears start at `240–260 kPa` or Clio Williams fronts start at `240 kPa`) and `>= 260 kPa` on Snow (`260–300 kPa`) — a clean **40 kPa** static margin.
+4. **Why WRC 1.6L / high-aero cars ran hot on fixed thresholds:** The *Citroen C3 WRC 2017* combines `3,700` total aero downforce (`+1,800–2,000 N` vertical load at `170–202 km/h`, lifting total cruising strut load to `15.4–15.6 kN`), **310 mm** of gravel strut travel (nearly 2× historic/Kit cars), soft `27.2/28.0 kN/m` gravel springs, and a `0.30 m/s` high-speed damper blow-off valve. Switching bottom-out to **`2.80 × axle_nom_load`** aligns onset to `1.3×–2.2×` pure static bumpstop spring force `F_bs` across all 8 `.lsp` models (right where spring + damper compression spikes on a genuine bumpstop hit) and equalized Hokkara Gravel bottom-out rates across C3 WRC (`1.03%`), 911 SC RS (`0.65%`), and Clio Williams (`0.70%`) from a 4× spread (`0.40%..1.63%`) under the old `8,800 N` constant.
+5. **`RPMLimit` spread (`7,400–9,600 RPM`):** Confirms adaptive `peak_rpm` is required for shift LEDs and rev-limiter trigger pulses across car classes.
+
+---
+
+## 7. Copy-Paste Python Analysis Snippets
 
 ### Read `.simrec` Frames & Unpack Key NGP Fields
 ```python

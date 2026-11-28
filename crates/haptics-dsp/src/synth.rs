@@ -300,7 +300,12 @@ impl DualSenseHapticSynth {
                         (0.07 + 0.12 * rough.max(0.35)) * spd_global.sqrt(),
                         0.00050 * (0.25 + rough) * (0.3 + spd_global),
                     ),
-                    SurfaceType::Snow => (92.0, 1.5, 0.08 * spd_global.sqrt(), 0.0),
+                    SurfaceType::Snow => (
+                        92.0 + 18.0 * rough,
+                        1.5,
+                        (0.05 + 0.10 * rough) * spd_global.sqrt(),
+                        0.00018 * rough * spd_global,
+                    ),
                     SurfaceType::DirtGrass => (
                         126.0,
                         1.6,

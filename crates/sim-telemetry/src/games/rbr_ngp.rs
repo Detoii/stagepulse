@@ -420,16 +420,17 @@ impl NgpTelemetryState {
             }
             surface_roughness[i] = ((w.pv_jerk_ema - 0.002) / 0.022).clamp(0.0, 1.0);
 
-            // Auto surface classifier (validated across Fiesta Rally3 + Group B 911 SC RS,
-            // community & Warthog stages):
-            // - Gravel: high 720 Hz damper jerk (3-4x tarmac/snow)
-            // - Snow: narrow studded tires (>255 kPa on all 4 corners)
+            // Auto surface classifier (validated across Fiesta Rally3, Clio Rally3, Group B 911 SC RS,
+            // and F2 Kit Car across community & Warthog stages):
+            // - Snow: narrow studded tires (>242 kPa on all 4 corners); icy ruts/snowbanks stay Snow
+            //   while `surface_roughness` modulates the crunch intensity dynamically.
+            // - Gravel: high 720 Hz damper jerk (3-4x tarmac)
             surface[i] = if let Some(forced) = self.surface_override {
                 forced
-            } else if w.pv_jerk_ema > 0.0090 {
-                SurfaceType::Gravel
             } else if is_studded_snow_tires {
                 SurfaceType::Snow
+            } else if w.pv_jerk_ema > 0.0090 {
+                SurfaceType::Gravel
             } else {
                 SurfaceType::Tarmac
             };

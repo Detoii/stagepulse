@@ -135,6 +135,7 @@ impl eframe::App for StagePulseApp {
                 udp_port: &mut self.cfg.rbr_udp_port,
                 udp_relay_csv: &mut self.cfg.udp_relay_csv,
                 recording_active: snap.recording_active,
+                auto_record_live: &mut self.cfg.auto_record_live,
                 overlay_backend_label: overlay_label,
             };
 
@@ -238,6 +239,12 @@ impl eframe::App for StagePulseApp {
                         .runtime
                         .cmd_tx
                         .try_send(RuntimeCommand::ToggleRecording);
+                }
+                AppAction::SetAutoRecord(enabled) => {
+                    let _ = self
+                        .runtime
+                        .cmd_tx
+                        .try_send(RuntimeCommand::SetAutoRecord(enabled));
                 }
             }
         }
@@ -378,9 +385,12 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_app_id("stagepulse")
             .with_title("StagePulse — DualSense Haptics & Grip HUD (Works with DSX)")
-            .with_inner_size([1060.0, 740.0])
-            .with_min_inner_size([820.0, 560.0]),
+            .with_inner_size([1080.0, 740.0])
+            .with_min_inner_size([880.0, 620.0])
+            .with_max_inner_size([1360.0, 880.0])
+            .with_maximize_button(false),
         ..Default::default()
     };
 

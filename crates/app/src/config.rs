@@ -18,6 +18,9 @@ pub struct AppConfig {
     pub preferred_audio_device: String,
     pub rbr_udp_port: u16,
     pub udp_relay_csv: String,
+    /// When true, automatically records each live RBR stage run into `recordings/*.simrec`
+    /// and splits cleanly on stage change or >5s idle. Defaults to `false`.
+    pub auto_record_live: bool,
 }
 
 impl Default for AppConfig {
@@ -29,6 +32,7 @@ impl Default for AppConfig {
             preferred_audio_device: String::new(),
             rbr_udp_port: DEFAULT_RBR_PORT,
             udp_relay_csv: String::new(),
+            auto_record_live: false,
         }
     }
 }

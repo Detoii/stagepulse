@@ -45,6 +45,7 @@ pub enum AppAction {
         relay_csv: String,
     },
     ToggleRecording,
+    SetAutoRecord(bool),
 }
 
 /// Read-only view of runtime telemetry/hardware state passed into `draw_main_panel` each frame.
@@ -68,6 +69,7 @@ pub struct UiRuntimeView<'a> {
     pub udp_port: &'a mut u16,
     pub udp_relay_csv: &'a mut String,
     pub recording_active: bool,
+    pub auto_record_live: &'a mut bool,
     pub overlay_backend_label: &'a str,
 }
 
@@ -110,6 +112,10 @@ pub fn draw_main_panel(
                 });
                 if ui.add(hud_btn).clicked() {
                     hud_cfg.enabled = !hud_cfg.enabled;
+                }
+
+                if view.recording_active {
+                    status_pill(ui, "REC", Color32::from_rgb(239, 68, 68));
                 }
 
                 // Battery pill
@@ -306,23 +312,23 @@ fn draw_live_telemetry_tab(
                 view.hud_snap.l2_str(),
                 view.hud_snap.l2_intensity * 100.0
             ));
-            ui.add(egui::ProgressBar::new(view.hud_snap.l2_intensity).desired_height(10.0));
+            draw_meter_bar(ui, view.hud_snap.l2_intensity, Color32::from_rgb(248, 113, 113));
             ui.label(format!(
                 "R2 Trigger: {} ({:.0}%)",
                 view.hud_snap.r2_str(),
                 view.hud_snap.r2_intensity * 100.0
             ));
-            ui.add(egui::ProgressBar::new(view.hud_snap.r2_intensity).desired_height(10.0));
+            draw_meter_bar(ui, view.hud_snap.r2_intensity, Color32::from_rgb(250, 204, 21));
             ui.label(format!(
                 "Left Grip VCM (ch2): {:.0}%",
                 view.hud_snap.left_vcm * 100.0
             ));
-            ui.add(egui::ProgressBar::new(view.hud_snap.left_vcm).desired_height(10.0));
+            draw_meter_bar(ui, view.hud_snap.left_vcm, Color32::from_rgb(56, 189, 248));
             ui.label(format!(
                 "Right Grip VCM (ch3): {:.0}%",
                 view.hud_snap.right_vcm * 100.0
             ));
-            ui.add(egui::ProgressBar::new(view.hud_snap.right_vcm).desired_height(10.0));
+            draw_meter_bar(ui, view.hud_snap.right_vcm, Color32::from_rgb(129, 140, 248));
             ui.add_space(4.0);
             ui.label(format!(
                 "Wheel Δ km/h: FL {:+.1} | FR {:+.1} | RL {:+.1} | RR {:+.1}",
@@ -337,8 +343,9 @@ fn draw_live_telemetry_tab(
     ui.add_space(8.0);
     ui.group(|ui| {
         ui.label(RichText::new("Rolling Slip & VCM Output Trace").strong());
+        let plot_h = (ui.available_height() - 12.0).clamp(180.0, 440.0);
         Plot::new("live_trace_plot")
-            .height(210.0)
+            .height(plot_h)
             .include_y(-1.0)
             .include_y(1.0)
             .show(ui, |plot_ui| {
@@ -844,6 +851,15 @@ fn draw_diagnostics_tab(
                     actions.push(AppAction::ToggleRecording);
                 }
             });
+            if ui
+                .checkbox(
+                    view.auto_record_live,
+                    "Auto-record live RBR runs into recordings/ (splits on stage change / 5s idle)",
+                )
+                .changed()
+            {
+                actions.push(AppAction::SetAutoRecord(*view.auto_record_live));
+            }
 
             if !view.controller.diagnostics.is_empty() {
                 ui.separator();
@@ -854,4 +870,23 @@ fn draw_diagnostics_tab(
             }
         });
     });
+}
+
+fn draw_meter_bar(ui: &mut Ui, frac: f32, fill: Color32) {
+    let frac = frac.clamp(0.0, 1.0);
+    let desired = egui::vec2(ui.available_width().max(60.0), 9.0);
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 3.0, Color32::from_rgb(20, 27, 40));
+    p.rect_stroke(
+        rect,
+        3.0,
+        egui::Stroke::new(1.0, Color32::from_rgb(38, 49, 68)),
+        egui::StrokeKind::Inside,
+    );
+    if frac > 0.005 {
+        let mut fill_rect = rect;
+        fill_rect.max.x = rect.min.x + rect.width() * frac;
+        p.rect_filled(fill_rect, 3.0, fill);
+    }
 }

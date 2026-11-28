@@ -35,6 +35,7 @@ pub enum RuntimeCommand {
     CancelSweep,
     UpdateUdp { port: u16, relays: Vec<SocketAddr> },
     ToggleRecording,
+    SetAutoRecord(bool),
     Shutdown,
 }
 
@@ -139,7 +140,8 @@ fn run_engine_loop(
 ) {
     let mut haptic_cfg = init_cfg.haptics;
     let mut ctrl_cfg = init_cfg.controller;
-    let mut active_source = GameId::SyntheticBench;
+    let mut active_source = GameId::RbrNgp;
+    let mut auto_record_live = init_cfg.auto_record_live;
     let mut bench = SyntheticBenchSource::default();
     let mut replay = SimRecPlayer::default();
     let mut replay_files = list_simrec_files();
@@ -162,7 +164,14 @@ fn run_engine_loop(
     // RBR NGP UDP receiver (best-effort bind; stays resilient if port busy)
     let relays = parse_relay_csv(&init_cfg.udp_relay_csv);
     let mut rbr_udp = RbrNgpReceiver::bind(init_cfg.rbr_udp_port, relays.clone()).ok();
-    let mut recorder: Option<(SimRecWriter, Instant)> = None;
+    struct ActiveRecording {
+        writer: SimRecWriter,
+        started_at: Instant,
+        last_pkt_at: Instant,
+        stage_car: Option<(i32, i32)>,
+        is_auto: bool,
+    }
+    let mut recorder: Option<ActiveRecording> = None;
 
     // Controller I/O runtime (Auto -> DSX v3 if active, else Native HID)
     let mut controller = ControllerRuntime::default();
@@ -236,18 +245,40 @@ fn run_engine_loop(
                     rbr_udp = RbrNgpReceiver::bind(p, relays).ok();
                 }
                 RuntimeCommand::ToggleRecording => {
-                    if let Some((mut w, _)) = recorder.take() {
-                        let _ = w.flush();
+                    if let Some(mut rec) = recorder.take() {
+                        let _ = rec.writer.flush();
+                        replay_files = list_simrec_files();
                         info!("Stopped .simrec recording");
                     } else {
-                        let ts = start_time.elapsed().as_secs();
-                        let fname = format!("stagepulse_session_{ts}.simrec");
+                        let _ = std::fs::create_dir_all("recordings");
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or_else(|_| start_time.elapsed().as_secs());
+                        let fname = format!("recordings/stagepulse_session_{ts}.simrec");
                         match SimRecWriter::create(&fname) {
-                            Ok(w) => {
-                                info!("Started recording to {fname}");
-                                recorder = Some((w, Instant::now()));
+                            Ok(writer) => {
+                                info!("Started manual recording to {fname}");
+                                let now = Instant::now();
+                                recorder = Some(ActiveRecording {
+                                    writer,
+                                    started_at: now,
+                                    last_pkt_at: now,
+                                    stage_car: None,
+                                    is_auto: false,
+                                });
                             }
                             Err(e) => warn!("Failed to start recording: {e}"),
+                        }
+                    }
+                }
+                RuntimeCommand::SetAutoRecord(enabled) => {
+                    auto_record_live = enabled;
+                    if !enabled && recorder.as_ref().is_some_and(|r| r.is_auto) {
+                        if let Some(mut rec) = recorder.take() {
+                            let _ = rec.writer.flush();
+                            replay_files = list_simrec_files();
+                            info!("Stopped auto .simrec recording");
                         }
                     }
                 }
@@ -278,10 +309,57 @@ fn run_engine_loop(
             GameId::RbrNgp => {
                 if let Some(rx) = rbr_udp.as_mut() {
                     let (snap, batch) = rx.poll_batch();
-                    if let Some((writer, rec_start)) = recorder.as_mut() {
-                        let ms = rec_start.elapsed().as_millis() as u64;
-                        for raw in batch {
-                            let _ = writer.write_frame(ms, &raw);
+                    if !batch.is_empty() {
+                        let now = Instant::now();
+                        for raw in &batch {
+                            if auto_record_live && raw.len() >= 60 {
+                                let stage_id = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                                let car_id = i32::from_le_bytes([raw[56], raw[57], raw[58], raw[59]]);
+                                let need_new = match &recorder {
+                                    None => true,
+                                    Some(rec) => rec.is_auto && rec.stage_car != Some((stage_id, car_id)),
+                                };
+                                if need_new {
+                                    if let Some(mut old) = recorder.take() {
+                                        let _ = old.writer.flush();
+                                        replay_files = list_simrec_files();
+                                        info!("Auto-split .simrec recording on stage/car change");
+                                    }
+                                    let _ = std::fs::create_dir_all("recordings");
+                                    let ts = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_secs())
+                                        .unwrap_or_else(|_| start_time.elapsed().as_secs());
+                                    let fname = format!("recordings/rbr_stage{stage_id}_car{car_id}_{ts}.simrec");
+                                    match SimRecWriter::create(&fname) {
+                                        Ok(writer) => {
+                                            info!("Auto-recording live stage to {fname}");
+                                            recorder = Some(ActiveRecording {
+                                                writer,
+                                                started_at: now,
+                                                last_pkt_at: now,
+                                                stage_car: Some((stage_id, car_id)),
+                                                is_auto: true,
+                                            });
+                                        }
+                                        Err(e) => warn!("Failed to auto-create recording {fname}: {e}"),
+                                    }
+                                }
+                            }
+                            if let Some(rec) = recorder.as_mut() {
+                                let ms = rec.started_at.elapsed().as_millis() as u64;
+                                let _ = rec.writer.write_frame(ms, raw);
+                                rec.last_pkt_at = now;
+                            }
+                        }
+                    } else if recorder
+                        .as_ref()
+                        .is_some_and(|r| r.is_auto && r.last_pkt_at.elapsed() > Duration::from_secs(5))
+                    {
+                        if let Some(mut rec) = recorder.take() {
+                            let _ = rec.writer.flush();
+                            replay_files = list_simrec_files();
+                            info!("Auto-saved .simrec recording after 5s idle");
                         }
                     }
                     snap
@@ -363,7 +441,7 @@ fn run_engine_loop(
     info!("Shutting down StagePulse engine — restoring controller user settings");
     audio_engine.stop();
     controller.disconnect_cleanly();
-    if let Some((mut w, _)) = recorder.take() {
-        let _ = w.flush();
+    if let Some(mut rec) = recorder.take() {
+        let _ = rec.writer.flush();
     }
 }

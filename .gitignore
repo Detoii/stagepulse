@@ -6,6 +6,7 @@
 Linux handoff/
 
 # Recordings, logs, local runtime artifacts
+recordings/
 *.simrec
 *.imu.csv
 *.rbrrec

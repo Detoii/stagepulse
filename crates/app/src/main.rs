@@ -1,6 +1,7 @@
 //! StagePulse — Cross-Platform Sim DualSense Haptics, Adaptive Triggers & Grip HUD.
 
 mod config;
+mod hil_lab;
 mod overlay_viewport;
 #[cfg(target_os = "linux")]
 mod overlay_wayland;
@@ -483,7 +484,8 @@ fn run_hil_replay(simrec_path: &str, start_s: f64, dur_s: f64, out_csv: &str) {
         dsp_telem_tx.write(telem);
         dsp_cfg_tx.write(cfg.haptics);
 
-        if last_ctrl.elapsed() >= Duration::from_millis(40) {
+        controller.pump_usb_audio_keepalive(true);
+        if last_ctrl.elapsed() >= Duration::from_millis(100) {
             last_ctrl = now;
             controller.tick(&telem, &cfg.controller, &cfg.haptics, true, false);
         }
@@ -534,6 +536,14 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--self-check") {
         run_self_check();
+        return Ok(());
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--hil-characterize") {
+        let out_dir = args
+            .get(pos + 1)
+            .map(String::as_str)
+            .unwrap_or("recordings/hil_lab");
+        hil_lab::run_characterization_suite(out_dir);
         return Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--hil-replay") {

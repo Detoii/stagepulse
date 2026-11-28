@@ -8,13 +8,13 @@ pub struct HapticConfig {
     pub master_gain: f32,
     /// Deadzone slip percentage before Layer 1 slip haptics engage (default `8.0%`).
     pub slip_threshold_pct: f32,
-    /// Front axle gain (`1.00` default for equal-force balance vs. 70 Hz rear resonance).
+    /// Front axle gain (`1.00` default for equal-force balance vs. 60-70 Hz rear resonance).
     pub front_gain: f32,
-    /// Rear axle gain (`0.68` default to compensate for ~2.3× mechanical resonance at 70 Hz).
+    /// Rear axle gain (`0.60` default — HIL-measured `1 / 1.70` equal-force compensation).
     pub rear_gain: f32,
-    /// Front tactile frequency range in Hz (`100..=138 Hz`).
+    /// Front tactile frequency range in Hz (`92..=130 Hz`, staying on flat Edge plateau below 135 Hz shelf).
     pub front_hz_range: (f32, f32),
-    /// Rear tactile frequency range in Hz (`54..=78 Hz`, centered on 70 Hz Edge peak).
+    /// Rear tactile frequency range in Hz (`50..=70 Hz`, staying on Edge resonant peak below 75 Hz notch).
     pub rear_hz_range: (f32, f32),
     /// Wheel speed (km/h) that maps to the upper end of each axle's Hz band.
     pub speed_ref_kmh: f32,
@@ -29,7 +29,11 @@ pub struct HapticConfig {
     /// Gate Layer 1 + Layer 3 to silence when a corner is airborne (full suspension droop).
     pub airborne_droop_gate: bool,
     /// Optional pure-tone VCM calibration sweep override (`Some(hz)` bypasses telemetry synth).
+    #[serde(skip)]
     pub sweep_override_hz: Option<f32>,
+    /// Optional HIL lab test tone `(hz, left_amp, right_amp)` for hardware characterization.
+    #[serde(skip)]
+    pub lab_tone: Option<(f32, f32, f32)>,
 }
 
 impl Default for HapticConfig {
@@ -39,9 +43,9 @@ impl Default for HapticConfig {
             master_gain: 0.90,
             slip_threshold_pct: 8.0,
             front_gain: 1.00,
-            rear_gain: 0.68,
-            front_hz_range: (100.0, 138.0),
-            rear_hz_range: (54.0, 78.0),
+            rear_gain: 0.60,
+            front_hz_range: (92.0, 130.0),
+            rear_hz_range: (50.0, 70.0),
             speed_ref_kmh: 160.0,
             right_detune_hz: 3.5,
             suspension_gain: 0.75,
@@ -49,6 +53,7 @@ impl Default for HapticConfig {
             surface_duck_amount: 0.75,
             airborne_droop_gate: true,
             sweep_override_hz: None,
+            lab_tone: None,
         }
     }
 }

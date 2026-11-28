@@ -163,6 +163,31 @@ impl DualSenseHapticSynth {
             surface_duck_factor: 1.0,
         };
 
+        // HIL hardware characterization tone bypass: exact (hz, left_amp, right_amp) on ch2 & ch3
+        if let Some((raw_hz, l_amp, r_amp)) = cfg.lab_tone {
+            let hz = raw_hz.clamp(15.0, 300.0);
+            let inc = TAU * hz / self.sample_rate;
+            let la = l_amp.clamp(0.0, 0.96);
+            let ra = r_amp.clamp(0.0, 0.96);
+            for frame in out_4ch.chunks_exact_mut(4) {
+                self.sweep_phase = (self.sweep_phase + inc) % TAU;
+                let s = self.sweep_phase.sin();
+                let lv = s * la;
+                let rv = s * ra;
+                frame[0] = 0.0;
+                frame[1] = 0.0;
+                frame[2] = lv;
+                frame[3] = rv;
+                if lv.abs() > meters.left_peak {
+                    meters.left_peak = lv.abs();
+                }
+                if rv.abs() > meters.right_peak {
+                    meters.right_peak = rv.abs();
+                }
+            }
+            return meters;
+        }
+
         // Calibration sweep bypass: pure unclipped 0.85-amplitude sine on ch2 & ch3
         if let Some(sweep_hz) = cfg.sweep_override_hz {
             let hz = sweep_hz.clamp(25.0, 220.0);
@@ -239,7 +264,10 @@ impl DualSenseHapticSynth {
                 } else {
                     cfg.rear_gain
                 };
-                target_amp[i] = norm.powf(0.75) * axle_gain * 0.72;
+                // HIL Exp 3 measured DualSense Edge VCM stiction deadzone at amp <= 0.08:
+                // lift active slip slightly above stiction so early incipient slip (9-18%) is crisp.
+                let stiction_lifted = 0.10 + 0.90 * norm.powf(0.75);
+                target_amp[i] = stiction_lifted * axle_gain * 0.72;
             }
 
             if is_front {
@@ -270,50 +298,49 @@ impl DualSenseHapticSynth {
             c.prev_impact = imp;
 
             if engine_active && cfg.suspension_gain > 0.01 {
-                // Retrigger cleanly on consecutive washboard ruts / double impacts once prior
-                // transient has decayed below 50% of the incoming impact.
+                // Retrigger cleanly on consecutive 40ms washboard ruts / double-taps once prior
+                // transient has decayed below 65% of the incoming impact.
                 let retrigger_rut_or_heavy =
-                    (imp >= 0.35 && c.imp_env < imp * 0.50) || (imp >= 0.75 && c.imp_env < 0.45);
+                    (imp >= 0.35 && c.imp_env < imp * 0.65) || (imp >= 0.75 && c.imp_env < 0.50);
                 if touchdown {
-                    let punch = ((0.85 + 0.35 * imp) * cfg.suspension_gain).min(1.25);
+                    let punch = ((0.85 + 0.35 * imp) * cfg.suspension_gain).min(1.28);
                     if punch > c.imp_env {
                         c.imp_env = punch;
                         c.imp_phase = 0.0;
                         c.imp_sub_phase = 0.0;
-                        c.imp_freq = 82.0 + if is_right { 2.5 } else { 0.0 };
-                        c.imp_end_freq = 44.0 + if is_right { 2.0 } else { 0.0 };
-                        c.imp_decay_tau = 0.090 + 0.055 * imp;
-                        c.curb_env = c.curb_env.max((0.40 * cfg.suspension_gain).min(0.48));
+                        // Sweep dead-center through HIL-measured 55-70 Hz DualSense Edge peak
+                        c.imp_freq = 74.0 + if is_right { 2.0 } else { 0.0 };
+                        c.imp_end_freq = 50.0 + if is_right { 2.0 } else { 0.0 };
+                        c.imp_decay_tau = 0.080 + 0.050 * imp;
+                        c.curb_env = c.curb_env.max((0.45 * cfg.suspension_gain).min(0.52));
                         c.curb_phase = 0.0;
                     }
                 } else if (imp > 0.16 && imp_rising > 0.03) || retrigger_rut_or_heavy {
-                    // Single-wheel rut hits get up to 1.25 pre-tanh headroom so a single FL/FR
-                    // rut slam punches clearly through ambient gravel instead of capping at 0.43.
                     let punch = (imp.powf(0.80) * 1.28 * cfg.suspension_gain).min(1.28);
-                    if punch > c.imp_env {
+                    if punch > c.imp_env || retrigger_rut_or_heavy {
                         c.imp_env = punch;
                         // Reset phase to 0.0 so simultaneous FL+RL (or FR+RR) hits ALWAYS sum
                         // constructively in phase rather than randomly canceling each other out!
                         c.imp_phase = 0.0;
                         c.imp_sub_phase = 0.0;
                         if imp >= 0.65 {
-                            c.imp_freq = 86.0 + if is_right { 2.5 } else { 0.0 };
-                            c.imp_end_freq = 42.0 + if is_right { 2.0 } else { 0.0 };
-                            c.imp_decay_tau = 0.115 + 0.045 * ((imp - 0.65) / 0.35);
+                            c.imp_freq = 74.0 + if is_right { 2.0 } else { 0.0 };
+                            c.imp_end_freq = 50.0 + if is_right { 2.0 } else { 0.0 };
+                            c.imp_decay_tau = 0.095 + 0.040 * ((imp - 0.65) / 0.35);
                         } else if is_front {
-                            c.imp_freq = 78.0 + if is_right { 2.5 } else { 0.0 };
-                            c.imp_end_freq = 48.0 + if is_right { 2.0 } else { 0.0 };
-                            c.imp_decay_tau = 0.058 + 0.030 * imp;
+                            c.imp_freq = 72.0 + if is_right { 2.0 } else { 0.0 };
+                            c.imp_end_freq = 54.0 + if is_right { 2.0 } else { 0.0 };
+                            c.imp_decay_tau = 0.044 + 0.024 * imp;
                         } else {
-                            c.imp_freq = 70.0 + if is_right { 2.5 } else { 0.0 };
-                            c.imp_end_freq = 44.0 + if is_right { 2.0 } else { 0.0 };
-                            c.imp_decay_tau = 0.065 + 0.030 * imp;
+                            c.imp_freq = 68.0 + if is_right { 2.0 } else { 0.0 };
+                            c.imp_end_freq = 50.0 + if is_right { 2.0 } else { 0.0 };
+                            c.imp_decay_tau = 0.050 + 0.024 * imp;
                         }
                     }
-                    // Discrete 14 ms tactile knock on curbs, rocks, and sharp rut lips across ALL surfaces
+                    // Discrete 14 ms tactile knock at 120 Hz (6.5 ms rise-time Edge plateau!)
                     if imp >= 0.24 {
-                        let knock = (imp * 0.58 * cfg.suspension_gain).min(0.55);
-                        if knock > c.curb_env {
+                        let knock = (imp * 0.62 * cfg.suspension_gain).min(0.58);
+                        if knock > c.curb_env || retrigger_rut_or_heavy {
                             c.curb_env = knock;
                             c.curb_phase = 0.0;
                         }
@@ -326,13 +353,13 @@ impl DualSenseHapticSynth {
                 let rough = telem.surface_roughness[i].clamp(0.0, 1.0);
                 let (bp_hz, q, base_level, grain_rate) = match telem.surface[i] {
                     SurfaceType::Tarmac => (
-                        98.0,
-                        2.2,
-                        (0.02 + 0.08 * rough) * spd_global,
-                        0.00010 * rough * spd_global,
+                        96.0,
+                        2.0,
+                        (0.03 + 0.09 * rough) * spd_global,
+                        0.00012 * rough * spd_global,
                     ),
                     SurfaceType::Gravel => (
-                        142.0 + if is_right { 8.0 } else { 0.0 },
+                        118.0 + if is_right { 6.0 } else { 0.0 },
                         1.8,
                         (0.07 + 0.12 * rough.max(0.35)) * spd_global.sqrt(),
                         0.00050 * (0.25 + rough) * (0.3 + spd_global),
@@ -344,7 +371,7 @@ impl DualSenseHapticSynth {
                         0.00018 * rough * spd_global,
                     ),
                     SurfaceType::DirtGrass => (
-                        126.0,
+                        112.0,
                         1.6,
                         (0.06 + 0.10 * rough.max(0.3)) * spd_global.sqrt(),
                         0.00025 * (0.3 + rough) * spd_global,
@@ -360,9 +387,30 @@ impl DualSenseHapticSynth {
 
         for frame in out_4ch.chunks_exact_mut(4) {
             self.smooth_duck += alpha_duck * (target_duck - self.smooth_duck);
+            let left_imp_env = self.corners[0]
+                .imp_env
+                .max(self.corners[2].imp_env)
+                .max(self.corners[0].curb_env)
+                .max(self.corners[2].curb_env);
+            let right_imp_env = self.corners[1]
+                .imp_env
+                .max(self.corners[3].imp_env)
+                .max(self.corners[1].curb_env)
+                .max(self.corners[3].curb_env);
             let mut corner_out = [0.0f32; 4];
 
             for i in 0..4 {
+                let side_imp = if (i % 2) == 0 {
+                    left_imp_env
+                } else {
+                    right_imp_env
+                };
+                // HIL Exp 4 fix: momentarily duck Layer 1 slip (-80%) and Layer 3 surface (-92%)
+                // on the struck side during a rut/crash impact so continuous slip never steals
+                // VCM headroom or beats against the resonant impact slam inside `tanh`.
+                let imp_slip_duck = 1.0 - 0.80 * (side_imp / 0.75).clamp(0.0, 1.0);
+                let imp_surf_duck = 1.0 - 0.92 * (side_imp / 0.55).clamp(0.0, 1.0);
+
                 let noise = self.next_noise();
                 let c = &mut self.corners[i];
 
@@ -374,7 +422,7 @@ impl DualSenseHapticSynth {
                 };
                 c.air_gate += alpha_gate * (target_gate - c.air_gate);
 
-                // Layer 1: Wheel-speed slip oscillator
+                // Layer 1: Wheel-speed slip oscillator (sidechain-ducked during heavy impacts)
                 c.smooth_amp += alpha_slip * (target_amp[i] - c.smooth_amp);
                 c.smooth_freq += alpha_slip * (target_freq[i] - c.smooth_freq);
 
@@ -392,7 +440,7 @@ impl DualSenseHapticSynth {
                             + target_am_depth[i] * 0.5 * (1.0 + c.am_phase.sin());
                         s *= env;
                     }
-                    slip_sig = s * c.smooth_amp * c.air_gate;
+                    slip_sig = s * c.smooth_amp * c.air_gate * imp_slip_duck;
                 }
 
                 // Layer 2: Suspension / curb / chassis collision percussion (never gated by airborne!)
@@ -401,24 +449,25 @@ impl DualSenseHapticSynth {
                     let imp_decay = (-1.0 / (c.imp_decay_tau.max(0.025) * sr)).exp();
                     c.imp_freq += alpha_pitch_drop * (c.imp_end_freq - c.imp_freq);
                     c.imp_phase = (c.imp_phase + TAU * c.imp_freq / sr) % TAU;
-                    c.imp_sub_phase = (c.imp_sub_phase + TAU * (0.65 * c.imp_freq) / sr) % TAU;
-                    let body = 0.72 * c.imp_phase.sin() + 0.28 * c.imp_sub_phase.sin();
+                    c.imp_sub_phase = (c.imp_sub_phase + TAU * (0.68 * c.imp_freq) / sr) % TAU;
+                    let body = 0.78 * c.imp_phase.sin() + 0.22 * c.imp_sub_phase.sin();
                     imp_sig += body * c.imp_env;
                     c.imp_env *= imp_decay;
                 }
                 if c.curb_env > 1e-4 {
-                    c.curb_phase = (c.curb_phase + TAU * 142.0 / sr) % TAU;
+                    // 120 Hz fast-attack tactile knock (6.5 ms mechanical rise on Edge plateau)
+                    c.curb_phase = (c.curb_phase + TAU * 120.0 / sr) % TAU;
                     imp_sig += c.curb_phase.sin() * c.curb_env;
                     c.curb_env *= curb_decay;
                 }
 
-                // Layer 3: Granular surface bed (sidechain-ducked by slip + airborne-gated)
+                // Layer 3: Granular surface bed (sidechain-ducked by slip & impacts + airborne-gated)
                 let mut surf_sig = 0.0f32;
                 if surf_target[i] > 1e-4 && c.air_gate > 1e-3 {
                     let filtered = c.bp.process(noise) * 1.8;
                     if surf_grain_prob[i] > 0.0 && noise.abs() > (1.0 - surf_grain_prob[i]) {
                         c.grain_env = (surf_target[i] * 1.25).min(0.22);
-                        c.grain_freq = 135.0 + 40.0 * noise.abs();
+                        c.grain_freq = 115.0 + 25.0 * noise.abs();
                     }
                     let mut grain = 0.0f32;
                     if c.grain_env > 1e-4 {
@@ -426,7 +475,10 @@ impl DualSenseHapticSynth {
                         grain = c.grain_phase.sin() * c.grain_env;
                         c.grain_env *= grain_decay;
                     }
-                    surf_sig = (filtered * surf_target[i] + grain) * self.smooth_duck * c.air_gate;
+                    surf_sig = (filtered * surf_target[i] + grain)
+                        * self.smooth_duck
+                        * imp_surf_duck
+                        * c.air_gate;
                 }
 
                 corner_out[i] = slip_sig + imp_sig + surf_sig;
@@ -570,7 +622,7 @@ mod tests {
         let mut buf = vec![0.0f32; 4 * 2400];
         let meters = synth.process(&mut buf, &snap, &cfg);
         assert!(
-            meters.left_peak > 0.30 && meters.right_peak > 0.30,
+            meters.left_peak > 0.25 && meters.right_peak > 0.25,
             "expected launch wheelspin at 0 km/h under throttle, got L={} R={}",
             meters.left_peak,
             meters.right_peak

@@ -455,11 +455,14 @@ fn run_engine_loop(
             }
         }
 
-        // 5. Pace Controller I/O & UI/HUD snapshots cleanly to ~60-70 Hz (never flood USB HID
-        //    or clone UI vectors at 720 Hz during live RBR telemetry!)
-        if active_source != GameId::RbrNgp
-            || last_ctrl_ui_tick.elapsed() >= Duration::from_millis(14)
-        {
+        // 4c. Fast 8 ms lightweight USB audio-haptics keepalive (valid_flag0 = 0x00) to
+        //     immediately defeat Proton/Wine `winedevice.exe` legacy-rumble mute writes
+        //     without disturbing adaptive triggers or LEDs.
+        controller.pump_usb_audio_keepalive(audio_engine.health.connected);
+
+        // 5. Pace Controller full state & UI/HUD snapshots cleanly to ~60-70 Hz (never flood
+        //    USB HID triggers or clone UI vectors at 720 Hz during live RBR telemetry!)
+        if last_ctrl_ui_tick.elapsed() >= Duration::from_millis(14) {
             last_ctrl_ui_tick = Instant::now();
             let elapsed_s = start_time.elapsed().as_secs_f64();
             let flash_on = ((elapsed_s * 12.0) as u64) % 2 == 0;
@@ -506,9 +509,10 @@ fn run_engine_loop(
             });
         }
 
-        // Target ~60 Hz engine tick when in synthetic bench mode (UDP poll already paces itself)
+        // Target ~125 Hz engine tick in bench/replay mode (keeps 8 ms USB keepalive locked;
+        // live RBR UDP poll paces itself at ~720 Hz)
         if active_source != GameId::RbrNgp {
-            thread::sleep(Duration::from_millis(16));
+            thread::sleep(Duration::from_millis(8));
         }
     }
 

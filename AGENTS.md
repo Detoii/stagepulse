@@ -1,0 +1,36 @@
+# StagePulse — Workspace & Hardware Context
+
+Cross-platform (Linux & Windows) Rust + `egui` procedural 4-ch DualSense / DualSense Edge VCM haptics, adaptive triggers, and telemetry HUD for **Richard Burns Rally (NGP / RallySimFans)**.
+
+## Key Reference Docs
+- [docs/architecture.md](docs/architecture.md) — System architecture, threading model, HUD/tactile physics spec, and DSX v3 wire protocol.
+- [docs/implementation_plan.md](docs/implementation_plan.md) — Crate-by-crate design and verification roadmap.
+- [docs/dualsense_hil_report.md](docs/dualsense_hil_report.md) — Hardware-in-the-loop (HIL) DualSense Edge VCM measurements (frequency response, stiction deadzone, latency budget, Proton HID keepalive discovery, and stage replay benchmarks).
+
+## Workspace Rules & Hygiene
+- **Git identity:** Commits use the repo-local identity configured in `.git/config`.
+- **Never edit game files:** Do not modify `<RBR>/RichardBurnsRally.ini`.
+- **Keep local data untracked:** `recordings/`, `*.simrec`, `*.imu.csv`, and `Linux handoff/` are gitignored and must never be committed.
+- **User-installed launcher & config (Linux):**
+  - Launcher script: `~/.local/bin/stagepulse` (invokes `target/release/stagepulse` from `<repo-root>` so relative `recordings/` always resolves cleanly).
+  - Desktop entry: `~/.local/share/applications/stagepulse.desktop`.
+  - Live config: `~/.config/stagepulse/config.toml` (keep `auto_record_live = true` unless the user asks to disable auto-recording).
+
+## Critical Hardware & Runtime Invariants
+- **PipeWire low-latency sizing (`crates/platform-io/src/audio.rs`):** Always use `buffer.requested()` (`pipewire` feature `v0_3_49`) so the callback writes 1 quantum (`5.33 ms` @ 256/48k) instead of overfilling the full buffer (`42.7 ms`).
+- **Proton/Wine HID contention (`crates/platform-io/src/controller.rs`, `crates/app/src/runtime.rs`):** Proton-GE's `winedevice.exe` shares `/dev/hidraw` and periodically sends legacy DS4 rumble `(0, 0)`, which mutes USB audio haptics. Keep `pump_usb_audio_keepalive()` running at `<= 8 ms` with zero flags (`valid_flag0 = 0x00, valid_flag1 = 0x00`) so USB audio haptics stay locked open without disturbing adaptive triggers or LEDs.
+- **Trigger pacing (`crates/platform-io/src/controller.rs`):** Keep vibration-to-vibration parameter updates paced `>= 24 ms` so DualSense firmware does not reset the trigger actuator phase mid-cycle.
+- **Impact peak latching (`AudioMetersAtomic::latch_impacts` / `take_latched_impacts`):** Always latch 720 Hz impact peaks between the engine thread and the audio callback so 1–2 tick rut/curb spikes are never overwritten before synthesis.
+
+## Verification & HIL Commands
+```bash
+# Strict compile + unit tests (auto-validates surface classifier against local recordings/*.simrec)
+RUSTFLAGS="-D warnings" cargo check --workspace --all-targets
+cargo test --release --workspace
+cargo build --release --bin stagepulse
+
+# Headless diagnostics & Hardware-in-the-Loop (close GUI first so HID/audio are free)
+stagepulse --self-check
+stagepulse --hil-characterize "recordings/hil_lab_run"
+stagepulse --hil-replay "recordings/<file>.simrec" <start_s> <dur_s> "recordings/<out>.imu.csv"
+```

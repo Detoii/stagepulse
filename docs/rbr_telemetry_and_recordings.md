@@ -1,0 +1,244 @@
+# RBR NGP Telemetry, `.simrec` / `.imu.csv` Formats & Car/Surface Findings
+
+Reference guide for analyzing StagePulse recordings and working with Richard Burns Rally (NGP / RallySimFans) UDP telemetry without rediscovering struct layouts, NGP physics quirks, or car/surface signatures from scratch.
+
+---
+
+## 1. Recording File Formats (`recordings/`)
+
+When `auto_record_live = true` (or manual Record is active), StagePulse writes a paired `.simrec` + `.imu.csv` into `recordings/` using a shared monotonic millisecond clock (`started_at.elapsed().as_millis()`). Live auto-recordings flush and close after **5 s** of UDP idle, and are named `rbr_stage<stage_id>_car<car_id>_<timestamp>.simrec` + `.imu.csv`.
+
+### 1.1 Binary `.simrec` Format (`crates/sim-telemetry/src/recorder.rs`)
+
+All integers are **little-endian**.
+
+| Section | Offset | Type | Value / Meaning |
+|---|---:|---|---|
+| File Header (12 B) | `0..8` | `[u8; 8]` | Magic `b"STGPULSE"` |
+| | `8..12` | `u32 LE` | Format version (`1`) |
+| Frame Header (12 B, repeated) | `+0..+8` | `u64 LE` | `timestamp_ms` since recording start |
+| | `+8..+12` | `u32 LE` | `payload_len` (always `664` for RBR NGP) |
+| Frame Payload | `+12..+12+len` | `[u8; len]` | Raw UDP datagram bytes (exact `RawTelemetryData`) |
+
+### 1.2 Live `.imu.csv` Sidecar Format (`crates/app/src/runtime.rs`)
+
+Logged on every non-blocking drain of the DualSense / DualSense Edge USB HID `0x01` input stream (1,000 Hz native USB polling, drained up to 256 reports per tick).
+
+Header:
+```text
+timestamp_ms,gyro_x,gyro_y,gyro_z,accel_x,accel_y,accel_z,accel_mag,l2_raw,r2_raw,left_vcm,right_vcm
+```
+
+- `timestamp_ms`: Same recording clock as `.simrec` (`u64` ms). Multiple consecutive rows can share the same `timestamp_ms` when batched within 1 ms; each row is 1 HID sample (~`1.0 ms` apart on USB).
+- `gyro_x/y/z`, `accel_x/y/z`: Raw signed `i16` DualSense IMU axes from USB Input Report `0x01` (`common[15..27]`).
+  - **Accelerometer scale:** **`8,192 LSB = 1.0 g`** (stationary resting magnitude ≈ `8,192–8,550 LSB`).
+  - **Important analysis gotcha — always use 3-axis vector deviation, NOT `accel_mag` alone!** When the controller rests flat on a desk (or in hands), gravity is mostly on `accel_y` (`~8,380 LSB`), while the VCM voice coils vibrate predominantly in the **lateral `X` / `Z` plane** perpendicular to gravity. `std(accel_mag)` only captures the gravity-aligned projection (~1/7th of true vibration amplitude). Always subtract the resting/mean `(ax0, ay0, az0)` vector and take `sqrt((ax-ax0)^2 + (ay-ay0)^2 + (az-az0)^2)`.
+- `l2_raw`, `r2_raw`: Raw `0..255` analog trigger positions from HID report.
+- `left_vcm`, `right_vcm`: Peak synthesized VCM drive amplitude (`0.0..1.0`) from the PipeWire/WASAPI 4-ch DSP callback (`ch2` / `ch3`).
+
+### 1.3 Offline `--hil-replay` CSV Format (`crates/app/src/main.rs`)
+
+Header:
+```text
+sim_time_ms,gyro_x,gyro_y,gyro_z,accel_x,accel_y,accel_z,accel_mag,left_vcm,right_vcm,imp_fl,imp_fr,imp_rl,imp_rr
+```
+Same IMU units as live `.imu.csv`, plus the replay cursor (`sim_time_ms`) and the 4-corner parsed `impact_intensity[0..4]` (`0.0..1.0`).
+
+---
+
+## 2. RBR NGP 664-Byte UDP Packet Layout (`crates/sim-telemetry/src/games/rbr_ngp.rs`)
+
+Default port: **UDP `6776`**, nominal rate **720.5 Hz** (`1` physics step per datagram, `dt ≈ 1.388 ms`). Strictly `#pragma pack(push, 1)`, **little-endian**, **664 bytes** total (compile-time asserted against `rbr.telemetry.data.TelemetryData.h`).
+
+### 2.1 Top-Level Struct Offsets (`0..152`)
+
+| Offset | Size | Field | Type | Units / Notes |
+|---:|---:|---|---|---|
+| `0` | 4 | `total_steps` | `u32` | Monotonic physics tick counter (`720.5 Hz`). **Freezes only when paused**; keeps ticking after finish line! |
+| `4` | 4 | `stage.index` | `i32` | RBR / RSF stage ID |
+| `8` | 4 | `stage.progress` | `f32` | Stage distance progress (m) |
+| `12` | 4 | `stage.race_time` | `f32` | Stage clock (s) — **has `+35 s` penalty jumps & post-finish freeze!** (see §3) |
+| `16` | 4 | `stage.drive_line_location` | `f32` | Position along driveline (m) |
+| `20` | 4 | `stage.distance_to_end` | `f32` | Remaining distance to finish (m) |
+| `24` | 4 | `control.steering` | `f32` | `-1.0 .. +1.0` |
+| `28` | 4 | `control.throttle` | `f32` | `0.0 .. 1.0` |
+| `32` | 4 | `control.brake` | `f32` | `0.0 .. 1.0` |
+| `36` | 4 | `control.handbrake` | `f32` | `0.0 .. 1.0` |
+| `40` | 4 | `control.clutch` | `f32` | `0.0 .. 1.0` |
+| `44` | 4 | `control.gear` | `i32` | **`0 = Reverse`, `1 = Neutral`, `2 = 1st`, `3 = 2nd`, ..., `7 = 6th`** |
+| `48` | 4 | `control.footbrake_pressure` | `f32` | Hydraulic footbrake pressure |
+| `52` | 4 | `control.handbrake_pressure` | `f32` | Hydraulic handbrake pressure |
+| `56` | 4 | `car.index` | `i32` | **Always `6` in RallySimFans** (RSF loads selected car into slot 6!) |
+| `60` | 4 | `car.speed` | `f32` | **Signed driven-wheel speedometer (km/h)** — NOT ground speed! |
+| `64` | 12 | `car.position_{x,y,z}` | `3×f32` | World position (m) |
+| `76` | 12 | `car.{roll,pitch,yaw}` | `3×f32` | Orientation |
+| `88` | 24 | `car.velocities` | `6×f32` | `[surge, sway, heave, roll, pitch, yaw]` — **linear velocities in `m/s`** (true 3D ground velocity!) |
+| `112` | 24 | `car.accelerations` | `6×f32` | `[surge, sway, heave, roll, pitch, yaw]` — **linear accels in `G`** (NOT m/s²!) |
+| `136` | 4 | `car.engine.rpm` | `f32` | Engine RPM |
+| `140` | 12 | `car.engine.{rad,cool,eng}_temp` | `3×f32` | Temperatures in **Kelvin** (`°C = K - 273.15`) |
+| `152` | 512 | `car.suspensions[4]` | `4×128 B` | Corner order: **`0 = FL (LF)`, `1 = FR (RF)`, `2 = RL (LB)`, `3 = RR (RB)`** |
+
+### 2.2 Per-Corner `RawSuspension` Layout (`128 B` each, base = `152 + corner * 128`)
+
+| Rel Offset | Size | Field | Type | Units / Sign Convention |
+|---:|---:|---|---|---|
+| `+0` | 4 | `spring_deflection` | `f32` | Meters — **larger = droop/extension** (`~0.29–0.45 m`), **smaller = bumpstop compression** (`~0.07–0.11 m`) |
+| `+4` | 4 | `rollbar_force` | `f32` | Newtons |
+| `+8` | 4 | `spring_force` | `f32` | Newtons — **positive under load** (`~+3,500 N` ride, `<= 50 N` at full droop/airborne) |
+| `+12` | 4 | `damper_force` | `f32` | Newtons |
+| `+16` | 4 | `strut_force` | `f32` | Newtons — **NEGATIVE under ground compression** (`~-3,500 N` ride, `-71,500 N` hard hit, `>= -50 N` airborne) |
+| `+20` | 4 | `helper_spring_is_active` | `i32` | `0` or `1` |
+| `+24` | 4 | `damper.damage` | `f32` | Damage scalar |
+| `+28` | 4 | `damper.piston_velocity` | `f32` | `m/s` — **NEGATIVE = compression** (`-0.50 .. -4.5 m/s` on curbs/ruts/landings), positive = rebound |
+| `+32` | 12 | `wheel.brake_disk` | `3×f32` | `[layer_temp (K), temp (K), wear]` |
+| `+44` | 4 | `wheel.tire.pressure` | `f32` | **Pascals (`Pa`)** (`220,000 Pa = 220 kPa = 2.20 bar`) |
+| `+48` | 12 | `wheel.tire.{temp,carcass,tread}` | `3×f32` | Temperatures in **Kelvin** (`°C = K - 273.15`) |
+| `+60` | 4 | `wheel.tire.current_segment` | `u32` | **`0..=7`** — 8 radial segments around the tire circumference (used to derive 720 Hz per-wheel speed!) |
+| `+64` | 64 | `wheel.tire.segments[8]` | `8×(2×f32)` | Per-segment `[temperature (K), wear]` |
+
+---
+
+## 3. Verified NGP Physics Quirks & Gotchas
+
+Every item below was discovered and verified directly against real 720.5 Hz RSF stage recordings:
+
+1. **`car.index` is useless for car identification in RSF:** RSF always slots the chosen custom car into `car.index == 6`. Identify vehicle class/drivetrain from physics signals instead (see §5).
+2. **Never use `car.speed` as ground speed:** `car.speed` is the driven-wheel speedometer (signed; negative in reverse) — it spikes massively during wheelspin (e.g. `45.4 km/h` at `2.8 km/h` ground speed in 1st gear) and collapses to `0` during lockups. Always compute true 3D ground speed from `car.velocities`: `sqrt(surge^2 + sway^2 + heave^2) * 3.6`.
+3. **Two `stage.race_time` traps — use penalty-free monotonic `sim_time`:**
+   - **Call-For-Help / cut penalties:** `stage.race_time` jumps instantaneously by **`+35.00 s`** (or other large deltas), which ruins wheel-segment `dt` if used directly.
+   - **Post-finish-line freeze:** After crossing the finish line, `stage.race_time` freezes at the final stage time while the car keeps rolling and `total_steps` keeps incrementing at `720.5 Hz`. If `dt` is taken from `race_time`, `seg_dt` clamps to `1.2 ms` and produces fake `+100%` wheelspin on all 4 wheels while coasting down!
+   - **Solution (`NgpTelemetryState`):** Only trust `d(race_time)` when `0.0001 < raw_drt <= 0.5`; otherwise derive `dt = d(total_steps) / 720.5`. Detect pause strictly via `total_steps == prev_steps` (and decay `impact_hold` while paused so a mid-crash pause doesn't freeze haptics).
+4. **Inverted suspension signs:**
+   - `strut_force` is **negative** when loaded (`-3,500 N` ride; `-25,000 .. -71,500 N` slams) and `>= -50 N` (often slightly positive `+200 N` from droop stop) when airborne.
+   - `spring_deflection` is **larger at droop** (`~0.29–0.45 m`) and **smaller at bumpstop** (`~0.07–0.11 m`). Because modern long-travel AWD cars reach `0.45 m` droop while vintage cars stop at `0.245–0.291 m`, normalize per-corner using adaptive `[bump_defl, droop_defl]` bounds.
+   - `damper.piston_velocity` is **negative during compression** (`comp_vel = (-piston_velocity).max(0.0)`).
+5. **Chassis G-shock directional sign conventions (`car.accelerations` is in `G`):**
+   - Normal hard rally driving `p99.9 <= 2.7 G`; real berm/tree/wall/nose/roof hits spike **`12 .. 1,894 G`** even when struts never bottom out. Onset threshold: **`total_g > 5.5 G`**.
+   - `surge < 0` = rearward deceleration → **frontal impact**.
+   - `sway > 0` = rightward chassis acceleration → **LEFT-side impact** (wall/berm pushes car right). `sway < 0` → **RIGHT-side impact**.
+6. **Wheel speed & slip from `Tire::currentSegment_` (`0..=7`):**
+   - NGP does not expose raw angular wheel velocity `rad/s`, only the `0..=7` radial tire contact segment updated at `720.5 Hz` (~1/8th rev ≈ `0.25 m` arc length).
+   - Auto-calibrate `seg_length_m` (clamped `0.20..0.28 m`) **strictly during straight-line low-G coasting** (`!airborne`, `strut_f < -500 N`, `v > 10 m/s`, `|steer| < 0.10`, `|ax| < 0.22 G`, `|ay| < 0.22 G`, `throttle < 0.15`, `brake < 0.02`, `handbrake < 0.02`, `drift_ratio < 0.08`, `seg_steps == 1`), and **average L/R per axle** (`FL == FR`, `RL == RR`) so cornering never biases left vs right diameter.
+   - Lockup detection when `seg_steps == 0`: bound wheel speed from above by `seg_length_m / since_last_change`.
+
+---
+
+## 4. Empirical Surface Classification & Impact Calibration
+
+Validated across **22 local recordings** (~4.5M+ frames, 100% classification accuracy on pure Tarmac/Gravel/Snow stages):
+
+### 4.1 Auto Surface Classifier (`rbr_ngp.rs`)
+1. **Studded Snow (`SurfaceType::Snow`) — checked FIRST via tire pressure:**
+   - Rule: **`min(FL, FR, RL, RR) tire pressure > 242 kPa`** (`242,000 Pa`).
+   - **Why `min` across all 4 wheels matters:** Narrow studded snow tires run `259–309 kPa` on **all 4 corners** (even vintage 911 SC RS fronts sit at `259 kPa` while rears hit `303–309 kPa`). Meanwhile, on dry Tarmac/Gravel, rear-engine 911 SC RS rears warm up to **`272–277 kPa`** while its fronts stay **`199–204 kPa`**, and FWD Kit Car fronts reach **`234–243 kPa`** while rears stay **`195–219 kPa`**. Thus `min_4_wheel_pressure` stays `<= 222 kPa` on all Tarmac/Gravel cars and `>= 259 kPa` on all Snow cars — `242 kPa` sits dead-center in a **37 kPa** gap.
+   - Snow stages with icy ruts/snowbanks can have high roughness (`Jerk50 = 0.0109` on stage 437), so prioritizing studded tire pressure keeps them classified as `Snow` while `surface_roughness` modulates the crunch intensity.
+2. **Gravel vs Tarmac — 720 Hz Damper Jerk (`|d(piston_velocity)/tick|`):**
+   - Smoothed over `0.35 s` EMA while grounded & `> 20 km/h`:
+     - **Snow:** median `0.0028 – 0.0036` (up to `0.0109` on rough icy ruts)
+     - **Tarmac:** median `0.0043 – 0.0073`
+     - **Gravel:** median `0.0143 – 0.0226` (**3–4× tarmac**)
+     - **Threshold:** `pv_jerk_ema > 0.0090` → `Gravel`, else `Tarmac`.
+   - **Mixed winter stages (e.g. Barak Snow `stage565` on Tarmac Dry/Wet tires):** Tire pressures sit at `196–199 kPa`, and `pv_jerk_ema` hovers around `0.0084–0.0091`, smoothly transitioning per-corner between `Tarmac` (asphalt/black ice) and `Gravel` (snow-on-gravel shoulders) as the car crosses patches.
+3. **Load-weighted `dominant_surface()`:** For single-surface badges (HUD / BT fallback), vote across grounded corners (`!wheel_airborne`) so an unloaded/curb-hopping corner doesn't flicker the stage surface badge.
+
+### 4.2 Impact / Rut / Curb Calibration
+- Normal cross-stage driving `p95` stays `<= 0.47 m/s` compression velocity and `<= 7,200 N` strut force.
+- Discrete curbs, Kenya Safari ruts, and crest landings sit at **`0.50 – 1.85+ m/s`** and **`8,800 – 23,000+ N`**.
+- Onset thresholds: `comp_vel > 0.48 m/s` (normalized over `1.35 m/s`, `powf(0.75)`), `-strut_f > 8,800 N` (over `14,000 N`, `powf(0.80)`), or `total_g > 5.5 G` (over `20 G`).
+- **Critical pipeline rule:** 1–2 tick rut spikes at `720.5 Hz` will be lost between `poll_batch()` / `SimRecPlayer::step()` and the `187.5 Hz` (`5.33 ms`) audio callback unless peak-latched at every handoff (`batch_peak_impact` + `AudioMetersAtomic::latch_impacts`).
+
+---
+
+## 5. Car, Drivetrain & Tire Fingerprints (22 Recorded Runs)
+
+Because `car.index` is always `6` in RSF, you can reliably infer **engine placement, driven axle (FWD / RWD / AWD), tire compound, and suspension class** directly from telemetry:
+
+| Car Archetype (Observed Examples) | Static Front Weight (`F_wt%`) | Tire Pressure Bias (`FL / RL kPa`) | Tread Temp Delta (`T_front - T_rear`) | Peak RPM / Top Gear | Deflection Range (`bump..droop m`) | Key Physics Signature |
+|---|---:|---:|---:|---:|---:|---|
+| **Front-Engine FWD** (F2 Kit Car / Rally4) | **`59.4 – 64.3%`** | **Front higher** (`232/195` T, `243/218` G, `293/270` S) | **`+22°C to +36°C`** (fronts much hotter!) | `8,516–9,629` / 6-spd (`gear=7`) | `0.089 .. 0.291` | Front-heavy, massive front tire heating, front wheelspin under throttle (`car.speed` tracks fronts), low-drag rear coasting ideal for circumference cal |
+| **Rear-Engine RWD** (Group B Porsche 911 SC RS) | **`40.4 – 42.8%`** | **Rear MUCH higher** (`204/272` T, `199/251` G, `259/303` S) | **`-12°C to -24°C`** (rears much hotter!) | `8,227–8,283` / 5-spd (`gear=6`) | `0.089 .. 0.291` | Rear-heavy; warm dry-tarmac rears hit `>270 kPa` while fronts stay `~200 kPa` (must check 4-wheel `min` for snow!) |
+| **Mid-Engine RWD** (Group B / Historic Mid-RWD) | **`41.2 – 44.8%`** | **Rear slightly higher** (`190/214` G) | **`-14°C to -17°C`** | `8,241–8,259` / 5-spd (`gear=6`) | `0.090 .. 0.291` | Rear-biased weight & rear heating, high top speed (`179–194 km/h` on fast gravel) |
+| **Front-Engine RWD** (Fiat 131 Abarth Gr.4) | **`48.7%`** | Symmetric (`219/221` G) | **`-8.7°C`** (rears hotter) | `8,626` / 5-spd (`gear=6`) | `0.074 .. 0.291` | Nearly 50/50 weight, symmetric pressures, rear propulsion heating & rear wheelspin |
+| **Front-Engine AWD** (Clio / Fiesta Rally3, Classic AWD) | **`54.3 – 58.9%`** | Symmetric (`207/200` T, `226/221` G, `280/278` S) | **`+2°C to +14°C`** (up to `+23°C` on tarmac braking) | `7,413–8,346` / 5-spd (`gear=6`) | `0.072 .. 0.345` | Mild front weight bias, symmetric pressures, 4-wheel traction, front-biased braking heat |
+| **Mid/Balanced Long-Travel AWD** (WRC / Rally1 / Modern AWD) | **`46.7 – 48.8%`** | Dead-even (`222/223` G) | **`-0.3°C to +0.6°C`** (dead-even!) | `8,549` / 6-spd (`gear=7`) | **`0.109 .. 0.453`** | Near-50/50 weight, perfectly balanced 4-wheel tire temps/pressures, **~1.5× longer suspension droop (`0.45 m`)**, `194–202 km/h` gravel speeds |
+
+### 5.1 Catalog of Recorded Stages in Local `recordings/`
+
+| Stage ID | Stage / Surface Notes | Recorded Car Archetypes | Observed `Jerk50` |
+|---:|---|---|---:|
+| `33`, `34` | Gravel stages (`stage34` also used for long runs) | Rear-engine RWD (911 SC RS), FWD Kit Car | `0.0186 – 0.0197` |
+| `234` | Warthog East-West **Tarmac** | Rear-engine RWD (911 SC RS), FWD Kit Car | `0.0064 – 0.0073` |
+| `259` | **Snow** stage | Rear-engine RWD (911 SC RS), FWD Kit Car | `0.0028 – 0.0031` |
+| `339` | Gravel stage | Front-engine AWD (Rally3) | `0.0205` |
+| `341` | Tarmac stage (with `122.96 s` 426 ms jump touchdown) | Front-engine AWD (Rally3) | `0.0049` |
+| `431`, `547` | Fast Gravel stages (paired 3-car A/B/C runs, with `.imu.csv`!) | FWD (`63%` F, 6-spd), Mid-RWD (`41–45%` F, 5-spd), Long-Travel AWD (`47–49%` F, `0.45 m` droop, 6-spd) | `0.0144 – 0.0226` |
+| `437` | Rough / icy **Snow** stage | Front-engine AWD (Rally3, `280 kPa` studs) | `0.0109` |
+| `534` | Kenya Safari **Gravel** (heavy washboard ruts + finish radiator hit, with `.imu.csv`) | Front-engine RWD (Fiat 131 Abarth) | `0.0167` |
+| `538` | **Snow** stage | Front-engine AWD (Rally3, `280 kPa` studs) | `0.0036` |
+| `541` | Limnis Plastiras **Gravel** (2 runs) | Front-engine AWD (Clio Rally3) | `0.0143 – 0.0153` |
+| `565` | Barak Snow — **Mixed** ~50/50 Tarmac + Black Ice + Snow-on-Gravel on Tarmac tires | Classic / Front-engine AWD (`196–199 kPa`) | `0.0084 – 0.0091` |
+
+---
+
+## 6. Copy-Paste Python Analysis Snippets
+
+### Read `.simrec` Frames & Unpack Key NGP Fields
+```python
+import struct, math
+
+def iter_simrec(path):
+    with open(path, "rb") as f:
+        magic, ver = struct.unpack("<8sI", f.read(12))
+        assert magic == b"STGPULSE" and ver == 1
+        while (hdr := f.read(12)) and len(hdr) == 12:
+            ts_ms, plen = struct.unpack("<QI", hdr)
+            buf = f.read(plen)
+            if len(buf) < 664:
+                break
+            total_steps, stg_id = struct.unpack_from("<Ii", buf, 0)
+            race_t = struct.unpack_from("<f", buf, 12)[0]
+            steer, thr, brk, hb, clu, gear = struct.unpack_from("<5fi", buf, 24)
+            vx, vy, vz = struct.unpack_from("<3f", buf, 88)
+            ax, ay, az = struct.unpack_from("<3f", buf, 112)
+            rpm = struct.unpack_from("<f", buf, 136)[0]
+            # Per-corner [FL, FR, RL, RR]: defl, spring_f, strut_f, piston_vel, tire_p_pa, seg
+            corners = [
+                (
+                    struct.unpack_from("<f", buf, 152 + i * 128 + 0)[0],   # spring_deflection (m, larger=droop)
+                    struct.unpack_from("<f", buf, 152 + i * 128 + 8)[0],   # spring_force (N, +loaded)
+                    struct.unpack_from("<f", buf, 152 + i * 128 + 16)[0],  # strut_force (N, -loaded)
+                    struct.unpack_from("<f", buf, 152 + i * 128 + 28)[0],  # piston_velocity (m/s, -compression)
+                    struct.unpack_from("<f", buf, 152 + i * 128 + 44)[0],  # tire.pressure (Pa)
+                    struct.unpack_from("<I", buf, 152 + i * 128 + 60)[0],  # tire.current_segment (0..7)
+                )
+                for i in range(4)
+            ]
+            yield ts_ms, total_steps, race_t, math.hypot(vx, vy, vz) * 3.6, (ax, ay, az), (steer, thr, brk, hb, gear, rpm), corners
+```
+
+### Compute True 3-Axis IMU Acceleration Deviation (in `g`) from `.imu.csv`
+```python
+import csv, math
+
+def load_imu_3axis_g(path):
+    with open(path) as f:
+        rows = list(csv.DictReader(f))
+    # For desk-stationary HIL, mean vector ≈ gravity; for handheld live runs,
+    # subtract a short rolling median (~0.5 s) instead of global mean so hand tilt cancels out!
+    ax0 = sum(float(r["accel_x"]) for r in rows) / len(rows)
+    ay0 = sum(float(r["accel_y"]) for r in rows) / len(rows)
+    az0 = sum(float(r["accel_z"]) for r in rows) / len(rows)
+    t_key = "timestamp_ms" if "timestamp_ms" in rows[0] else "sim_time_ms"
+    return [
+        (
+            int(r[t_key]),
+            math.sqrt((float(r["accel_x"]) - ax0)**2 + (float(r["accel_y"]) - ay0)**2 + (float(r["accel_z"]) - az0)**2) / 8192.0,
+            float(r["left_vcm"]),
+            float(r["right_vcm"]),
+        )
+        for r in rows
+    ]
+```
+
+> [!TIP]
+> When analyzing a **handheld** live `.imu.csv` (as opposed to a desk-stationary HIL replay), the player tilts the controller slowly while driving — subtract a **rolling ~100–250 ms mean** (or high-pass filter `> 15 Hz`) on `accel_x/y/z` so slow hand orientation changes don't leak into VCM vibration energy, and check `l2_raw`/`r2_raw` if adaptive triggers were enabled (trigger actuators also couple into the IMU).

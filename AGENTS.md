@@ -6,6 +6,7 @@ Cross-platform (Linux & Windows) Rust + `egui` procedural 4-ch DualSense / DualS
 - [docs/architecture.md](docs/architecture.md) — System architecture, threading model, HUD/tactile physics spec, and DSX v3 wire protocol.
 - [docs/implementation_plan.md](docs/implementation_plan.md) — Crate-by-crate design and verification roadmap.
 - [docs/dualsense_hil_report.md](docs/dualsense_hil_report.md) — Hardware-in-the-loop (HIL) DualSense Edge VCM measurements (frequency response, stiction deadzone, latency budget, Proton HID keepalive discovery, and stage replay benchmarks).
+- [docs/rbr_telemetry_and_recordings.md](docs/rbr_telemetry_and_recordings.md) — `.simrec` binary & `.imu.csv` schemas, exact 664-byte RBR NGP UDP struct offsets/sign conventions/quirks, surface & impact thresholds, empirical car/drivetrain/tire fingerprints across all 22 local recordings, and Python analysis snippets.
 
 ## Workspace Rules & Hygiene
 - **Git identity:** Commits use the repo-local identity configured in `.git/config`.

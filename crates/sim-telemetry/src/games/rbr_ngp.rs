@@ -302,7 +302,7 @@ impl NgpTelemetryState {
         } else {
             0.08
         };
-        let imp_decay = if dt > 0.0 { (-dt / 0.045).exp() } else { 0.97 };
+        let imp_decay = if dt > 0.0 { (-dt / 0.070).exp() } else { 0.98 };
 
         let mut wheel_speed_kmh = [ground_speed_kmh; 4];
         let mut wheel_delta_kmh = [0.0f32; 4];
@@ -325,8 +325,8 @@ impl NgpTelemetryState {
         let ay_g = sanitize(raw.car.accelerations.sway);
         let az_g = sanitize(raw.car.accelerations.heave);
         let total_g = (ax_g * ax_g + ay_g * ay_g + az_g * az_g).sqrt();
-        let chassis_shock = if !paused && total_g > 7.5 {
-            ((total_g - 7.5) / 28.0).clamp(0.0, 1.0)
+        let chassis_shock = if !paused && total_g > 5.5 {
+            ((total_g - 5.5) / 20.0).clamp(0.0, 1.0)
         } else {
             0.0
         };

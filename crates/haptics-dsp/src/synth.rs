@@ -66,10 +66,13 @@ struct CornerState {
     am_phase: f32,
     smooth_amp: f32,
     smooth_freq: f32,
-    // Layer 2: Transient suspension / curb impact envelope
+    // Layer 2: Transient suspension / curb / chassis collision envelope
     imp_env: f32,
     imp_phase: f32,
+    imp_sub_phase: f32,
     imp_freq: f32,
+    imp_decay_tau: f32,
+    crunch_env: f32,
     curb_env: f32,
     curb_phase: f32,
     prev_impact: f32,
@@ -93,7 +96,10 @@ impl Default for CornerState {
             smooth_freq: 70.0,
             imp_env: 0.0,
             imp_phase: 0.0,
-            imp_freq: 48.0,
+            imp_sub_phase: 0.0,
+            imp_freq: 62.0,
+            imp_decay_tau: 0.045,
+            crunch_env: 0.0,
             curb_env: 0.0,
             curb_phase: 0.0,
             prev_impact: 0.0,
@@ -177,18 +183,18 @@ impl DualSenseHapticSynth {
             return meters;
         }
 
-        let active = cfg.enabled
+        let engine_active = cfg.enabled
             && !telem.paused
             && telem.active
-            && telem.ground_speed_kmh > 3.0
             && cfg.master_gain > 0.001;
+        let active = engine_active && telem.ground_speed_kmh > 3.0;
 
         let sr = self.sample_rate;
         let alpha_slip = 1.0 - (-1.0 / (0.008 * sr)).exp();
         let alpha_gate = 1.0 - (-1.0 / (0.015 * sr)).exp();
         let alpha_duck = 1.0 - (-1.0 / (0.025 * sr)).exp();
-        let imp_decay = (-1.0 / (0.038 * sr)).exp();
-        let curb_decay = (-1.0 / (0.012 * sr)).exp();
+        let crunch_decay = (-1.0 / (0.072 * sr)).exp();
+        let curb_decay = (-1.0 / (0.014 * sr)).exp();
         let grain_decay = (-1.0 / (0.010 * sr)).exp();
 
         let mut target_amp = [0.0f32; 4];
@@ -248,35 +254,47 @@ impl DualSenseHapticSynth {
                 sub_mix[i] = 0.25;
             }
 
-            // Layer 2: Detect rising suspension / touchdown impulse edge once per audio block
+            // Layer 2: Suspension, touchdown & chassis collision impacts.
+            // Uses `engine_active` (NOT speed-gated!) so a dead-stop 100->0 km/h wall/bridge
+            // slam still hits at full VCM force even when ground speed drops below 3 km/h.
             let c = &mut self.corners[i];
             let airborne = cfg.airborne_droop_gate && telem.wheel_airborne[i];
-            let touchdown = c.was_airborne && !airborne && active;
+            let touchdown = c.was_airborne && !airborne && engine_active;
             c.was_airborne = airborne;
 
             let imp = telem.impact_intensity[i].clamp(0.0, 1.0);
             let imp_rising = (imp - c.prev_impact).max(0.0);
             c.prev_impact = imp;
 
-            if active && cfg.suspension_gain > 0.01 {
+            if engine_active && cfg.suspension_gain > 0.01 {
+                let retrigger_heavy = imp >= 0.78 && c.imp_env < 0.40;
                 if touchdown {
-                    let punch = (0.75 + 0.25 * imp) * cfg.suspension_gain;
+                    let punch = (0.78 + 0.22 * imp) * cfg.suspension_gain;
                     if punch > c.imp_env {
-                        c.imp_env = punch.min(0.95);
-                        c.imp_freq = 44.0 + if is_right { 3.0 } else { 0.0 };
+                        c.imp_env = punch.min(0.98);
+                        c.imp_freq = 60.0 + if is_right { 3.0 } else { 0.0 };
+                        c.imp_decay_tau = 0.075 + 0.050 * imp;
                     }
-                } else if imp > 0.20 && imp_rising > 0.08 {
-                    let punch = (imp * 0.88 * cfg.suspension_gain).min(0.95);
+                    if imp >= 0.70 {
+                        c.crunch_env = c.crunch_env.max((imp * 0.42 * cfg.suspension_gain).min(0.45));
+                    }
+                } else if (imp > 0.18 && imp_rising > 0.04) || retrigger_heavy {
+                    let punch = (imp * 0.96 * cfg.suspension_gain).min(0.98);
                     if punch > c.imp_env {
                         c.imp_env = punch;
-                        // Heavy bump-stop bottom-out (>=0.80) drops deeper to 38-42 Hz chassis thud
-                        c.imp_freq = if imp >= 0.80 {
-                            39.0 + if is_right { 3.0 } else { 0.0 }
+                        // Heavy crash / bump-stop (>=0.70): resonant 62-66 Hz VCM body slam + 125 ms hold
+                        if imp >= 0.70 {
+                            c.imp_freq = 62.0 + if is_right { 3.5 } else { 0.0 };
+                            c.imp_decay_tau = 0.095 + 0.045 * ((imp - 0.70) / 0.30);
+                            c.crunch_env =
+                                c.crunch_env.max((imp * 0.48 * cfg.suspension_gain).min(0.50));
                         } else if is_front {
-                            54.0 + if is_right { 3.0 } else { 0.0 }
+                            c.imp_freq = 66.0 + if is_right { 3.0 } else { 0.0 };
+                            c.imp_decay_tau = 0.045;
                         } else {
-                            45.0 + if is_right { 3.0 } else { 0.0 }
-                        };
+                            c.imp_freq = 56.0 + if is_right { 3.0 } else { 0.0 };
+                            c.imp_decay_tau = 0.052;
+                        }
                     }
                     if matches!(telem.surface[i], SurfaceType::Tarmac) && imp > 0.45 {
                         c.curb_env = (imp * 0.45 * cfg.suspension_gain).min(0.50);
@@ -358,12 +376,21 @@ impl DualSenseHapticSynth {
                     slip_sig = s * c.smooth_amp * c.air_gate;
                 }
 
-                // Layer 2: Suspension / curb transient percussion (never gated by airborne!)
+                // Layer 2: Suspension / curb / chassis collision percussion (never gated by airborne!)
                 let mut imp_sig = 0.0f32;
                 if c.imp_env > 1e-4 {
+                    let imp_decay = (-1.0 / (c.imp_decay_tau.max(0.025) * sr)).exp();
                     c.imp_phase = (c.imp_phase + TAU * c.imp_freq / sr) % TAU;
-                    imp_sig += c.imp_phase.sin() * c.imp_env;
+                    c.imp_sub_phase = (c.imp_sub_phase + TAU * (0.68 * c.imp_freq) / sr) % TAU;
+                    let body = 0.72 * c.imp_phase.sin() + 0.28 * c.imp_sub_phase.sin();
+                    imp_sig += body * c.imp_env;
                     c.imp_env *= imp_decay;
+                }
+                if c.crunch_env > 1e-4 {
+                    // Chassis crunch rattle layered on heavy collisions (>0.70 impact)
+                    let crunch_mod = (c.imp_phase * 2.1).sin();
+                    imp_sig += (0.55 * noise + 0.45 * crunch_mod) * c.crunch_env;
+                    c.crunch_env *= crunch_decay;
                 }
                 if c.curb_env > 1e-4 {
                     c.curb_phase = (c.curb_phase + TAU * 142.0 / sr) % TAU;
@@ -496,6 +523,24 @@ mod tests {
             meters.surface_duck_factor < 0.40,
             "expected surface ducking during heavy slip, got {}",
             meters.surface_duck_factor
+        );
+    }
+
+    #[test]
+    fn dead_stop_collision_fires_full_vcm_punch_at_zero_speed() {
+        let mut synth = DualSenseHapticSynth::default();
+        let mut snap = active_snap();
+        snap.ground_speed_kmh = 0.0; // Dead-stop against bridge/tree!
+        snap.impact_intensity = [1.0, 1.0, 0.7, 0.7];
+        let cfg = HapticConfig::default();
+
+        let mut buf = vec![0.0f32; 4 * 2400]; // 50 ms
+        let meters = synth.process(&mut buf, &snap, &cfg);
+        assert!(
+            meters.left_peak > 0.65 && meters.right_peak > 0.65,
+            "expected strong dead-stop crash punch, got L={} R={}",
+            meters.left_peak,
+            meters.right_peak
         );
     }
 }

@@ -439,6 +439,7 @@ fn run_engine_loop(
         }
 
         // 4. Publish wait-free snapshots into the real-time 4-ch Audio DSP callback (full 720 Hz!)
+        meters.latch_impacts(telem.impact_intensity);
         dsp_telem_tx.write(telem);
         dsp_cfg_tx.write(effective_haptic);
 

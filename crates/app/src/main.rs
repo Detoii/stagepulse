@@ -401,6 +401,128 @@ fn run_self_check() {
     }
 }
 
+/// Headless Hardware-in-the-Loop replay benchmark: plays a `.simrec` slice through the live
+/// 4-ch DualSense VCMs with Adaptive Triggers forced OFF and logs synced 1 kHz DualSense IMU
+/// vibration data for objective before/after tuning on a stationary table-resting controller.
+fn run_hil_replay(simrec_path: &str, start_s: f64, dur_s: f64, out_csv: &str) {
+    use std::fs::File;
+    use std::io::{BufWriter, Write};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let mut cfg = AppConfig::load();
+    cfg.controller.triggers.enabled = false; // Zero trigger-motor pollution!
+
+    let mut player = sim_telemetry::SimRecPlayer::default();
+    player
+        .apply_control(sim_telemetry::ReplayControl::Load(simrec_path.into()))
+        .expect("load simrec");
+    player
+        .apply_control(sim_telemetry::ReplayControl::SetLoop(false))
+        .expect("set loop");
+    player
+        .apply_control(sim_telemetry::ReplayControl::Seek(start_s))
+        .expect("seek");
+
+    let meters = Arc::new(platform_io::AudioMetersAtomic::default());
+    let mut audio = platform_io::AudioEngine::new(Arc::clone(&meters));
+    let (mut dsp_telem_tx, dsp_telem_rx) =
+        triple_buffer::triple_buffer(&sim_telemetry::TelemetrySnapshot::default());
+    let (mut dsp_cfg_tx, dsp_cfg_rx) = triple_buffer::triple_buffer(&cfg.haptics);
+    let pref = if cfg.preferred_audio_device.is_empty() {
+        None
+    } else {
+        Some(cfg.preferred_audio_device.as_str())
+    };
+    audio
+        .start(pref, dsp_telem_rx, dsp_cfg_rx)
+        .expect("start 4ch PipeWire haptic sink");
+
+    let mut controller = platform_io::ControllerRuntime::default();
+    // Connect controller & force triggers OFF before starting playback
+    let idle = sim_telemetry::TelemetrySnapshot::default();
+    for _ in 0..5 {
+        controller.tick(&idle, &cfg.controller, &cfg.haptics, true, false);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let f = File::create(out_csv).expect("create out csv");
+    let mut bw = BufWriter::new(f);
+    writeln!(
+        bw,
+        "sim_time_ms,gyro_x,gyro_y,gyro_z,accel_x,accel_y,accel_z,accel_mag,left_vcm,right_vcm,imp_fl,imp_fr,imp_rl,imp_rr"
+    )
+    .unwrap();
+
+    println!(
+        "HIL Replay: {} [{:.1}s..{:.1}s] -> {} (Triggers=OFF, backend={:?})",
+        simrec_path,
+        start_s,
+        start_s + dur_s,
+        out_csv,
+        controller.status.backend
+    );
+
+    let mut imu_batch = Vec::with_capacity(32);
+    // Drain stale HID queue
+    controller.poll_imu_batch(&mut imu_batch);
+    imu_batch.clear();
+
+    let run_start = Instant::now();
+    let mut last_step = Instant::now();
+    let mut last_ctrl = Instant::now();
+    let mut total_imu = 0usize;
+
+    while run_start.elapsed().as_secs_f64() < dur_s {
+        let now = Instant::now();
+        let dt = (now - last_step).as_secs_f64().clamp(0.0005, 0.02);
+        last_step = now;
+
+        let telem = player.step(dt);
+        meters.latch_impacts(telem.impact_intensity);
+        dsp_telem_tx.write(telem);
+        dsp_cfg_tx.write(cfg.haptics);
+
+        if last_ctrl.elapsed() >= Duration::from_millis(40) {
+            last_ctrl = now;
+            controller.tick(&telem, &cfg.controller, &cfg.haptics, true, false);
+        }
+
+        imu_batch.clear();
+        controller.poll_imu_batch(&mut imu_batch);
+        if !imu_batch.is_empty() {
+            let sim_ms = (player.state.position_s * 1000.0) as u64;
+            let (lv, rv, _) = meters.load();
+            for fb in &imu_batch {
+                total_imu += 1;
+                let _ = writeln!(
+                    bw,
+                    "{sim_ms},{},{},{},{},{},{},{:.2},{:.4},{:.4},{:.3},{:.3},{:.3},{:.3}",
+                    fb.gyro[0],
+                    fb.gyro[1],
+                    fb.gyro[2],
+                    fb.accel[0],
+                    fb.accel[1],
+                    fb.accel[2],
+                    fb.accel_magnitude(),
+                    lv,
+                    rv,
+                    telem.impact_intensity[0],
+                    telem.impact_intensity[1],
+                    telem.impact_intensity[2],
+                    telem.impact_intensity[3],
+                );
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let _ = bw.flush();
+    audio.stop();
+    controller.disconnect_cleanly();
+    println!("HIL Replay complete: logged {total_imu} IMU rows -> {out_csv}");
+}
+
 fn main() -> eframe::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -409,9 +531,20 @@ fn main() -> eframe::Result<()> {
         )
         .init();
 
-    if std::env::args().any(|a| a == "--self-check") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--self-check") {
         run_self_check();
         return Ok(());
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--hil-replay") {
+        if pos + 4 < args.len() {
+            let simrec = &args[pos + 1];
+            let start_s: f64 = args[pos + 2].parse().expect("start_s");
+            let dur_s: f64 = args[pos + 3].parse().expect("dur_s");
+            let out_csv = &args[pos + 4];
+            run_hil_replay(simrec, start_s, dur_s, out_csv);
+            return Ok(());
+        }
     }
 
     let options = eframe::NativeOptions {

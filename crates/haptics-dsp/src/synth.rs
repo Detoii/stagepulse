@@ -271,39 +271,52 @@ impl DualSenseHapticSynth {
 
             if engine_active && cfg.suspension_gain > 0.01 {
                 // Retrigger cleanly on consecutive washboard ruts / double impacts once prior
-                // transient has decayed below 45% of the incoming impact.
+                // transient has decayed below 50% of the incoming impact.
                 let retrigger_rut_or_heavy =
-                    (imp >= 0.42 && c.imp_env < imp * 0.45) || (imp >= 0.78 && c.imp_env < 0.40);
+                    (imp >= 0.35 && c.imp_env < imp * 0.50) || (imp >= 0.75 && c.imp_env < 0.45);
                 if touchdown {
-                    let punch = (0.80 + 0.20 * imp) * cfg.suspension_gain;
-                    if punch > c.imp_env {
-                        c.imp_env = punch.min(0.98);
-                        c.imp_freq = 78.0 + if is_right { 3.0 } else { 0.0 };
-                        c.imp_end_freq = 44.0 + if is_right { 2.0 } else { 0.0 };
-                        c.imp_decay_tau = 0.085 + 0.055 * imp;
-                    }
-                } else if (imp > 0.18 && imp_rising > 0.04) || retrigger_rut_or_heavy {
-                    let punch = (imp * 0.98 * cfg.suspension_gain).min(0.98);
+                    let punch = ((0.85 + 0.35 * imp) * cfg.suspension_gain).min(1.25);
                     if punch > c.imp_env {
                         c.imp_env = punch;
-                        // Heavy crash / bump-stop (>=0.70): pure kick-drum pitch-drop thump
-                        // (84 Hz VCM snap -> 42 Hz deep chest-thump tail, zero buzzy slip noise!)
-                        if imp >= 0.70 {
-                            c.imp_freq = 84.0 + if is_right { 3.0 } else { 0.0 };
+                        c.imp_phase = 0.0;
+                        c.imp_sub_phase = 0.0;
+                        c.imp_freq = 82.0 + if is_right { 2.5 } else { 0.0 };
+                        c.imp_end_freq = 44.0 + if is_right { 2.0 } else { 0.0 };
+                        c.imp_decay_tau = 0.090 + 0.055 * imp;
+                        c.curb_env = c.curb_env.max((0.40 * cfg.suspension_gain).min(0.48));
+                        c.curb_phase = 0.0;
+                    }
+                } else if (imp > 0.16 && imp_rising > 0.03) || retrigger_rut_or_heavy {
+                    // Single-wheel rut hits get up to 1.25 pre-tanh headroom so a single FL/FR
+                    // rut slam punches clearly through ambient gravel instead of capping at 0.43.
+                    let punch = (imp.powf(0.80) * 1.28 * cfg.suspension_gain).min(1.28);
+                    if punch > c.imp_env {
+                        c.imp_env = punch;
+                        // Reset phase to 0.0 so simultaneous FL+RL (or FR+RR) hits ALWAYS sum
+                        // constructively in phase rather than randomly canceling each other out!
+                        c.imp_phase = 0.0;
+                        c.imp_sub_phase = 0.0;
+                        if imp >= 0.65 {
+                            c.imp_freq = 86.0 + if is_right { 2.5 } else { 0.0 };
                             c.imp_end_freq = 42.0 + if is_right { 2.0 } else { 0.0 };
-                            c.imp_decay_tau = 0.115 + 0.045 * ((imp - 0.70) / 0.30);
+                            c.imp_decay_tau = 0.115 + 0.045 * ((imp - 0.65) / 0.35);
                         } else if is_front {
-                            c.imp_freq = 72.0 + if is_right { 3.0 } else { 0.0 };
-                            c.imp_end_freq = 50.0 + if is_right { 2.0 } else { 0.0 };
-                            c.imp_decay_tau = 0.050;
+                            c.imp_freq = 78.0 + if is_right { 2.5 } else { 0.0 };
+                            c.imp_end_freq = 48.0 + if is_right { 2.0 } else { 0.0 };
+                            c.imp_decay_tau = 0.058 + 0.030 * imp;
                         } else {
-                            c.imp_freq = 64.0 + if is_right { 3.0 } else { 0.0 };
+                            c.imp_freq = 70.0 + if is_right { 2.5 } else { 0.0 };
                             c.imp_end_freq = 44.0 + if is_right { 2.0 } else { 0.0 };
-                            c.imp_decay_tau = 0.058;
+                            c.imp_decay_tau = 0.065 + 0.030 * imp;
                         }
                     }
-                    if matches!(telem.surface[i], SurfaceType::Tarmac) && imp > 0.45 && imp < 0.75 {
-                        c.curb_env = (imp * 0.45 * cfg.suspension_gain).min(0.50);
+                    // Discrete 14 ms tactile knock on curbs, rocks, and sharp rut lips across ALL surfaces
+                    if imp >= 0.24 {
+                        let knock = (imp * 0.58 * cfg.suspension_gain).min(0.55);
+                        if knock > c.curb_env {
+                            c.curb_env = knock;
+                            c.curb_phase = 0.0;
+                        }
                     }
                 }
             }

@@ -17,7 +17,7 @@ tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 hidapi = { workspace = true, features = ["linux-static-hidraw"] }
-pipewire = "0.10"
+pipewire = { version = "0.10", features = ["v0_3_49"] }
 libspa-sys = "0.10"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]

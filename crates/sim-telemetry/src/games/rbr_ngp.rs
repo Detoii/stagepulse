@@ -254,13 +254,16 @@ impl NgpTelemetryState {
         let paused = prev_steps.is_some_and(|prev| prev == total_steps);
         self.last_steps = Some(total_steps);
 
+        let dsteps = prev_steps.map_or(1, |p| total_steps.saturating_sub(p));
         let raw_drt = race_time - self.last_race_time;
-        let dt = if raw_drt > 0.5 {
-            // CFH (+35s) or cut penalty jump on `race_time`: derive true tick dt from `total_steps`.
-            let dsteps = prev_steps.map_or(1, |p| total_steps.saturating_sub(p));
-            (dsteps as f32 / 720.5).clamp(0.0, 0.25)
+        let dt = if paused {
+            0.0
+        } else if raw_drt > 0.0001 && raw_drt <= 0.5 {
+            raw_drt
         } else {
-            raw_drt.clamp(0.0, 0.25)
+            // Covers both +35s CFH/cut penalty jumps AND post-finish-line frozen `race_time`
+            // (where the car keeps rolling after crossing the finish): derive true dt from `total_steps`.
+            (dsteps as f32 / 720.5).clamp(0.0, 0.25)
         };
         if race_time > self.last_race_time {
             self.last_race_time = race_time;
@@ -412,13 +415,13 @@ impl NgpTelemetryState {
             };
 
             // Verified NGP sign convention: NEGATIVE pistonVelocity_ = compression!
-            // Raised normal threshold to 0.55 m/s (above Kolvenjaret gravel p95=0.53 m/s) +
-            // explicit bump-stop bottom-out boost when -strutForce exceeds 14,000 N!
+            // Cross-stage p95 normal driving stays <= 0.47 m/s & <= 7,200 N across Tarmac/Gravel/Kenya,
+            // while discrete curbs & Safari ruts sit at 0.50..1.85 m/s & 8,800..23,000 N.
             let comp_vel = (-pist_v).max(0.0);
             damper_vel[i] = (-pist_v).clamp(-12.0, 12.0);
-            let vel_impact = ((comp_vel - 0.55) / 2.2).clamp(0.0, 1.0);
-            let bottom_out = (((-strut_f) - 14_000.0) / 16_000.0).clamp(0.0, 1.0);
-            let susp_impact = vel_impact.max(0.72 * bottom_out + 0.28 * vel_impact);
+            let vel_impact = ((comp_vel - 0.48) / 1.35).clamp(0.0, 1.0).powf(0.75);
+            let bottom_out = (((-strut_f) - 8_800.0) / 14_000.0).clamp(0.0, 1.0).powf(0.80);
+            let susp_impact = vel_impact.max(bottom_out);
             let inst_impact = susp_impact.max(corner_chassis_shock[i]).clamp(0.0, 1.0);
             w.impact_hold = if paused {
                 w.impact_hold * 0.85
@@ -804,6 +807,35 @@ mod tests {
     }
 
     #[test]
+    fn post_finish_frozen_race_time_does_not_spike_wheelspin() {
+        let mut st = NgpTelemetryState::default();
+        let mut raw = zero_raw_packet();
+        raw.car.index = 6;
+        raw.car.velocities.surge = 20.0; // 72 km/h rolling past finish line
+        for i in 0..4 {
+            raw.car.suspensions[i].strut_force = -3500.0;
+            raw.car.suspensions[i].spring_force = 3500.0;
+            raw.car.suspensions[i].spring_deflection = 0.22;
+        }
+
+        let mut last = TelemetrySnapshot::default();
+        for tick in 0..200u32 {
+            raw.total_steps = tick + 1;
+            // After tick 50, stage.race_time freezes at finish line while total_steps keeps ticking!
+            raw.stage.race_time = (tick.min(50) as f32) / 720.5;
+            for i in 0..4 {
+                raw.car.suspensions[i].wheel.tire.current_segment = (tick / 9) & 7;
+            }
+            last = st.update(&to_bytes(&raw)).unwrap();
+        }
+        assert!(
+            last.slip_pct.iter().all(|s| s.abs() < 20.0),
+            "post-finish frozen race_time should not fake wheelspin, got {:?}",
+            last.slip_pct
+        );
+    }
+
+    #[test]
     fn detects_airborne_droop_and_negative_pv_compression_impact() {
         let mut st = NgpTelemetryState::default();
         let mut raw = zero_raw_packet();
@@ -919,6 +951,10 @@ mod tests {
             // Mixed ~50/50 Tarmac+BlackIce+SnowOnGravel on Tarmac Dry/Wet tires
             ("recordings/rbr_stage565_car6_20261128_025400.simrec", None),
             ("recordings/rbr_stage565_car6_20261128_025854.simrec", None),
+            (
+                "recordings/rbr_stage534_car6_1795831785.simrec",
+                Some(SurfaceType::Gravel),
+            ),
         ];
         for (rel, expected) in cases {
             let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

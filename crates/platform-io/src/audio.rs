@@ -41,12 +41,15 @@ pub struct AudioHealth {
     pub dsx_audio_loopback_active: bool,
 }
 
-/// Wait-free atomic peak meters updated from the real-time audio callback.
+/// Wait-free atomic peak meters + zero-loss impact peak latch between telemetry & audio threads.
 #[derive(Default)]
 pub struct AudioMetersAtomic {
     left_bits: AtomicU32,
     right_bits: AtomicU32,
     duck_bits: AtomicU32,
+    /// Monotonic non-negative f32 bits (`0.0..=1.0`) latched by telemetry and drained by audio DSP
+    /// so brief 1-tick rut/curb/crash spikes can NEVER decay away between audio callbacks.
+    impact_latch: [AtomicU32; 4],
 }
 
 impl AudioMetersAtomic {
@@ -62,6 +65,23 @@ impl AudioMetersAtomic {
             f32::from_bits(self.right_bits.load(Ordering::Relaxed)),
             f32::from_bits(self.duck_bits.load(Ordering::Relaxed)),
         )
+    }
+
+    pub fn latch_impacts(&self, impacts: [f32; 4]) {
+        for i in 0..4 {
+            let bits = impacts[i].clamp(0.0, 1.0).to_bits();
+            if bits > 0 {
+                self.impact_latch[i].fetch_max(bits, Ordering::AcqRel);
+            }
+        }
+    }
+
+    pub fn take_latched_impacts(&self) -> [f32; 4] {
+        let mut out = [0.0f32; 4];
+        for i in 0..4 {
+            out[i] = f32::from_bits(self.impact_latch[i].swap(0, Ordering::AcqRel));
+        }
+        out
     }
 }
 
@@ -367,6 +387,7 @@ mod backend {
                 let Some(mut buffer) = stream.dequeue_buffer() else {
                     return;
                 };
+                let requested = buffer.requested() as usize;
                 let datas = buffer.datas_mut();
                 if datas.is_empty() {
                     return;
@@ -374,9 +395,16 @@ mod backend {
                 let stride = std::mem::size_of::<f32>() * 4;
                 let data = &mut datas[0];
                 let n_frames = if let Some(slice) = data.data() {
-                    let frames = (slice.len() / stride).min(ud.scratch.len() / 4);
+                    let target_frames = if requested > 0 { requested } else { 256 };
+                    let frames = (slice.len() / stride)
+                        .min(target_frames)
+                        .min(ud.scratch.len() / 4);
                     let samples = frames * 4;
-                    let telem = *ud.telem_rx.read();
+                    let mut telem = *ud.telem_rx.read();
+                    let latched_imp = ud.meters.take_latched_impacts();
+                    for i in 0..4 {
+                        telem.impact_intensity[i] = telem.impact_intensity[i].max(latched_imp[i]);
+                    }
                     let cfg = *ud.cfg_rx.read();
                     let m = ud.synth.process(&mut ud.scratch[..samples], &telem, &cfg);
                     ud.meters
@@ -553,7 +581,11 @@ mod backend {
                 .build_output_stream(
                     &config,
                     move |data: &mut [f32], _| {
-                        let telem = *telem_rx.read();
+                        let mut telem = *telem_rx.read();
+                        let latched = meters.take_latched_impacts();
+                        for i in 0..4 {
+                            telem.impact_intensity[i] = telem.impact_intensity[i].max(latched[i]);
+                        }
                         let cfg = *cfg_rx.read();
                         let m = synth.process(data, &telem, &cfg);
                         meters.store(m.left_peak, m.right_peak, m.surface_duck_factor);
@@ -570,7 +602,11 @@ mod backend {
                             scratch.resize(data.len(), 0.0);
                         }
                         let slice = &mut scratch[..data.len()];
-                        let telem = *telem_rx.read();
+                        let mut telem = *telem_rx.read();
+                        let latched = meters.take_latched_impacts();
+                        for i in 0..4 {
+                            telem.impact_intensity[i] = telem.impact_intensity[i].max(latched[i]);
+                        }
                         let cfg = *cfg_rx.read();
                         let m = synth.process(slice, &telem, &cfg);
                         meters.store(m.left_peak, m.right_peak, m.surface_duck_factor);

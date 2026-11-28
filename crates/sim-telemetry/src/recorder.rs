@@ -244,13 +244,21 @@ impl SimRecPlayer {
         }
 
         let target_ms = (self.state.position_s * 1000.0) as u64;
+        let mut step_peak_impact = [0.0f32; 4];
         while self.cursor < self.frames.len() && self.frames[self.cursor].timestamp_ms <= target_ms
         {
             if let Some(mut s) = self.parser.update(&self.frames[self.cursor].payload) {
+                for i in 0..4 {
+                    step_peak_impact[i] = step_peak_impact[i].max(s.impact_intensity[i]);
+                }
                 s.game_id = GameId::ReplayFile;
                 self.last_snap = s;
             }
             self.cursor += 1;
+        }
+        for i in 0..4 {
+            self.last_snap.impact_intensity[i] =
+                self.last_snap.impact_intensity[i].max(step_peak_impact[i]);
         }
 
         self.last_snap

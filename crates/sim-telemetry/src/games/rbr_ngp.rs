@@ -302,7 +302,8 @@ impl NgpTelemetryState {
         } else {
             0.08
         };
-        let imp_decay = if dt > 0.0 { (-dt / 0.070).exp() } else { 0.98 };
+        let imp_decay_bump = if dt > 0.0 { (-dt / 0.036).exp() } else { 0.96 };
+        let imp_decay_heavy = if dt > 0.0 { (-dt / 0.072).exp() } else { 0.98 };
 
         let mut wheel_speed_kmh = [ground_speed_kmh; 4];
         let mut wheel_delta_kmh = [0.0f32; 4];
@@ -422,7 +423,12 @@ impl NgpTelemetryState {
             w.impact_hold = if paused {
                 w.impact_hold * 0.85
             } else {
-                (w.impact_hold * imp_decay).max(inst_impact)
+                let decay = if w.impact_hold >= 0.70 {
+                    imp_decay_heavy
+                } else {
+                    imp_decay_bump
+                };
+                (w.impact_hold * decay).max(inst_impact)
             };
             impact_intensity[i] = w.impact_hold;
 
@@ -625,21 +631,29 @@ impl RbrNgpReceiver {
     /// in non-blocking mode. Returns `(latest_snapshot, all_raw_packets_received)`.
     pub fn poll_batch(&mut self) -> (TelemetrySnapshot, Vec<Vec<u8>>) {
         let mut received = Vec::new();
+        let mut batch_peak_impact = [0.0f32; 4];
 
         // First read uses short timeout (~12 ms) so idle CPU stays low
         match self.socket.recv_from(&mut self.rx_buf) {
             Ok((n, _)) => {
-                self.ingest_datagram(n, &mut received);
+                self.ingest_datagram(n, &mut received, &mut batch_peak_impact);
                 // Drain any remaining buffered 720 Hz packets without blocking
                 let _ = self.socket.set_nonblocking(true);
                 for _ in 0..64 {
                     match self.socket.recv_from(&mut self.rx_buf) {
-                        Ok((m, _)) => self.ingest_datagram(m, &mut received),
+                        Ok((m, _)) => {
+                            self.ingest_datagram(m, &mut received, &mut batch_peak_impact)
+                        }
                         Err(_) => break,
                     }
                 }
                 let _ = self.socket.set_nonblocking(false);
                 let _ = self.socket.set_read_timeout(Some(Duration::from_millis(12)));
+                // Preserve peak impact across drained packets so brief spikes never get attenuated
+                for i in 0..4 {
+                    self.last_snapshot.impact_intensity[i] =
+                        self.last_snapshot.impact_intensity[i].max(batch_peak_impact[i]);
+                }
             }
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
@@ -665,12 +679,20 @@ impl RbrNgpReceiver {
         (snap, batch.pop())
     }
 
-    fn ingest_datagram(&mut self, n: usize, out: &mut Vec<Vec<u8>>) {
+    fn ingest_datagram(
+        &mut self,
+        n: usize,
+        out: &mut Vec<Vec<u8>>,
+        batch_peak_impact: &mut [f32; 4],
+    ) {
         let raw = &self.rx_buf[..n];
         for target in &self.relay_targets {
             let _ = self.socket.send_to(raw, target);
         }
         if let Some(snap) = self.parser_state.update(raw) {
+            for i in 0..4 {
+                batch_peak_impact[i] = batch_peak_impact[i].max(snap.impact_intensity[i]);
+            }
             self.last_packet_at = Some(Instant::now());
             self.last_snapshot = snap;
             out.push(raw.to_vec());

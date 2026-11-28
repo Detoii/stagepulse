@@ -179,6 +179,7 @@ fn run_engine_loop(
     let start_time = Instant::now();
     let mut last_tick = Instant::now();
     let mut last_audio_retry = Instant::now();
+    let mut last_ctrl_ui_tick = Instant::now() - Duration::from_secs(1);
 
     info!("StagePulse engine thread started");
 
@@ -383,54 +384,60 @@ fn run_engine_loop(
             effective_haptic.sweep_override_hz = None;
         }
 
-        // 4. Publish wait-free snapshots into the real-time 4-ch Audio DSP callback
+        // 4. Publish wait-free snapshots into the real-time 4-ch Audio DSP callback (full 720 Hz!)
         dsp_telem_tx.write(telem);
         dsp_cfg_tx.write(effective_haptic);
 
-        // 5. Tick Controller I/O (Native HID or DSX v3 / Legacy UDP)
-        let elapsed_s = start_time.elapsed().as_secs_f64();
-        let flash_on = ((elapsed_s * 12.0) as u64) % 2 == 0;
-        controller.tick(
-            &telem,
-            &ctrl_cfg,
-            &effective_haptic,
-            audio_engine.health.connected,
-            flash_on,
-        );
+        // 5. Pace Controller I/O & UI/HUD snapshots cleanly to ~60-70 Hz (never flood USB HID
+        //    or clone UI vectors at 720 Hz during live RBR telemetry!)
+        if active_source != GameId::RbrNgp
+            || last_ctrl_ui_tick.elapsed() >= Duration::from_millis(14)
+        {
+            last_ctrl_ui_tick = Instant::now();
+            let elapsed_s = start_time.elapsed().as_secs_f64();
+            let flash_on = ((elapsed_s * 12.0) as u64) % 2 == 0;
+            controller.tick(
+                &telem,
+                &ctrl_cfg,
+                &effective_haptic,
+                audio_engine.health.connected,
+                flash_on,
+            );
 
-        // 6. Publish UI & HUD snapshots
-        let (left_vcm, right_vcm, _duck) = meters.load();
-        let mut hud = HudSnapshot {
-            telem,
-            l2_intensity: controller.status.left_trigger.visual_intensity(),
-            r2_intensity: controller.status.right_trigger.visual_intensity(),
-            left_vcm,
-            right_vcm,
-            l2_code: [0; 12],
-            r2_code: [0; 12],
-            time_s: elapsed_s,
-        };
-        hud.set_trigger_labels(
-            &controller.status.left_trigger.short_label(),
-            &controller.status.right_trigger.short_label(),
-        );
-        hud_tx.write(hud);
+            // 6. Publish UI & HUD snapshots
+            let (left_vcm, right_vcm, _duck) = meters.load();
+            let mut hud = HudSnapshot {
+                telem,
+                l2_intensity: controller.status.left_trigger.visual_intensity(),
+                r2_intensity: controller.status.right_trigger.visual_intensity(),
+                left_vcm,
+                right_vcm,
+                l2_code: [0; 12],
+                r2_code: [0; 12],
+                time_s: elapsed_s,
+            };
+            hud.set_trigger_labels(
+                &controller.status.left_trigger.short_label(),
+                &controller.status.right_trigger.short_label(),
+            );
+            hud_tx.write(hud);
 
-        ui_tx.write(UiSharedSnapshot {
-            hud,
-            active_source,
-            bench_state: bench.state.clone(),
-            replay_state: replay.state.clone(),
-            replay_files: replay_files.clone(),
-            controller: controller.status.clone(),
-            audio_health: audio_engine.health.clone(),
-            audio_devices: audio_devices.clone(),
-            sweep_active: sweep.is_active(),
-            sweep_progress: sweep.progress(),
-            sweep_results: sweep.results.clone(),
-            sweep_suggestion: sweep.suggest_calibration(),
-            recording_active: recorder.is_some(),
-        });
+            ui_tx.write(UiSharedSnapshot {
+                hud,
+                active_source,
+                bench_state: bench.state.clone(),
+                replay_state: replay.state.clone(),
+                replay_files: replay_files.clone(),
+                controller: controller.status.clone(),
+                audio_health: audio_engine.health.clone(),
+                audio_devices: audio_devices.clone(),
+                sweep_active: sweep.is_active(),
+                sweep_progress: sweep.progress(),
+                sweep_results: sweep.results.clone(),
+                sweep_suggestion: sweep.suggest_calibration(),
+                recording_active: recorder.is_some(),
+            });
+        }
 
         // Target ~60 Hz engine tick when in synthetic bench mode (UDP poll already paces itself)
         if active_source != GameId::RbrNgp {

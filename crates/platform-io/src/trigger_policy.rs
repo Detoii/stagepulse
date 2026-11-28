@@ -115,6 +115,13 @@ fn scale_amp(raw_1_to_8: f32, strength: f32) -> u8 {
         .clamp(1.0, 8.0) as u8
 }
 
+/// Quantize trigger vibration frequency to 2 Hz steps so DualSense actuator firmware
+/// isn't repeatedly reset mid-cycle by 1 Hz slip jitter.
+fn quantize_freq_hz(hz: f32, lo: f32, hi: f32) -> u8 {
+    let clamped = hz.clamp(lo, hi);
+    ((clamped * 0.5).round() * 2.0).clamp(lo, hi) as u8
+}
+
 fn build_optional_bite_detent(cfg: &TriggerConfig) -> TriggerEffect {
     let mut zones = [0u8; 10];
     let pos = cfg.soft_bite_point_pos.clamp(2, 7) as usize;
@@ -155,7 +162,7 @@ pub fn compute_triggers(
                 // Deep lockup: slower, heavier pulse signaling "bleed off brake!"
                 let norm = ((front_lock - thr) / (100.0 - thr).max(1.0)).clamp(0.0, 1.0);
                 let amp = scale_amp(4.5 + 3.0 * norm, cfg.strength);
-                let freq = (18.0 - 6.0 * norm).round().clamp(12.0, 18.0) as u8;
+                let freq = quantize_freq_hz(18.0 - 6.0 * norm, 12.0, 18.0);
                 TriggerEffect::Vibration {
                     start: 1,
                     amplitude: amp,
@@ -165,7 +172,7 @@ pub fn compute_triggers(
                 // Incipient lockup: crisp high-frequency rubber scrub
                 let norm = ((front_lock - thr) / 20.0).clamp(0.0, 1.0);
                 let amp = scale_amp(2.0 + 2.5 * norm, cfg.strength);
-                let freq = (24.0 + 14.0 * norm).round().clamp(22.0, 38.0) as u8;
+                let freq = quantize_freq_hz(24.0 + 14.0 * norm, 22.0, 38.0);
                 TriggerEffect::Vibration {
                     start: 1,
                     amplitude: amp,
@@ -189,7 +196,7 @@ pub fn compute_triggers(
             } else if max_spin > thr {
                 let norm = ((max_spin - thr) / (100.0 - thr).max(1.0)).clamp(0.0, 1.0);
                 let amp = scale_amp(1.5 + 5.0 * norm, cfg.strength);
-                let freq = (14.0 + 18.0 * norm).round().clamp(14.0, 32.0) as u8;
+                let freq = quantize_freq_hz(14.0 + 18.0 * norm, 14.0, 32.0);
                 TriggerEffect::Vibration {
                     start: 1,
                     amplitude: amp,
@@ -200,7 +207,7 @@ pub fn compute_triggers(
                 TriggerEffect::Vibration {
                     start: 1,
                     amplitude: scale_amp(1.5 + 4.0 * norm, cfg.strength),
-                    frequency: (14.0 + 12.0 * norm).round().clamp(14.0, 28.0) as u8,
+                    frequency: quantize_freq_hz(14.0 + 12.0 * norm, 14.0, 28.0),
                 }
             } else {
                 TriggerEffect::Off
@@ -224,7 +231,7 @@ pub fn compute_triggers(
                 TriggerEffect::Vibration {
                     start: 1,
                     amplitude: scale_amp(2.0 + 5.0 * norm, cfg.strength),
-                    frequency: (28.0 - 12.0 * norm).round().clamp(14.0, 32.0) as u8,
+                    frequency: quantize_freq_hz(28.0 - 12.0 * norm, 14.0, 32.0),
                 }
             } else {
                 // Light load-proportional resistance (capped at 4/8 so always modulatable)
@@ -244,7 +251,14 @@ pub fn compute_triggers(
                 TriggerEffect::Vibration {
                     start: 1,
                     amplitude: scale_amp(1.5 + 5.0 * norm, cfg.strength),
-                    frequency: (15.0 + 18.0 * norm).round().clamp(14.0, 34.0) as u8,
+                    frequency: quantize_freq_hz(15.0 + 18.0 * norm, 14.0, 34.0),
+                }
+            } else if rear_lock > thr {
+                let norm = ((rear_lock - thr) / (100.0 - thr).max(1.0)).clamp(0.0, 1.0);
+                TriggerEffect::Vibration {
+                    start: 1,
+                    amplitude: scale_amp(1.5 + 4.0 * norm, cfg.strength),
+                    frequency: quantize_freq_hz(14.0 + 12.0 * norm, 14.0, 28.0),
                 }
             } else {
                 let end_s = scale_amp(1.0 + 1.5 * rear_load, cfg.strength).min(3);
@@ -268,7 +282,7 @@ pub fn compute_triggers(
                 TriggerEffect::Vibration {
                     start: 1,
                     amplitude: scale_amp(1.5 + 6.5 * norm, cfg.strength),
-                    frequency: (16.0 + 22.0 * norm).round().clamp(16.0, 38.0) as u8,
+                    frequency: quantize_freq_hz(16.0 + 22.0 * norm, 16.0, 38.0),
                 }
             };
             (
@@ -283,7 +297,7 @@ pub fn compute_triggers(
                 TriggerEffect::Vibration {
                     start: 1,
                     amplitude: scale_amp(2.0 + 5.0 * norm, cfg.strength),
-                    frequency: (24.0 - 8.0 * norm).round().clamp(14.0, 30.0) as u8,
+                    frequency: quantize_freq_hz(24.0 - 8.0 * norm, 14.0, 30.0),
                 }
             } else {
                 TriggerEffect::Off
@@ -293,7 +307,14 @@ pub fn compute_triggers(
                 TriggerEffect::Vibration {
                     start: 1,
                     amplitude: scale_amp(1.5 + 5.0 * norm, cfg.strength),
-                    frequency: (16.0 + 18.0 * norm).round().clamp(14.0, 34.0) as u8,
+                    frequency: quantize_freq_hz(16.0 + 18.0 * norm, 14.0, 34.0),
+                }
+            } else if !all_airborne && rear_lock > thr {
+                let norm = ((rear_lock - thr) / (100.0 - thr).max(1.0)).clamp(0.0, 1.0);
+                TriggerEffect::Vibration {
+                    start: 1,
+                    amplitude: scale_amp(1.5 + 4.0 * norm, cfg.strength),
+                    frequency: quantize_freq_hz(14.0 + 12.0 * norm, 14.0, 28.0),
                 }
             } else {
                 TriggerEffect::Off

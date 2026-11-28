@@ -124,6 +124,7 @@ pub struct ControllerRuntime {
     current_pref: BackendPreference,
     last_connect_attempt: Instant,
     last_output_sent: Instant,
+    last_dsx_probe: Instant,
     last_l2: TriggerEffect,
     last_r2: TriggerEffect,
     last_dsx_haptic_active: bool,
@@ -138,6 +139,7 @@ impl Default for ControllerRuntime {
             current_pref: BackendPreference::Auto,
             last_connect_attempt: now - Duration::from_secs(10),
             last_output_sent: now - Duration::from_secs(10),
+            last_dsx_probe: now - Duration::from_secs(10),
             last_l2: TriggerEffect::Off,
             last_r2: TriggerEffect::Off,
             last_dsx_haptic_active: false,
@@ -178,8 +180,11 @@ impl ControllerRuntime {
         audio_4ch_connected: bool,
         flash_phase_on: bool,
     ) {
-        self.status.dsx_proxy_detected = detect_dsx_proxy_active();
-        self.status.dsx_socket_detected = detect_dsx_linux_socket().is_some();
+        if self.last_dsx_probe.elapsed() >= Duration::from_secs(2) {
+            self.last_dsx_probe = Instant::now();
+            self.status.dsx_proxy_detected = detect_dsx_proxy_active();
+            self.status.dsx_socket_detected = detect_dsx_linux_socket().is_some();
+        }
 
         if self.current_pref != ctrl_cfg.preference {
             self.disconnect_cleanly();
@@ -202,8 +207,15 @@ impl ControllerRuntime {
         self.status.left_trigger = l2;
         self.status.right_trigger = r2;
 
-        let changed = l2 != self.last_l2 || r2 != self.last_r2;
-        let heartbeat_due = self.last_output_sent.elapsed() >= Duration::from_millis(40);
+        // Trigger mode switches (Off/Slope <-> Vibration) fire immediately; parameter tweaks
+        // within an already-active Vibration are paced >= 24 ms so DualSense firmware never
+        // resets the trigger actuator's 14-38 Hz oscillation phase mid-cycle!
+        let mode_changed = std::mem::discriminant(&l2) != std::mem::discriminant(&self.last_l2)
+            || std::mem::discriminant(&r2) != std::mem::discriminant(&self.last_r2);
+        let param_changed = l2 != self.last_l2 || r2 != self.last_r2;
+        let since_send = self.last_output_sent.elapsed();
+        let changed = mode_changed || (param_changed && since_send >= Duration::from_millis(24));
+        let heartbeat_due = since_send >= Duration::from_millis(40);
 
         match &mut self.backend {
             ConnectedBackend::Native(h) => {

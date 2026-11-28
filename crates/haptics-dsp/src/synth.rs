@@ -187,7 +187,10 @@ impl DualSenseHapticSynth {
             && !telem.paused
             && telem.active
             && cfg.master_gain > 0.001;
-        let active = engine_active && telem.ground_speed_kmh > 3.0;
+        // Slip is active while moving OR during 0-3 km/h clutch-dump launches / ditch wheelspin
+        let slip_active = engine_active && (telem.ground_speed_kmh > 3.0 || telem.throttle > 0.15);
+        // Road surface texture only plays while actually rolling over the ground
+        let surface_active = engine_active && telem.ground_speed_kmh > 3.0;
 
         let sr = self.sample_rate;
         let alpha_slip = 1.0 - (-1.0 / (0.008 * sr)).exp();
@@ -224,7 +227,7 @@ impl DualSenseHapticSynth {
             let detune = if is_right { cfg.right_detune_hz } else { 0.0 };
             target_freq[i] = f_lo + (f_hi - f_lo) * spd_norm + detune;
 
-            if active && abs_slip > cfg.slip_threshold_pct {
+            if slip_active && abs_slip > cfg.slip_threshold_pct {
                 let norm = ((abs_slip - cfg.slip_threshold_pct)
                     / (100.0 - cfg.slip_threshold_pct).max(1.0))
                 .clamp(0.0, 1.0);
@@ -267,7 +270,10 @@ impl DualSenseHapticSynth {
             c.prev_impact = imp;
 
             if engine_active && cfg.suspension_gain > 0.01 {
-                let retrigger_heavy = imp >= 0.78 && c.imp_env < 0.40;
+                // Retrigger cleanly on consecutive washboard ruts / double impacts once prior
+                // transient has decayed below 45% of the incoming impact.
+                let retrigger_rut_or_heavy =
+                    (imp >= 0.42 && c.imp_env < imp * 0.45) || (imp >= 0.78 && c.imp_env < 0.40);
                 if touchdown {
                     let punch = (0.80 + 0.20 * imp) * cfg.suspension_gain;
                     if punch > c.imp_env {
@@ -276,7 +282,7 @@ impl DualSenseHapticSynth {
                         c.imp_end_freq = 44.0 + if is_right { 2.0 } else { 0.0 };
                         c.imp_decay_tau = 0.085 + 0.055 * imp;
                     }
-                } else if (imp > 0.18 && imp_rising > 0.04) || retrigger_heavy {
+                } else if (imp > 0.18 && imp_rising > 0.04) || retrigger_rut_or_heavy {
                     let punch = (imp * 0.98 * cfg.suspension_gain).min(0.98);
                     if punch > c.imp_env {
                         c.imp_env = punch;
@@ -303,7 +309,7 @@ impl DualSenseHapticSynth {
             }
 
             // Layer 3: Per-corner surface texture modulated by live 720 Hz road roughness!
-            if active && cfg.surface_gain > 0.01 {
+            if surface_active && cfg.surface_gain > 0.01 {
                 let rough = telem.surface_roughness[i].clamp(0.0, 1.0);
                 let (bp_hz, q, base_level, grain_rate) = match telem.surface[i] {
                     SurfaceType::Tarmac => (
@@ -534,6 +540,25 @@ mod tests {
         assert!(
             meters.left_peak > 0.65 && meters.right_peak > 0.65,
             "expected strong dead-stop crash punch, got L={} R={}",
+            meters.left_peak,
+            meters.right_peak
+        );
+    }
+
+    #[test]
+    fn launch_wheelspin_fires_at_zero_ground_speed_under_throttle() {
+        let mut synth = DualSenseHapticSynth::default();
+        let mut snap = active_snap();
+        snap.ground_speed_kmh = 0.0;
+        snap.throttle = 0.9;
+        snap.slip_pct = [0.0, 0.0, 85.0, 85.0];
+        let cfg = HapticConfig::default();
+
+        let mut buf = vec![0.0f32; 4 * 2400];
+        let meters = synth.process(&mut buf, &snap, &cfg);
+        assert!(
+            meters.left_peak > 0.30 && meters.right_peak > 0.30,
+            "expected launch wheelspin at 0 km/h under throttle, got L={} R={}",
             meters.left_peak,
             meters.right_peak
         );

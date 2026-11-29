@@ -601,6 +601,34 @@ fn main() -> eframe::Result<()> {
         hil_lab::run_characterization_suite(out_dir);
         return Ok(());
     }
+    if let Some(pos) = args.iter().position(|a| a == "--hil-fifo-probe") {
+        let opens: usize = args
+            .get(pos + 1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20);
+        let out_csv = args
+            .get(pos + 2)
+            .map(String::as_str)
+            .unwrap_or("recordings/hil_fifo_reopen.csv");
+        hil_lab::run_fifo_reopen_probe(opens, out_csv);
+        return Ok(());
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--hil-fifo-stability") {
+        let trials: usize = args
+            .get(pos + 1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(10);
+        let sleep_ms: u64 = args
+            .get(pos + 2)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        let out_csv = args
+            .get(pos + 3)
+            .map(String::as_str)
+            .unwrap_or("recordings/hil_fifo_stability.csv");
+        hil_lab::run_fifo_bounce_stability_test(trials, sleep_ms, out_csv);
+        return Ok(());
+    }
     if let Some(pos) = args.iter().position(|a| a == "--hil-replay") {
         if pos + 4 < args.len() {
             let simrec = &args[pos + 1];

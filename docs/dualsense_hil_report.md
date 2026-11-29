@@ -57,9 +57,32 @@ Measured over 10× `STEP65` (`85 ms`) + 10× `CLICK120` (`16 ms`) trials (`recor
 | Delivery reliability | **`10/10` (100%)** | **`10/10` (100%)** | Zero dropped clicks with Proton running |
 | App → PipeWire audio callback (`t_aud`) | `3.0 ms` | `3.3 ms` | `QUANT=256` (`5.33 ms`), `0` xruns |
 | ALSA + USB URB delay (`/proc/asound`) | `26.7 ms` | `26.7 ms` | `512` ALSA + `768` USB frames |
-| Total Cmd → Mechanical IMU onset (`t_mech`) | **`73.9 ms`** (`±3.0 ms`) | **`74.4 ms`** (`±4.0 ms`) | Includes ~`40 ms` DualSense USB audio DSP/DAC |
+| Total Cmd → Mechanical IMU onset (`t_mech`) | **`73.9 ms`** (`±3.0 ms`) | **`74.4 ms`** (`±4.0 ms`) | Includes `~44 ms` DualSense USB audio DSP/DAC |
 | Mechanical rise (`10% → 90%`) | `31.0 ms` | **`8.1 ms`** | Proves why `120 Hz` knock gives crisp curb edges |
 | Mechanical coil ring-down (`80% → 12%`) | `~51 ms` | `~22 ms` | Sets physical double-tap floor around `~35–40 ms` |
+
+### PipeWire / WirePlumber Low-Latency Tuning & Bi-Modal DualSense USB FIFO Discovery
+
+By default, PipeWire opens the DualSense Edge Full-Speed (`1000 µs` / `48`-frame packet) `ADAPTIVE` USB audio sink with `api.alsa.period-size = 128`, `period-num = 256` (`buffer_size = 32,768` frames), `headroom = 128`, and USB batch padding enabled, causing `snd-usb-audio` to keep `~16 ms` (`768` frames) of URBs in flight on top of `~10.7 ms` (`512` frames) of ALSA ring fill (`26.7 ms` total).
+
+Pinning PipeWire globally to `QUANT=128` (`~/.config/pipewire/pipewire.conf.d/99-fixed-quantum.conf`) and adding a DualSense-only WirePlumber rule (`~/.config/wireplumber/wireplumber.conf.d/99-dualsense-latency.conf`) with `period-size = 96` (`2.0 ms`, exact `2×` USB packets), `period-num = 6` (`buffer_size = 576`), `headroom = 64`, and `disable-batch = true` reliably saves **`~10.0 ms`** of Linux host latency with `0` xruns and tighter jitter:
+
+| Configuration | ALSA `buffer_size` | Min Free `avail` | `/proc/asound` `delay` | `t_aud` | `STEP65` / `CLICK120` `t_mech` | Residual (`t_mech - t_aud - asound`) |
+|---|---:|---:|---:|---:|---:|---:|
+| Baseline (`Q256`, `128×256`, `HR128`, batch) | `32,768` | `32,144` fr | `26.7 ms` | `3.0 / 3.3 ms` | `73.9` / `74.4 ms` (`±2.9 / ±4.0`) | `44.2 ms` |
+| **`Q128`, `96×6`, `HR64`, no-batch (Run 1)** | **`576`** | **`160` fr (`3.3 ms`)** | **`19.0 ms`** | **`1.5 / 1.4 ms`** | **`42.1` / `41.9 ms` (`±3.1 / ±2.6`)** | **`21.6 ms`** |
+| **`Q128`, `96×6`, `HR64`, no-batch (Verify 1–2)** | **`576`** | **`160` fr (`3.3 ms`)** | **`18.6–18.8 ms`** | **`1.3–1.7 ms`** | **`64.3` / `64.4 ms` (`±2.2–2.5`)** | **`44.0 ms`** |
+| `Q128`, `96×5`, `HR48`, no-batch | `480` | `144` fr (`3.0 ms`) | `15.4 ms` | `1.1 / 1.5 ms` | `62.7` / `62.8 ms` (`±6.0 / ±4.1`) | `46.2 ms` |
+| `Q128`, `96×4`, `HR48`, no-batch | `384` | `16` fr (`0.33 ms`) | `13.3 ms` | `2.1 / 1.7 ms` | `36.8` / `35.6 ms` (`±6.0 / ±4.7`) | `21.4 ms` |
+
+- **Recommended production config (`Q128`, `96×6`, `HR64`, `disable-batch = true`):** Cuts `t_aud` (`3.0–3.3 → 1.4–1.7 ms`) and `/proc/asound` delay (`26.7 → 18.8 ms`) for a deterministic **`-10.0 ms`** host reduction (`74.4 → 64.3 ms` in the high-FIFO state, `41.9 ms` in the low-FIFO state), tightens `CLICK120` jitter (`±4.0 → ±2.5 ms`), maintains `3.3–5.3 ms` of free ALSA ring margin, and produces `0` xruns. (`96×4 / HR48` dips to `16` frames free margin and produces `+8–10 ms` per-trial jitter outliers.)
+- **Bi-modal DualSense internal USB FIFO (`~21.5 ms` vs `~44.0 ms`) — Root Cause Proven & Mitigated:**
+  - **Experiment 1 (PipeWire stream-reopen probes, `--hil-fifo-probe`):** Every **cold open** (ALSA closed `>= 19 ms`: `16/16` = `100%`) deterministically prefills the DualSense Edge's internal USB-to-I2S ring buffer to **`~45.2–46.8 ms`** residual (`~2,048` frames = `42.67 ms` + `~3–4 ms` DAC/mechanical onset). However, reopening within `< 20 ms` of ALSA close (`SET_INTERFACE 1 → 0 → 1`) catches the controller's I2S consumer **still draining** the cold ring buffer before firmware resets it, shrinking the FIFO fill linearly by the USB silence gap (`new_resid ≈ 46.8 ms − gap_ms`). If a second fast bounce drains the remaining buffer to `0`, firmware hits underrun and resets back to `~46 ms` — explaining the exact `HIGH / LOW / HIGH / LOW` (`20/20`) alternation observed on zero-wait back-to-back reopens.
+  - **Experiment 2 (Direct ALSA `hw:` `start_threshold` & gap-drain sweep):** Bypassing PipeWire on `hw:4,0` proved that ALSA `start_threshold` (`96–576` frames) and `period_size` (`48` vs `96`) have **zero effect** on cold opens (`46.76–46.81 ms` residual across all configs). Controlled ALSA close→reopen gaps from cold confirmed exact linear drain and PLL lock stability (`gap=10 ms` → `28.77 ms` → `+1.5 s: 28.75 ms`; `gap=15 ms` → `24.76 ms` → `+1.5 s: 24.77 ms`; `gap >= 25 ms` → `46.78 ms` full reset).
+  - **Production Silent Fast-Bounce Mitigation ([audio.rs](../crates/platform-io/src/audio.rs)):** `AudioEngine::start()` on Linux now opens a brief `140 ms` silent primer stream on Sony DualSense sinks, stops it, immediately sends `SPA_NODE_COMMAND_Suspend` to close ALSA (`SET_INTERFACE 1 → 0`), waits **`4 ms`** post-ALSA-close, and opens the production stream. Hands-off 10-start + 30 s active-haptics verification confirmed:
+    - **`3 ms`:** `0/10` resets to `46 ms` (`27.7–37.9 ms` residual, mean `34.0 ms`), rock-solid `36.5–37.8 ms` (`±0.6 ms`) over 30 s (`~54–57 ms` total).
+    - **`4 ms` (shipping default):** `0/10` resets to `46 ms` (`24.0–37.9 ms` residual, mean **`31.1 ms`**, `7/10` immediately `<= 32 ms`), holding `25–28 ms` (`41–47 ms` total) and stepping cleanly to `11–13 ms` (**`28.2–32.9 ms` total**, `pre_max = 29–34 LSB`, full `5,710–6,657 LSB` peaks) over 30 s with zero underruns or distortion.
+    - **`5 ms`:** `1/10` startup reset (`47.9 ms`) and dropped to `7.3 ms` at `t = 15–20 s` before cleanly re-prefilling to `46.1 ms` at `t = 25 s` (confirming `4 ms` is the exact optimal point just short of the reset/underrun boundary).
 
 ---
 

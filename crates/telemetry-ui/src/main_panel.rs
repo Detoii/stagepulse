@@ -77,6 +77,8 @@ pub struct UiRuntimeView<'a> {
     pub overlay_backend_label: &'a str,
     pub hud_monitors: &'a [MonitorOption],
     pub hud_active_monitor: &'a str,
+    pub hud_rbr_detected: bool,
+    pub hud_visible: bool,
 }
 
 pub fn draw_main_panel(
@@ -871,6 +873,16 @@ fn draw_diagnostics_tab(
                         .color(PALETTE.accent),
                 );
             }
+            if hud_cfg.enabled {
+                let (vis_text, vis_col) = if view.hud_visible {
+                    ("HUD Visibility: Visible", PALETTE.ok)
+                } else if hud_cfg.hide_when_no_rbr && !view.hud_rbr_detected {
+                    ("HUD Visibility: Hidden (no RBR game window)", PALETTE.warn)
+                } else {
+                    ("HUD Visibility: Starting…", PALETTE.text_muted)
+                };
+                ui.label(RichText::new(vis_text).small().color(vis_col));
+            }
             ui.space_group();
             ui.toggle_switch(&mut hud_cfg.enabled, "Show In-Game HUD Overlay");
             ui.space_group();
@@ -933,6 +945,14 @@ fn draw_diagnostics_tab(
             ui.toggle_switch(
                 &mut hud_cfg.click_through_locked,
                 "Click-Through Locked (uncheck on Win/X11 to drag)",
+            );
+            ui.toggle_switch(
+                &mut hud_cfg.hide_when_no_rbr,
+                "Auto-Hide When No RBR Game Window",
+            );
+            ui.toggle_switch(
+                &mut hud_cfg.blink_on_show,
+                "Blink Briefly When HUD Opens",
             );
         });
 

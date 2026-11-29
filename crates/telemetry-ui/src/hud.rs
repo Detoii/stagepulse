@@ -5,6 +5,7 @@ use crate::theme::PALETTE;
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use serde::{Deserialize, Serialize};
 use sim_telemetry::TelemetrySnapshot;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum HudLayout {
@@ -82,6 +83,10 @@ pub struct HudConfig {
     pub show_numbers: bool,
     /// Click-through lock (always true on Wayland layer-shell; toggles passthrough on Win/X11).
     pub click_through_locked: bool,
+    /// Automatically hide the floating HUD when no RBR game window is present.
+    pub hide_when_no_rbr: bool,
+    /// Blink the HUD briefly when it first opens or becomes active.
+    pub blink_on_show: bool,
 }
 
 impl Default for HudConfig {
@@ -99,6 +104,108 @@ impl Default for HudConfig {
             show_actuator_mirror: true,
             show_numbers: true,
             click_through_locked: true,
+            hide_when_no_rbr: true,
+            blink_on_show: true,
+        }
+    }
+}
+
+const HUD_HIDE_DEBOUNCE: Duration = Duration::from_millis(400);
+const HUD_BLINK_ON_MS: u64 = 200;
+const HUD_BLINK_OFF_MS: u64 = 150;
+const HUD_BLINK_COUNT: u64 = 3;
+const HUD_BLINK_CYCLE_MS: u64 = HUD_BLINK_ON_MS + HUD_BLINK_OFF_MS;
+const HUD_BLINK_TOTAL_MS: u64 = HUD_BLINK_COUNT * HUD_BLINK_CYCLE_MS;
+
+/// Computes the opacity multiplier (`0.0` or `1.0`) for the startup/activation blink sequence:
+/// three brief blinks (`200 ms` visible / `150 ms` hidden) followed by steady `1.0`.
+pub fn hud_blink_opacity(elapsed: Duration) -> f32 {
+    let ms = elapsed.as_millis() as u64;
+    if ms >= HUD_BLINK_TOTAL_MS {
+        return 1.0;
+    }
+    let phase_ms = ms % HUD_BLINK_CYCLE_MS;
+    if phase_ms < HUD_BLINK_ON_MS {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Tracks effective HUD overlay visibility (auto-hiding when no RBR game window is present)
+/// and drives the brief blink sequence whenever the HUD turns on or opens.
+#[derive(Debug, Clone, Default)]
+pub struct HudOverlayController {
+    visible: bool,
+    rbr_missing_since: Option<Instant>,
+    blink_started_at: Option<Instant>,
+}
+
+impl HudOverlayController {
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Resets the blink timer to `now` if the HUD is currently visible and `blink_on_show` is enabled.
+    /// Useful after async surface creation (e.g. Wayland `wgpu` setup) so all blinks are visible.
+    pub fn restart_blink(&mut self, cfg: &HudConfig, now: Instant) {
+        if self.visible && cfg.blink_on_show {
+            self.blink_started_at = Some(now);
+        }
+    }
+
+    /// Returns `(should_show_surface, opacity_multiplier)` for the current frame.
+    pub fn update(
+        &mut self,
+        cfg: &HudConfig,
+        rbr_window_present: bool,
+        now: Instant,
+    ) -> (bool, f32) {
+        let want_visible = if !cfg.enabled {
+            self.rbr_missing_since = None;
+            false
+        } else if !cfg.hide_when_no_rbr || rbr_window_present {
+            self.rbr_missing_since = None;
+            true
+        } else if !self.visible {
+            self.rbr_missing_since = None;
+            false
+        } else {
+            let since = *self.rbr_missing_since.get_or_insert(now);
+            now.saturating_duration_since(since) < HUD_HIDE_DEBOUNCE
+        };
+
+        if want_visible && !self.visible {
+            self.visible = true;
+            self.blink_started_at = cfg.blink_on_show.then_some(now);
+        } else if !want_visible && self.visible {
+            self.visible = false;
+            self.blink_started_at = None;
+        }
+
+        (self.visible, self.current_opacity(cfg, now))
+    }
+
+    /// Reads the current opacity multiplier without mutating visibility state.
+    pub fn current_opacity(&mut self, cfg: &HudConfig, now: Instant) -> f32 {
+        if !self.visible {
+            return 0.0;
+        }
+        if !cfg.blink_on_show {
+            self.blink_started_at = None;
+            return 1.0;
+        }
+        match self.blink_started_at {
+            Some(start) => {
+                let elapsed = now.saturating_duration_since(start);
+                if elapsed.as_millis() as u64 >= HUD_BLINK_TOTAL_MS {
+                    self.blink_started_at = None;
+                    1.0
+                } else {
+                    hud_blink_opacity(elapsed)
+                }
+            }
+            None => 1.0,
         }
     }
 }
@@ -241,9 +348,27 @@ fn surface_badge_colors(badge: &str) -> (Color32, Color32, Color32) {
 
 /// Paints the StagePulse HUD directly into a root `egui::Ui` (transparent background).
 pub fn draw_hud(ui: &mut egui::Ui, snap: &HudSnapshot, cfg: &HudConfig) {
+    draw_hud_with_opacity(ui, snap, cfg, 1.0);
+}
+
+/// Paints the StagePulse HUD into a root `egui::Ui` scaled by an external `opacity_mult` (`0.0..=1.0`),
+/// used for the startup/activation blink sequence without mutating `cfg.opacity`.
+pub fn draw_hud_with_opacity(
+    ui: &mut egui::Ui,
+    snap: &HudSnapshot,
+    cfg: &HudConfig,
+    opacity_mult: f32,
+) {
+    let mult = opacity_mult.clamp(0.0, 1.0);
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show(ui, |ui| {
+            if mult <= 0.001 {
+                return;
+            }
+            if mult < 0.999 {
+                ui.set_opacity(mult);
+            }
             draw_hud_in_ui(ui, snap, cfg);
         });
 }
@@ -865,5 +990,112 @@ fn draw_expanded_hud(
             Pos2::new(rect.right() - pad, rect.bottom() - 7.0 * s),
         );
         draw_actuator_mirror(p, strip, snap, s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blink_opacity_pulses_three_times_then_holds_steady() {
+        assert_eq!(hud_blink_opacity(Duration::from_millis(0)), 1.0);
+        assert_eq!(hud_blink_opacity(Duration::from_millis(199)), 1.0);
+        assert_eq!(hud_blink_opacity(Duration::from_millis(200)), 0.0);
+        assert_eq!(hud_blink_opacity(Duration::from_millis(349)), 0.0);
+        assert_eq!(hud_blink_opacity(Duration::from_millis(350)), 1.0);
+        assert_eq!(hud_blink_opacity(Duration::from_millis(550)), 0.0);
+        assert_eq!(hud_blink_opacity(Duration::from_millis(700)), 1.0);
+        assert_eq!(hud_blink_opacity(Duration::from_millis(900)), 0.0);
+        assert_eq!(hud_blink_opacity(Duration::from_millis(1049)), 0.0);
+        assert_eq!(hud_blink_opacity(Duration::from_millis(1050)), 1.0);
+        assert_eq!(hud_blink_opacity(Duration::from_secs(60)), 1.0);
+    }
+
+    #[test]
+    fn controller_hides_without_rbr_and_blinks_on_appearance() {
+        let t0 = Instant::now();
+        let cfg = HudConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut ctrl = HudOverlayController::default();
+
+        // App opens with HUD enabled, but no RBR window present -> stays hidden
+        assert_eq!(ctrl.update(&cfg, false, t0), (false, 0.0));
+        assert!(!ctrl.is_visible());
+
+        // RBR window appears -> becomes visible and begins blink sequence
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(ctrl.update(&cfg, true, t1), (true, 1.0));
+        assert_eq!(
+            ctrl.update(&cfg, true, t1 + Duration::from_millis(210)),
+            (true, 0.0)
+        );
+        assert_eq!(
+            ctrl.update(&cfg, true, t1 + Duration::from_millis(360)),
+            (true, 1.0)
+        );
+        assert_eq!(
+            ctrl.update(&cfg, true, t1 + Duration::from_millis(1100)),
+            (true, 1.0)
+        );
+
+        // Brief RBR flicker (< 400 ms) does not hide or re-trigger blink
+        let t2 = t1 + Duration::from_secs(5);
+        assert_eq!(ctrl.update(&cfg, false, t2), (true, 1.0));
+        assert_eq!(
+            ctrl.update(&cfg, false, t2 + Duration::from_millis(200)),
+            (true, 1.0)
+        );
+        assert_eq!(
+            ctrl.update(&cfg, true, t2 + Duration::from_millis(250)),
+            (true, 1.0)
+        );
+
+        // RBR closes permanently (>= 400 ms) -> HUD hides itself
+        let t3 = t2 + Duration::from_secs(1);
+        assert_eq!(ctrl.update(&cfg, false, t3), (true, 1.0));
+        assert_eq!(
+            ctrl.update(&cfg, false, t3 + Duration::from_millis(400)),
+            (false, 0.0)
+        );
+        assert!(!ctrl.is_visible());
+    }
+
+    #[test]
+    fn controller_hides_immediately_when_disabled_and_respects_flags() {
+        let t0 = Instant::now();
+        let mut cfg = HudConfig {
+            enabled: true,
+            blink_on_show: false,
+            hide_when_no_rbr: false,
+            ..Default::default()
+        };
+        let mut ctrl = HudOverlayController::default();
+
+        // hide_when_no_rbr=false keeps it visible without blink when blink_on_show=false
+        assert_eq!(ctrl.update(&cfg, false, t0), (true, 1.0));
+        assert_eq!(
+            ctrl.update(&cfg, false, t0 + Duration::from_millis(220)),
+            (true, 1.0)
+        );
+
+        // Disabling HUD hides immediately without waiting for debounce
+        cfg.enabled = false;
+        assert_eq!(
+            ctrl.update(&cfg, true, t0 + Duration::from_millis(230)),
+            (false, 0.0)
+        );
+
+        // Re-enabling with blink_on_show=true triggers blink again
+        cfg.enabled = true;
+        cfg.blink_on_show = true;
+        let t1 = t0 + Duration::from_millis(300);
+        assert_eq!(ctrl.update(&cfg, true, t1), (true, 1.0));
+        assert_eq!(
+            ctrl.update(&cfg, true, t1 + Duration::from_millis(210)),
+            (true, 0.0)
+        );
     }
 }

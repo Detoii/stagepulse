@@ -1,11 +1,34 @@
 //! Transparent, borderless, always-on-top `eframe` secondary viewport overlay
 //! used on Windows, Linux X11, and GNOME Wayland fallback.
 
+use crate::rbr_window::RbrWindowProbe;
 use egui::{ViewportBuilder, ViewportId};
-use telemetry_ui::{HudConfig, HudSnapshot, draw_hud, hud_logical_size};
+use std::time::Instant;
+use telemetry_ui::{
+    HudConfig, HudOverlayController, HudSnapshot, draw_hud_with_opacity, hud_logical_size,
+};
 
-pub fn show_viewport_overlay(ctx: &egui::Context, snap: &HudSnapshot, cfg: &HudConfig) {
-    if !cfg.enabled {
+#[derive(Debug, Default)]
+pub struct ViewportHudState {
+    ctrl: HudOverlayController,
+    rbr_probe: RbrWindowProbe,
+    pub rbr_present: bool,
+    pub hud_visible: bool,
+}
+
+pub fn show_viewport_overlay(
+    ctx: &egui::Context,
+    snap: &HudSnapshot,
+    cfg: &HudConfig,
+    state: &mut ViewportHudState,
+) {
+    let now = Instant::now();
+    // Poll RBR presence whenever HUD is enabled (or if we need to update the Diagnostics status)
+    state.rbr_present = state.rbr_probe.is_present(now);
+
+    let (should_show, opacity_mult) = state.ctrl.update(cfg, state.rbr_present, now);
+    state.hud_visible = should_show;
+    if !should_show {
         return;
     }
 
@@ -30,6 +53,6 @@ pub fn show_viewport_overlay(ctx: &egui::Context, snap: &HudSnapshot, cfg: &HudC
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
         }
-        draw_hud(ui, &snap_copy, &cfg_copy);
+        draw_hud_with_opacity(ui, &snap_copy, &cfg_copy, opacity_mult);
     });
 }

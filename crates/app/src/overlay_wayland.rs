@@ -12,6 +12,7 @@
 //!   monitor when RBR is not open), and automatically re-initializes the layer surface whenever
 //!   the target output differs from the output currently hosting the overlay.
 
+use crate::rbr_window::{RbrWindowProbe, is_rbr_game_window};
 use egui_wgpu::ScreenDescriptor;
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
@@ -44,7 +45,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use telemetry_ui::{
-    HudAnchor, HudConfig, HudSnapshot, MonitorOption, draw_hud, hud_logical_size,
+    HudAnchor, HudConfig, HudOverlayController, HudSnapshot, MonitorOption, draw_hud_with_opacity,
+    hud_logical_size,
 };
 use tracing::{info, warn};
 use wayland_client::{
@@ -59,6 +61,8 @@ use wayland_client::{
 pub struct OverlayStatus {
     pub monitors: Vec<MonitorOption>,
     pub active_target: String,
+    pub rbr_window_present: bool,
+    pub hud_visible: bool,
 }
 
 pub struct WaylandLayerOverlay {
@@ -170,14 +174,25 @@ pub fn probe_overlay_diagnostics() -> Option<OverlayStatus> {
     let _ = event_queue.roundtrip(&mut state);
 
     let monitors = build_monitor_options(&state.output_state);
-    let ipc_rbr = query_zoolander_rbr_output();
-    let active_target = resolve_target_output(&state, &HudConfig::default(), ipc_rbr.as_deref())
-        .map(|t| format!("{} ({})", t.name, t.reason))
-        .unwrap_or_else(|| "Compositor default".to_string());
+    let ipc_rbr = query_zoolander_rbr_info();
+    let rbr_window_present = state
+        .toplevels
+        .values()
+        .any(|tl| is_rbr_game_window(&tl.app_id, &tl.title))
+        || ipc_rbr.as_ref().is_some_and(|i| i.game_window_present);
+    let active_target = resolve_target_output(
+        &state,
+        &HudConfig::default(),
+        ipc_rbr.as_ref().and_then(|i| i.output.as_deref()),
+    )
+    .map(|t| format!("{} ({})", t.name, t.reason))
+    .unwrap_or_else(|| "Compositor default".to_string());
 
     Some(OverlayStatus {
         monitors,
         active_target,
+        rbr_window_present,
+        hud_visible: false,
     })
 }
 
@@ -463,15 +478,13 @@ fn parse_toplevel_state(raw: &[u8]) -> (bool, bool, bool) {
     (minimized, activated, fullscreen)
 }
 
-/// Scores a Wayland toplevel window as a candidate Richard Burns Rally game window.
-/// Returns `None` for non-RBR windows.
+/// Scores a Wayland toplevel window as a candidate Richard Burns Rally game or launcher window.
+/// Returns `None` for unrelated windows.
 fn score_rbr_toplevel(app_id: &str, title: &str, minimized: bool, activated: bool, fullscreen: bool) -> Option<i32> {
     let app = app_id.to_ascii_lowercase();
     let ttl = title.to_ascii_lowercase();
 
-    let is_rbr_sim = app.contains("richardburnsrally")
-        || app.contains("rbr_sse")
-        || ttl.contains("richard burns rally");
+    let is_rbr_sim = is_rbr_game_window(app_id, title);
     let is_rsf_launcher = app.contains("rsf_launcher") || ttl.contains("rsf launcher");
 
     let base = if is_rbr_sim {
@@ -579,11 +592,17 @@ struct ResolvedTarget {
     reason: &'static str,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ZoolanderRbrInfo {
+    output: Option<String>,
+    game_window_present: bool,
+}
+
 /// Optional zero-subprocess fallback for compositors whose `zwlr_foreign_toplevel_handle_v1`
 /// only emits `output_enter` for visible workspaces (e.g. Zoolander when RBR sits on an
 /// inactive workspace). Queries `$XDG_RUNTIME_DIR/zoolander-<wayland_display>.sock` with a
-/// short timeout and returns the output name hosting the highest-scoring RBR window.
-fn query_zoolander_rbr_output() -> Option<String> {
+/// short timeout and returns the best RBR output plus whether an RBR game window exists.
+fn query_zoolander_rbr_info() -> Option<ZoolanderRbrInfo> {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
     let wayland_display = std::env::var("WAYLAND_DISPLAY").ok()?;
     let display_name = wayland_display.rsplit('/').next().unwrap_or(&wayland_display);
@@ -597,19 +616,30 @@ fn query_zoolander_rbr_output() -> Option<String> {
 
     let mut reply = String::new();
     stream.read_to_string(&mut reply).ok()?;
-    parse_zoolander_clients_rbr_output(&reply)
+    parse_zoolander_clients_rbr_info(&reply)
 }
 
-fn parse_zoolander_clients_rbr_output(reply: &str) -> Option<String> {
+fn parse_zoolander_clients_rbr_info(reply: &str) -> Option<ZoolanderRbrInfo> {
     let json_start = reply.find('[')?;
     let clients: Vec<serde_json::Value> = serde_json::from_str(&reply[json_start..]).ok()?;
     let mut best: Option<(i32, String)> = None;
+    let mut game_window_present = false;
     for c in clients {
         let app_id = c.get("app_id").and_then(|v| v.as_str()).unwrap_or("");
+        let class = c.get("class").and_then(|v| v.as_str()).unwrap_or("");
+        let instance = c.get("instance").and_then(|v| v.as_str()).unwrap_or("");
         let title = c.get("title").and_then(|v| v.as_str()).unwrap_or("");
         let minimized = c.get("minimized").and_then(|v| v.as_bool()).unwrap_or(false);
         let focused = c.get("focused").and_then(|v| v.as_bool()).unwrap_or(false);
         let fullscreen = c.get("fullscreen").and_then(|v| v.as_bool()).unwrap_or(false);
+
+        if is_rbr_game_window(app_id, title)
+            || is_rbr_game_window(class, "")
+            || is_rbr_game_window(instance, "")
+        {
+            game_window_present = true;
+        }
+
         let Some(output) = c
             .get("output")
             .and_then(|v| v.as_str())
@@ -617,14 +647,26 @@ fn parse_zoolander_clients_rbr_output(reply: &str) -> Option<String> {
         else {
             continue;
         };
-        let Some(score) = score_rbr_toplevel(app_id, title, minimized, focused, fullscreen) else {
+        let combined_id = if !class.is_empty() {
+            class
+        } else if !instance.is_empty() {
+            instance
+        } else {
+            app_id
+        };
+        let Some(score) = score_rbr_toplevel(combined_id, title, minimized, focused, fullscreen)
+            .or_else(|| score_rbr_toplevel(app_id, title, minimized, focused, fullscreen))
+        else {
             continue;
         };
         if best.as_ref().is_none_or(|(b, _)| score > *b) {
             best = Some((score, output.to_string()));
         }
     }
-    best.map(|(_, out)| out)
+    Some(ZoolanderRbrInfo {
+        output: best.map(|(_, out)| out),
+        game_window_present,
+    })
 }
 
 fn resolve_target_output(
@@ -795,54 +837,96 @@ fn run_wayland_overlay(
     let mut state = WaylandAppState::new(&globals, &qh);
     let _ = event_queue.roundtrip(&mut state);
 
-    let _foreign_toplevel = globals
+    let foreign_toplevel = globals
         .bind::<ZwlrForeignToplevelManagerV1, _, _>(&qh, 1..=3, ())
         .ok();
     let _ = event_queue.roundtrip(&mut state);
     let _ = event_queue.roundtrip(&mut state);
 
+    let has_foreign_toplevel = foreign_toplevel.is_some();
     let mut active: Option<ActiveSurface> = None;
+    let mut hud_ctrl = HudOverlayController::default();
+    let mut rbr_probe = RbrWindowProbe::default();
     let mut last_published_target = String::new();
     let mut last_published_monitors: Vec<MonitorOption> = Vec::new();
-    let mut cached_ipc_rbr_output: Option<String> = query_zoolander_rbr_output();
+    let mut last_published_rbr_present = false;
+    let mut last_published_hud_visible = false;
+    let mut cached_ipc_rbr: Option<ZoolanderRbrInfo> = query_zoolander_rbr_info();
     let mut last_ipc_poll = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
         pump_wayland_events(&conn, &mut event_queue, &mut state);
 
+        let now = Instant::now();
         let cfg = cfg_rx.read().clone();
-        // Refresh compositor IPC cache on topology changes or every 1 s when in Auto mode
-        if cfg.target_monitor.is_empty()
-            && (state.topology_dirty || last_ipc_poll.elapsed() >= Duration::from_secs(1))
+        // Refresh compositor IPC cache on topology changes or every 500 ms when HUD is active / Auto mode
+        if (cfg.enabled || cfg.target_monitor.is_empty())
+            && (state.topology_dirty || now.saturating_duration_since(last_ipc_poll) >= Duration::from_millis(500))
         {
-            cached_ipc_rbr_output = query_zoolander_rbr_output();
-            last_ipc_poll = Instant::now();
+            cached_ipc_rbr = query_zoolander_rbr_info();
+            last_ipc_poll = now;
         }
-        let desired = resolve_target_output(&state, &cfg, cached_ipc_rbr_output.as_deref());
 
-        // Publish updated monitor list and resolved target label to the UI whenever they change
+        let toplevel_rbr = state
+            .toplevels
+            .values()
+            .any(|tl| is_rbr_game_window(&tl.app_id, &tl.title));
+        let ipc_rbr = cached_ipc_rbr
+            .as_ref()
+            .is_some_and(|info| info.game_window_present);
+        let rbr_window_present = if has_foreign_toplevel || cached_ipc_rbr.is_some() {
+            toplevel_rbr || ipc_rbr
+        } else {
+            rbr_probe.is_present(now)
+        };
+
+        let was_visible = hud_ctrl.is_visible();
+        let (should_show, _) = hud_ctrl.update(&cfg, rbr_window_present, now);
+
+        let desired = resolve_target_output(
+            &state,
+            &cfg,
+            cached_ipc_rbr.as_ref().and_then(|i| i.output.as_deref()),
+        );
+
+        // Publish updated monitor list, target label, and HUD visibility to the UI whenever they change
         let target_label = desired
             .as_ref()
             .map(|t| format!("{} ({})", t.name, t.reason))
             .unwrap_or_else(|| "Compositor default".to_string());
-        if state.topology_dirty || target_label != last_published_target {
+        if state.topology_dirty
+            || target_label != last_published_target
+            || rbr_window_present != last_published_rbr_present
+            || should_show != last_published_hud_visible
+        {
             let monitors = build_monitor_options(&state.output_state);
-            if monitors != last_published_monitors || target_label != last_published_target {
+            if monitors != last_published_monitors
+                || target_label != last_published_target
+                || rbr_window_present != last_published_rbr_present
+                || should_show != last_published_hud_visible
+            {
                 if let Ok(mut s) = shared_status.lock() {
                     s.monitors = monitors.clone();
                     s.active_target = target_label.clone();
+                    s.rbr_window_present = rbr_window_present;
+                    s.hud_visible = should_show;
                 }
                 last_published_monitors = monitors;
                 last_published_target = target_label;
+                last_published_rbr_present = rbr_window_present;
+                last_published_hud_visible = should_show;
             }
             state.topology_dirty = false;
         }
 
-        if !cfg.enabled {
+        if !should_show {
             if active.take().is_some() {
                 state.current_surface_output = None;
                 state.closed = false;
-                info!("Closed Wayland layer-shell HUD surface");
+                info!(
+                    "Hid Wayland layer-shell HUD surface (enabled={}, rbr_present={})",
+                    cfg.enabled, rbr_window_present
+                );
                 let _ = conn.flush();
             }
             thread::sleep(Duration::from_millis(60));
@@ -1011,6 +1095,11 @@ fn run_wayland_overlay(
                 target_output_name: target_name,
                 layer,
             });
+            // Reset the blink start timestamp once GPU/surface setup completes so all 3 blinks
+            // render cleanly from frame 0.
+            if !was_visible {
+                hud_ctrl.restart_blink(&cfg, Instant::now());
+            }
         }
 
         if let Some(act) = active.as_mut() {
@@ -1046,8 +1135,9 @@ fn run_wayland_overlay(
                 ..Default::default()
             };
 
+            let opacity_mult = hud_ctrl.current_opacity(&cfg, Instant::now());
             let full_output = act.egui_ctx.run_ui(raw_input, |ui| {
-                draw_hud(ui, &snap, &cfg);
+                draw_hud_with_opacity(ui, &snap, &cfg, opacity_mult);
             });
 
             let clipped = act
@@ -1185,8 +1275,26 @@ mod tests {
             {\"app_id\":\"richardburnsrally_sse.exe\",\"title\":\"Richard Burns Rally - DirectX9\",\"output\":\"DP-1\",\"minimized\":false,\"focused\":false,\"fullscreen\":true}\
         ]\n";
         assert_eq!(
-            parse_zoolander_clients_rbr_output(sample).as_deref(),
-            Some("DP-1")
+            parse_zoolander_clients_rbr_info(sample),
+            Some(ZoolanderRbrInfo {
+                output: Some("DP-1".to_string()),
+                game_window_present: true,
+            })
+        );
+    }
+
+    #[test]
+    fn zoolander_clients_json_does_not_treat_launcher_as_rbr_game_window() {
+        let sample = "ZLCTL 1\nOK json\n[\
+            {\"app_id\":\"steam_app_default\",\"title\":\"RSF Launcher\",\"output\":\"DP-1\",\"minimized\":false,\"focused\":false,\"fullscreen\":false},\
+            {\"app_id\":\"antigravity\",\"title\":\"RBR HUD Blink and Hide\",\"output\":\"DP-1\",\"minimized\":false,\"focused\":true,\"fullscreen\":false}\
+        ]\n";
+        assert_eq!(
+            parse_zoolander_clients_rbr_info(sample),
+            Some(ZoolanderRbrInfo {
+                output: Some("DP-1".to_string()),
+                game_window_present: false,
+            })
         );
     }
 }

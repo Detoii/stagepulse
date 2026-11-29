@@ -66,6 +66,8 @@ fn tab_cards_fit_at_minimum_and_default_size() {
                 overlay_backend_label: "Native Wayland wlr-layer-shell (Layer::Overlay Click-Through)",
                 hud_monitors: &monitors,
                 hud_active_monitor: "DP-1",
+                hud_rbr_detected: true,
+                hud_visible: true,
             };
             let output = ctx.run_ui(
                 RawInput {

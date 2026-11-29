@@ -66,3 +66,21 @@ impl AppConfig {
         Ok(path)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_hud_config_defaults_auto_hide_and_blink_to_true() {
+        let legacy_toml = r#"
+[hud]
+enabled = true
+layout = "TuningExpanded"
+"#;
+        let cfg: AppConfig = toml::from_str(legacy_toml).expect("parse legacy config");
+        assert!(cfg.hud.enabled);
+        assert!(cfg.hud.hide_when_no_rbr);
+        assert!(cfg.hud.blink_on_show);
+    }
+}

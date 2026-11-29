@@ -5,6 +5,7 @@ mod hil_lab;
 mod overlay_viewport;
 #[cfg(target_os = "linux")]
 mod overlay_wayland;
+mod rbr_window;
 mod runtime;
 
 use config::AppConfig;
@@ -70,6 +71,7 @@ struct StagePulseApp {
     runtime: StagePulseRuntime,
     #[cfg(target_os = "linux")]
     wl_overlay: overlay_wayland::WaylandLayerOverlay,
+    viewport_hud: overlay_viewport::ViewportHudState,
     active_tab: MainTab,
     slip_history: VecDeque<[f64; 2]>,
     vcm_left_history: VecDeque<[f64; 2]>,
@@ -101,6 +103,7 @@ impl StagePulseApp {
             runtime,
             #[cfg(target_os = "linux")]
             wl_overlay,
+            viewport_hud: overlay_viewport::ViewportHudState::default(),
             active_tab: MainTab::LiveTelemetry,
             slip_history: VecDeque::with_capacity(HISTORY_LEN),
             vcm_left_history: VecDeque::with_capacity(HISTORY_LEN),
@@ -207,10 +210,26 @@ impl eframe::App for StagePulseApp {
                 hud_monitors: &overlay_status.monitors,
                 #[cfg(target_os = "linux")]
                 hud_active_monitor: &overlay_status.active_target,
+                #[cfg(target_os = "linux")]
+                hud_rbr_detected: if self.wl_overlay.available {
+                    overlay_status.rbr_window_present
+                } else {
+                    self.viewport_hud.rbr_present
+                },
+                #[cfg(target_os = "linux")]
+                hud_visible: if self.wl_overlay.available {
+                    overlay_status.hud_visible
+                } else {
+                    self.viewport_hud.hud_visible
+                },
                 #[cfg(not(target_os = "linux"))]
                 hud_monitors: &overlay_monitors,
                 #[cfg(not(target_os = "linux"))]
                 hud_active_monitor: overlay_active_monitor,
+                #[cfg(not(target_os = "linux"))]
+                hud_rbr_detected: self.viewport_hud.rbr_present,
+                #[cfg(not(target_os = "linux"))]
+                hud_visible: self.viewport_hud.hud_visible,
             };
 
             draw_main_panel(
@@ -335,16 +354,26 @@ impl eframe::App for StagePulseApp {
         }
 
         if !self.uses_wayland_layer_overlay() {
-            overlay_viewport::show_viewport_overlay(&ctx, &snap.hud, &self.cfg.hud);
+            overlay_viewport::show_viewport_overlay(
+                &ctx,
+                &snap.hud,
+                &self.cfg.hud,
+                &mut self.viewport_hud,
+            );
         }
 
-        // Adaptive repaint discipline: 60 Hz while focused or viewport HUD active, 3 Hz in background
+        // Adaptive repaint discipline: 60 Hz while focused or viewport HUD visible, 3–4 Hz in background
         // (a visible toast keeps repainting so it fades out and clears on time).
         let focused = ctx.input(|i| i.focused);
-        if focused || (self.cfg.hud.enabled && !self.uses_wayland_layer_overlay()) {
+        let viewport_hud_active = !self.uses_wayland_layer_overlay() && self.viewport_hud.hud_visible;
+        if focused || viewport_hud_active {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else {
-            let idle = Duration::from_millis(330);
+            let idle = if !self.uses_wayland_layer_overlay() && self.cfg.hud.enabled {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_millis(330)
+            };
             ctx.request_repaint_after(toast_repaint.map_or(idle, |d| d.min(idle)));
         }
     }
@@ -472,12 +501,28 @@ fn run_self_check() {
                     "Wayland layer-shell    : SUPPORTED (Layer::Overlay click-through ready)"
                 );
                 println!("Wayland auto target    : {}", diag.active_target);
+                println!(
+                    "RBR game window        : {}",
+                    if diag.rbr_window_present {
+                        "detected"
+                    } else {
+                        "not detected"
+                    }
+                );
                 for m in &diag.monitors {
                     println!("  - {}", m.label);
                 }
             }
             None => {
                 println!("Wayland layer-shell    : unavailable (will use viewport fallback)");
+                println!(
+                    "RBR game window        : {}",
+                    if rbr_window::probe_now() {
+                        "detected"
+                    } else {
+                        "not detected"
+                    }
+                );
             }
         }
     }

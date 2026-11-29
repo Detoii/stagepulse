@@ -7,7 +7,8 @@ pub mod theme;
 pub mod widgets;
 
 pub use hud::{
-    HudAnchor, HudConfig, HudLayout, HudSnapshot, MonitorOption, draw_hud, hud_logical_size,
+    HudAnchor, HudConfig, HudLayout, HudOverlayController, HudSnapshot, MonitorOption, draw_hud,
+    draw_hud_with_opacity, hud_blink_opacity, hud_logical_size,
 };
 pub use main_panel::{AppAction, MainTab, UiRuntimeView, draw_main_panel};
 pub use theme::{METRICS, PALETTE, apply_theme};

@@ -71,6 +71,7 @@ fn tab_cards_fit_at_minimum_and_default_size() {
                 hud_visible: true,
                 tray_cfg: &mut tray_cfg,
                 tray_available: true,
+                full_fps_when_unfocused: &mut false,
             };
             let output = ctx.run_ui(
                 RawInput {

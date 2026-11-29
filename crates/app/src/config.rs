@@ -22,6 +22,9 @@ pub struct AppConfig {
     /// When true, automatically records each live RBR stage run into `recordings/*.simrec`
     /// and splits cleanly on stage change or >5s idle. Defaults to `false`.
     pub auto_record_live: bool,
+    /// When true, keep the main GUI animating at full speed (~60 Hz) even while unfocused
+    /// (useful when keeping StagePulse visible on a secondary monitor while driving). Defaults to `false`.
+    pub full_fps_when_unfocused: bool,
 }
 
 impl Default for AppConfig {
@@ -35,6 +38,7 @@ impl Default for AppConfig {
             rbr_udp_port: DEFAULT_RBR_PORT,
             udp_relay_csv: String::new(),
             auto_record_live: false,
+            full_fps_when_unfocused: false,
         }
     }
 }
@@ -88,5 +92,6 @@ layout = "TuningExpanded"
         assert!(cfg.tray.close_to_tray);
         assert!(cfg.tray.minimize_to_tray);
         assert!(!cfg.tray.start_in_tray);
+        assert!(!cfg.full_fps_when_unfocused);
     }
 }

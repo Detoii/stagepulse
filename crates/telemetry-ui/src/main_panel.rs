@@ -109,6 +109,7 @@ pub struct UiRuntimeView<'a> {
     pub hud_visible: bool,
     pub tray_cfg: &'a mut TrayConfig,
     pub tray_available: bool,
+    pub full_fps_when_unfocused: &'a mut bool,
 }
 
 pub fn draw_main_panel(
@@ -266,7 +267,7 @@ pub fn draw_main_panel(
 fn draw_live_telemetry_tab(
     ui: &mut Ui,
     hud_cfg: &HudConfig,
-    view: &UiRuntimeView<'_>,
+    view: &mut UiRuntimeView<'_>,
     actions: &mut Vec<AppAction>,
 ) {
     ui.card_plain(|ui| {
@@ -403,51 +404,69 @@ fn draw_live_telemetry_tab(
     });
 
     ui.space_group();
-    ui.card("Rolling Slip & VCM Output Trace (6 s window)", |ui| {
-        let plot_h = (ui.available_height() - 12.0).clamp(180.0, 440.0);
-        let x_max = view
-            .slip_history
-            .last()
-            .map(|p| p[0])
-            .unwrap_or(6.0)
-            .max(6.0);
-        let x_min = (x_max - 6.0).max(0.0);
-        Plot::new("live_trace_plot")
-            .height(plot_h)
-            .allow_drag(false)
-            .allow_zoom(false)
-            .allow_scroll(false)
-            .allow_boxed_zoom(false)
-            .reset()
-            .include_x(x_min)
-            .include_x(x_max)
-            .include_y(-1.05)
-            .include_y(1.05)
-            .legend(Legend::default())
-            .show(ui, |plot_ui| {
-                plot_ui.line(
-                    Line::new(
-                        "Peak Signed Slip (norm)",
-                        PlotPoints::from(view.slip_history.to_vec()),
-                    )
-                    .color(PALETTE.warn),
-                );
-                plot_ui.line(
-                    Line::new(
-                        "Left VCM (ch2)",
-                        PlotPoints::from(view.vcm_left_history.to_vec()),
-                    )
-                    .color(PALETTE.accent),
-                );
-                plot_ui.line(
-                    Line::new(
-                        "Right VCM (ch3)",
-                        PlotPoints::from(view.vcm_right_history.to_vec()),
-                    )
-                    .color(PALETTE.accent_secondary),
-                );
+    ui.card_plain(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.section_title("Rolling Slip & VCM Output Trace (6 s window)");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.checkbox(view.full_fps_when_unfocused, "Full FPS when unfocused")
+                    .on_hover_text(
+                        "Keep animating at 60 Hz even when another window (like RBR) is focused on your primary monitor.",
+                    );
             });
+        });
+        ui.add_space(METRICS.gap_sm);
+        let plot_h = (ui.available_height() - 12.0).clamp(180.0, 440.0);
+        draw_live_trace_plot(ui, view, plot_h);
     });
+}
+
+fn draw_live_trace_plot(
+    ui: &mut Ui,
+    view: &UiRuntimeView<'_>,
+    plot_h: f32,
+) -> egui_plot::PlotResponse<()> {
+    let x_max = view
+        .slip_history
+        .last()
+        .map(|p| p[0])
+        .unwrap_or(6.0)
+        .max(6.0);
+    let x_min = (x_max - 6.0).max(0.0);
+    Plot::new("live_trace_plot")
+        .height(plot_h)
+        .allow_drag(false)
+        .allow_zoom(false)
+        .allow_scroll(false)
+        .allow_boxed_zoom(false)
+        .auto_bounds(false)
+        .default_x_bounds(x_min, x_max)
+        .default_y_bounds(-1.05, 1.05)
+        .legend(Legend::default())
+        .show(ui, |plot_ui| {
+            plot_ui.set_plot_bounds_x(x_min..=x_max);
+            plot_ui.set_plot_bounds_y(-1.05..=1.05);
+            plot_ui.line(
+                Line::new(
+                    "Peak Signed Slip (norm)",
+                    PlotPoints::from(view.slip_history.to_vec()),
+                )
+                .color(PALETTE.warn),
+            );
+            plot_ui.line(
+                Line::new(
+                    "Left VCM (ch2)",
+                    PlotPoints::from(view.vcm_left_history.to_vec()),
+                )
+                .color(PALETTE.accent),
+            );
+            plot_ui.line(
+                Line::new(
+                    "Right VCM (ch3)",
+                    PlotPoints::from(view.vcm_right_history.to_vec()),
+                )
+                .color(PALETTE.accent_secondary),
+            );
+        })
 }
 
 /// Labelled actuator meter: label left, tabular-figure percentage right, bar below.
@@ -1014,6 +1033,13 @@ fn draw_diagnostics_tab(
             };
             ui.label(RichText::new(tray_status).small().color(tray_col));
             ui.space_group();
+            ui.toggle_switch(
+                view.full_fps_when_unfocused,
+                "Animate at Full Speed When Unfocused (Secondary Monitor)",
+            )
+            .on_hover_text(
+                "Keep the main window updating at 60 Hz even when another window (like RBR) has focus, instead of throttling to 3 Hz.",
+            );
             ui.toggle_switch(&mut view.tray_cfg.enabled, "Enable System Tray Icon");
             ui.toggle_switch(
                 &mut view.tray_cfg.close_to_tray,
@@ -1182,4 +1208,81 @@ fn draw_diagnostics_tab(
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_trace_plot_locks_bounds_even_with_out_of_range_points() {
+        let hud_snap = HudSnapshot::default();
+        let bench = BenchState::default();
+        let replay = ReplayUiState::default();
+        let controller = ControllerStatus::default();
+        let audio = AudioHealth::default();
+        let ctx = egui::Context::default();
+        let mut selected_audio = String::new();
+        let mut udp_port = 6776;
+        let mut udp_relay_csv = String::new();
+        let mut auto_record = false;
+        let mut tray_cfg = TrayConfig::default();
+        let mut full_fps = true;
+        let slip_history = [[10.0, 0.2], [95.0, 2.5], [100.0, -0.4]];
+        let vcm_left = [[10.0, 0.0], [95.0, 0.5], [100.0, 0.8]];
+        let vcm_right = [[10.0, 0.0], [95.0, 0.3], [100.0, 0.6]];
+
+        let view = UiRuntimeView {
+            hud_snap: &hud_snap,
+            active_source: GameId::RbrNgp,
+            bench_state: &bench,
+            replay_state: &replay,
+            replay_files: &[],
+            controller: &controller,
+            audio_health: &audio,
+            audio_devices: &[],
+            selected_audio_device: &mut selected_audio,
+            slip_history: &slip_history,
+            vcm_left_history: &vcm_left,
+            vcm_right_history: &vcm_right,
+            sweep_active: false,
+            sweep_progress: 0.0,
+            sweep_results: &[],
+            sweep_suggestion: None,
+            udp_port: &mut udp_port,
+            udp_relay_csv: &mut udp_relay_csv,
+            recording_active: false,
+            auto_record_live: &mut auto_record,
+            rbr_ffb_source: RbrFfbSource::Disconnected,
+            has_unsaved_changes: false,
+            overlay_backend_label: "test",
+            hud_monitors: &[],
+            hud_active_monitor: "",
+            hud_rbr_detected: false,
+            hud_visible: false,
+            tray_cfg: &mut tray_cfg,
+            tray_available: true,
+            full_fps_when_unfocused: &mut full_fps,
+        };
+
+        let mut bounds_opt = None;
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 320.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let resp = draw_live_trace_plot(ui, &view, 240.0);
+                bounds_opt = Some(*resp.transform.bounds());
+            },
+        );
+        let bounds = bounds_opt.expect("plot bounds");
+        assert!((bounds.min()[0] - 94.0).abs() < 1e-6, "x_min={}", bounds.min()[0]);
+        assert!((bounds.max()[0] - 100.0).abs() < 1e-6, "x_max={}", bounds.max()[0]);
+        assert!((bounds.min()[1] - (-1.05)).abs() < 1e-6, "y_min={}", bounds.min()[1]);
+        assert!((bounds.max()[1] - 1.05).abs() < 1e-6, "y_max={}", bounds.max()[1]);
+    }
 }

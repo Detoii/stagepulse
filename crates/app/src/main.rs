@@ -21,7 +21,8 @@ use telemetry_ui::{AppAction, MainTab, PALETTE, UiRuntimeView, draw_main_panel};
 use tracing::info;
 use tray::{TrayCommand, TrayController};
 
-const HISTORY_LEN: usize = 240;
+const HISTORY_WINDOW_S: f64 = 6.0;
+const HISTORY_MAX_LEN: usize = 2048;
 const TOAST_LIFETIME: Duration = Duration::from_secs(3);
 const TOAST_FADE: Duration = Duration::from_millis(400);
 
@@ -68,6 +69,60 @@ mod tests {
             assert_eq!(draw_status_toast(&ctx, &mut toast, expires_at), None);
         });
         assert!(toast.is_none());
+    }
+
+    #[test]
+    fn push_ring_prunes_to_six_second_window_at_low_and_high_fps() {
+        let mut ring = VecDeque::new();
+        // Simulate 90 seconds at 3 Hz (unfocused)
+        for i in 0..270 {
+            let t = i as f64 / 3.0;
+            push_ring(&mut ring, [t, 0.25]);
+        }
+        let last_t = ring.back().unwrap()[0];
+        let first_t = ring.front().unwrap()[0];
+        assert!(
+            first_t >= last_t - HISTORY_WINDOW_S - 1.0,
+            "stale point retained: first_t={first_t}, last_t={last_t}"
+        );
+        assert!(ring.len() <= 21);
+
+        // Simulate 10 seconds at 60 Hz (focused / full-speed unfocused)
+        ring.clear();
+        for i in 0..600 {
+            let t = i as f64 / 60.0;
+            push_ring(&mut ring, [t, -0.5]);
+        }
+        let last_t = ring.back().unwrap()[0];
+        let first_t = ring.front().unwrap()[0];
+        assert!(ring.len() >= 360, "expected full 6s at 60Hz, got {}", ring.len());
+        assert!(first_t >= last_t - HISTORY_WINDOW_S - 0.05);
+
+        // Simulate a long hidden-to-tray gap (> 6s)
+        push_ring(&mut ring, [last_t + 15.0, 0.0]);
+        assert_eq!(ring.len(), 1);
+    }
+
+    #[test]
+    fn adaptive_repaint_honors_unfocused_full_speed_toggle() {
+        let fast = Duration::from_millis(16);
+        assert_eq!(
+            adaptive_repaint_delay(true, false, false, false, false, false, None),
+            Duration::from_millis(330)
+        );
+        assert_eq!(
+            adaptive_repaint_delay(true, false, false, true, false, false, None),
+            fast
+        );
+        // Minimized or hidden windows should stay throttled even if toggle is on
+        assert_eq!(
+            adaptive_repaint_delay(true, true, false, true, false, false, None),
+            Duration::from_millis(330)
+        );
+        assert_eq!(
+            adaptive_repaint_delay(false, false, false, true, false, false, None),
+            Duration::from_millis(500)
+        );
     }
 }
 
@@ -120,9 +175,9 @@ impl HostState {
             wl_overlay,
             viewport_hud: overlay_viewport::ViewportHudState::default(),
             active_tab: MainTab::LiveTelemetry,
-            slip_history: VecDeque::with_capacity(HISTORY_LEN),
-            vcm_left_history: VecDeque::with_capacity(HISTORY_LEN),
-            vcm_right_history: VecDeque::with_capacity(HISTORY_LEN),
+            slip_history: VecDeque::with_capacity(512),
+            vcm_left_history: VecDeque::with_capacity(512),
+            vcm_right_history: VecDeque::with_capacity(512),
             last_sent_haptics,
             last_sent_ctrl,
             tray,
@@ -367,6 +422,7 @@ impl eframe::App for StagePulseApp {
                     hud_visible: host.viewport_hud.hud_visible,
                     tray_cfg: &mut host.cfg.tray,
                     tray_available,
+                    full_fps_when_unfocused: &mut host.cfg.full_fps_when_unfocused,
                 };
 
                 draw_main_panel(
@@ -518,22 +574,22 @@ impl eframe::App for StagePulseApp {
             );
         }
 
-        // Adaptive repaint discipline: 60 Hz while focused or viewport HUD visible, 3–4 Hz in background
+        // Adaptive repaint discipline: 60 Hz while focused, configured to animate at full
+        // speed while unfocused, or viewport HUD visible; 3–4 Hz in background
         // (a visible toast keeps repainting so it fades out and clears on time).
-        let focused = host.window_visible && ctx.input(|i| i.focused);
+        let minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
+        let focused = ctx.input(|i| i.focused);
         let viewport_hud_active = !uses_wl_overlay && host.viewport_hud.hud_visible;
-        if focused || viewport_hud_active {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        } else {
-            let idle = if !uses_wl_overlay && host.cfg.hud.enabled {
-                Duration::from_millis(250)
-            } else if host.window_visible {
-                Duration::from_millis(330)
-            } else {
-                Duration::from_millis(500)
-            };
-            ctx.request_repaint_after(toast_repaint.map_or(idle, |d| d.min(idle)));
-        }
+        let delay = adaptive_repaint_delay(
+            host.window_visible,
+            minimized,
+            focused,
+            host.cfg.full_fps_when_unfocused,
+            viewport_hud_active,
+            !uses_wl_overlay && host.cfg.hud.enabled,
+            toast_repaint,
+        );
+        ctx.request_repaint_after(delay);
     }
 
     fn on_exit(&mut self) {
@@ -541,11 +597,54 @@ impl eframe::App for StagePulseApp {
     }
 }
 
+fn adaptive_repaint_delay(
+    window_visible: bool,
+    minimized: bool,
+    focused: bool,
+    full_fps_when_unfocused: bool,
+    viewport_hud_active: bool,
+    viewport_hud_enabled: bool,
+    toast_repaint: Option<Duration>,
+) -> Duration {
+    let active_window = window_visible && !minimized;
+    if (active_window && (focused || full_fps_when_unfocused)) || viewport_hud_active {
+        Duration::from_millis(16)
+    } else {
+        let idle = if viewport_hud_enabled {
+            Duration::from_millis(250)
+        } else if window_visible {
+            Duration::from_millis(330)
+        } else {
+            Duration::from_millis(500)
+        };
+        toast_repaint.map_or(idle, |d| d.min(idle))
+    }
+}
+
 fn push_ring(ring: &mut VecDeque<[f64; 2]>, pt: [f64; 2]) {
-    if ring.len() >= HISTORY_LEN {
-        ring.pop_front();
+    if !pt[0].is_finite() || !pt[1].is_finite() {
+        return;
+    }
+    if let Some(last) = ring.back_mut() {
+        if pt[0] < last[0] || pt[0] - last[0] > HISTORY_WINDOW_S {
+            ring.clear();
+        } else if (pt[0] - last[0]).abs() < 1e-6 {
+            *last = pt;
+            return;
+        }
     }
     ring.push_back(pt);
+
+    let cutoff = pt[0] - HISTORY_WINDOW_S;
+    while ring.front().is_some_and(|first| {
+        first[0] < cutoff
+            && (cutoff - first[0] > 1.0 || ring.get(1).is_some_and(|second| second[0] < cutoff))
+    }) {
+        ring.pop_front();
+    }
+    while ring.len() > HISTORY_MAX_LEN {
+        ring.pop_front();
+    }
 }
 
 fn draw_status_toast(

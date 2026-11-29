@@ -2646,6 +2646,7 @@ name = "sim-telemetry"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "libc",
  "serde",
  "thiserror 2.0.21",
  "tracing",

@@ -13,6 +13,11 @@ pub use bench::{
     BENCH_PATTERNS, BenchControl, BenchPattern, BenchScenario, BenchState, QuickPulseTarget,
     SlipPolarity, SyntheticBenchSource, eval_stepped_sine,
 };
+pub use games::rbr_mem::{
+    DEFAULT_RBR_FFB_PORT, FFB_CSV_HEADER, RBR_CAR_PTR_VA, RBR_SURFACE_UNKNOWN, RbrFfbBridge,
+    RbrFfbSource, RbrFfbUdpReceiver, RbrMemReader, RbrMemSample, RbrMemStatus, RbrWheelMemSample,
+    SPFB_PACKET_SIZE, compute_ngp_ffb_norm, decode_spfb_packet, encode_spfb_packet, load_ffb_csv,
+};
 pub use games::rbr_ngp::{
     DEFAULT_RBR_PORT, NGP_PACKET_SIZE, NgpTelemetryState, RawTelemetryData, RbrNgpReceiver,
     decode_raw_ngp, parse_rbr_ngp_packet,

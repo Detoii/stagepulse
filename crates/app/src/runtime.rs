@@ -8,9 +8,9 @@ use platform_io::{
     ControllerRuntime, ControllerStatus, InputFeedback,
 };
 use sim_telemetry::{
-    BenchControl, BenchState, DEFAULT_RBR_PORT, GameId, RbrNgpReceiver, ReplayControl,
-    ReplayUiState, SimRecPlayer, SimRecWriter, SyntheticBenchSource, TelemetrySnapshot,
-    list_simrec_files,
+    BenchControl, BenchState, DEFAULT_RBR_FFB_PORT, DEFAULT_RBR_PORT, FFB_CSV_HEADER, GameId,
+    RbrFfbBridge, RbrFfbSource, RbrMemSample, RbrNgpReceiver, ReplayControl, ReplayUiState,
+    SimRecPlayer, SimRecWriter, SyntheticBenchSource, TelemetrySnapshot, list_simrec_files,
 };
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -56,6 +56,7 @@ pub struct UiSharedSnapshot {
     pub sweep_results: Vec<SweepPoint>,
     pub sweep_suggestion: Option<((f32, f32), (f32, f32), f32)>,
     pub recording_active: bool,
+    pub rbr_ffb_source: RbrFfbSource,
 }
 
 impl Default for UiSharedSnapshot {
@@ -74,6 +75,7 @@ impl Default for UiSharedSnapshot {
             sweep_results: Vec::new(),
             sweep_suggestion: None,
             recording_active: false,
+            rbr_ffb_source: RbrFfbSource::Disconnected,
         }
     }
 }
@@ -163,12 +165,15 @@ fn run_engine_loop(
     let _ = audio_engine.start(pref_audio, dsp_telem_rx, dsp_cfg_rx);
     let mut audio_devices = AudioEngine::enumerate_devices();
 
-    // RBR NGP UDP receiver (best-effort bind; stays resilient if port busy)
+    // RBR NGP UDP receiver + StagePulsePlugin.dll (:6777) / Linux memory fallback bridge
     let relays = parse_relay_csv(&init_cfg.udp_relay_csv);
     let mut rbr_udp = RbrNgpReceiver::bind(init_cfg.rbr_udp_port, relays.clone()).ok();
+    let mut rbr_ffb = RbrFfbBridge::new(DEFAULT_RBR_FFB_PORT);
     struct ActiveRecording {
         writer: SimRecWriter,
         imu_writer: Option<BufWriter<File>>,
+        ffb_path: String,
+        ffb_writer: Option<BufWriter<File>>,
         started_at: Instant,
         last_pkt_at: Instant,
         stage_car: Option<(i32, i32)>,
@@ -182,10 +187,9 @@ fn run_engine_loop(
             is_auto: bool,
         ) -> Result<Self, String> {
             let writer = SimRecWriter::create(simrec_path).map_err(|e| e.to_string())?;
-            let imu_path = simrec_path
-                .strip_suffix(".simrec")
-                .map(|b| format!("{b}.imu.csv"))
-                .unwrap_or_else(|| format!("{simrec_path}.imu.csv"));
+            let base = simrec_path.strip_suffix(".simrec").unwrap_or(simrec_path);
+            let imu_path = format!("{base}.imu.csv");
+            let ffb_path = format!("{base}.ffb.csv");
             let imu_writer = File::create(&imu_path).ok().map(|f| {
                 let mut bw = BufWriter::new(f);
                 let _ = writeln!(
@@ -197,6 +201,8 @@ fn run_engine_loop(
             Ok(Self {
                 writer,
                 imu_writer,
+                ffb_path,
+                ffb_writer: None,
                 started_at: now,
                 last_pkt_at: now,
                 stage_car,
@@ -225,9 +231,27 @@ fn run_engine_loop(
             }
         }
 
+        fn write_ffb(&mut self, sample: &RbrMemSample, total_steps: u32) {
+            if self.ffb_writer.is_none() {
+                self.ffb_writer = File::create(&self.ffb_path).ok().map(|f| {
+                    let mut bw = BufWriter::new(f);
+                    let _ = writeln!(bw, "{FFB_CSV_HEADER}");
+                    info!("Recording synced RBR FFB/wheel sidecar to {}", self.ffb_path);
+                    bw
+                });
+            }
+            if let Some(w) = self.ffb_writer.as_mut() {
+                let ms = self.started_at.elapsed().as_millis() as u64;
+                let _ = sample.write_csv_row(w, ms, total_steps);
+            }
+        }
+
         fn flush(&mut self) {
             let _ = self.writer.flush();
             if let Some(w) = self.imu_writer.as_mut() {
+                let _ = w.flush();
+            }
+            if let Some(w) = self.ffb_writer.as_mut() {
                 let _ = w.flush();
             }
         }
@@ -364,7 +388,8 @@ fn run_engine_loop(
         let telem = match active_source {
             GameId::RbrNgp => {
                 if let Some(rx) = rbr_udp.as_mut() {
-                    let (snap, batch) = rx.poll_batch();
+                    let ffb_sample = rbr_ffb.poll();
+                    let (snap, batch) = rx.poll_batch_with_mem(ffb_sample.as_ref());
                     if !batch.is_empty() {
                         let now = Instant::now();
                         for raw in &batch {
@@ -407,6 +432,16 @@ fn run_engine_loop(
                                 rec.last_pkt_at = now;
                             }
                         }
+                        if let Some(rec) = recorder.as_mut() {
+                            let latest_steps = batch
+                                .last()
+                                .filter(|raw| raw.len() >= 4)
+                                .map(|raw| u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+                                .unwrap_or(0);
+                            if let Some(mem_sample) = ffb_sample.as_ref() {
+                                rec.write_ffb(mem_sample, latest_steps);
+                            }
+                        }
                     } else if recorder
                         .as_ref()
                         .is_some_and(|r| r.is_auto && r.last_pkt_at.elapsed() > Duration::from_secs(5))
@@ -440,6 +475,7 @@ fn run_engine_loop(
 
         // 4. Publish wait-free snapshots into the real-time 4-ch Audio DSP callback (full 720 Hz!)
         meters.latch_impacts(telem.impact_intensity);
+        meters.latch_chassis_crash(telem.chassis_crash);
         dsp_telem_tx.write(telem);
         dsp_cfg_tx.write(effective_haptic);
 
@@ -506,6 +542,7 @@ fn run_engine_loop(
                 sweep_results: sweep.results.clone(),
                 sweep_suggestion: sweep.suggest_calibration(),
                 recording_active: recorder.is_some(),
+                rbr_ffb_source: rbr_ffb.source(),
             });
         }
 

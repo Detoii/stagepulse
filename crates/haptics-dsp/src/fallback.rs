@@ -13,9 +13,10 @@ pub fn compute_bt_rumble(telem: &TelemetrySnapshot, cfg: &HapticConfig) -> (u8, 
         return (0, 0);
     }
     let max_raw_impact = telem.impact_intensity.into_iter().fold(0.0f32, f32::max);
-    let max_impact = max_raw_impact * cfg.suspension_gain;
+    let max_crash = telem.chassis_crash[0].max(telem.chassis_crash[1]);
+    let max_impact = (max_raw_impact * cfg.suspension_gain).max(max_crash * 1.15);
     let airborne_muted = cfg.airborne_droop_gate && telem.is_all_airborne();
-    if airborne_muted && max_raw_impact <= 0.25 {
+    if airborne_muted && max_raw_impact <= 0.25 && max_crash <= 0.15 {
         return (0, 0);
     }
 
@@ -29,7 +30,10 @@ pub fn compute_bt_rumble(telem: &TelemetrySnapshot, cfg: &HapticConfig) -> (u8, 
         }
     };
 
-    let front_slip = norm_slip(telem.slip_pct[0]).max(norm_slip(telem.slip_pct[1]));
+    let front_scrub = telem.front_understeer.clamp(0.0, 1.0) * 78.0;
+    let front_slip = norm_slip(telem.slip_pct[0])
+        .max(norm_slip(telem.slip_pct[1]))
+        .max(norm_slip(front_scrub));
     let rear_slip = norm_slip(telem.slip_pct[2]).max(norm_slip(telem.slip_pct[3]));
 
     let gravel_bed = if !airborne_muted
@@ -62,8 +66,20 @@ pub fn compute_dsx_haptic_preset(
     if !cfg.enabled || telem.paused || !telem.active || cfg.master_gain <= 0.001 {
         return None;
     }
-    // 1. Suspension / touchdown / mid-air chassis impact takes momentary priority
+    // 1. Dedicated chassis crash or suspension/touchdown impact takes momentary priority
     // (never muted by airborne droop gate!)
+    let max_crash = telem.chassis_crash[0].max(telem.chassis_crash[1]);
+    if max_crash > 0.15 {
+        let intensity = ((max_crash * cfg.master_gain).clamp(0.0, 1.0) * 255.0).round() as u8;
+        if intensity >= 12 {
+            return Some(DsxHapticPreset {
+                waveform: HapticsWaveform::Sine,
+                frequency_hz: 55,
+                intensity,
+                duration_ms: 220,
+            });
+        }
+    }
     let max_impact = telem.impact_intensity.into_iter().fold(0.0f32, f32::max);
     if max_impact > 0.35 && cfg.suspension_gain > 0.05 {
         let intensity = ((max_impact * cfg.suspension_gain * cfg.master_gain).clamp(0.0, 1.0)
@@ -85,7 +101,11 @@ pub fn compute_dsx_haptic_preset(
 
     // 2. Dominant wheel slip (rear 58-76 Hz vs front 105-135 Hz)
     let thr = cfg.slip_threshold_pct;
-    let front_slip = telem.slip_pct[0].abs().max(telem.slip_pct[1].abs());
+    let front_scrub = telem.front_understeer.clamp(0.0, 1.0) * 78.0;
+    let front_slip = telem.slip_pct[0]
+        .abs()
+        .max(telem.slip_pct[1].abs())
+        .max(front_scrub);
     let rear_slip = telem.slip_pct[2].abs().max(telem.slip_pct[3].abs());
     let dom = front_slip.max(rear_slip);
     if dom > thr {

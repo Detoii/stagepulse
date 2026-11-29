@@ -79,6 +79,11 @@ pub enum QuickPulseTarget {
     RR,
     LeftSide,
     RightSide,
+    UndersteerLeft,
+    UndersteerRight,
+    UndersteerBoth,
+    OversteerLeft,
+    OversteerRight,
     CurbHitFL,
     CrashLeft,
     CrashRight,
@@ -278,6 +283,11 @@ impl SyntheticBenchSource {
                 self.pulse_target = Some(target);
                 self.pulse_remaining_s = match target {
                     QuickPulseTarget::JumpLanding => 1.4,
+                    QuickPulseTarget::UndersteerLeft
+                    | QuickPulseTarget::UndersteerRight
+                    | QuickPulseTarget::UndersteerBoth
+                    | QuickPulseTarget::OversteerLeft
+                    | QuickPulseTarget::OversteerRight => 1.2,
                     _ => 0.85,
                 };
                 self.state.phase_label = format!("Quick Pulse: {target:?}");
@@ -401,6 +411,7 @@ impl SyntheticBenchSource {
             } else {
                 0.0
             },
+            ..Default::default()
         }
     }
 
@@ -450,6 +461,43 @@ impl SyntheticBenchSource {
                 set_corner(&mut snap, RR, 75.0);
                 snap.throttle = 0.8;
             }
+            QuickPulseTarget::UndersteerLeft => {
+                // Pure front washout biased to Left grip (right-hand turn: FL outside loaded).
+                // Zero longitudinal slip so only the 92-130 Hz front scrub layer fires.
+                snap.front_understeer = 0.88;
+                snap.lateral_g = 1.15;
+                snap.susp_deflection_norm = [0.78, 0.36, 0.68, 0.40];
+            }
+            QuickPulseTarget::UndersteerRight => {
+                // Pure front washout biased to Right grip (left-hand turn: FR outside loaded).
+                snap.front_understeer = 0.88;
+                snap.lateral_g = -1.15;
+                snap.susp_deflection_norm = [0.36, 0.78, 0.40, 0.68];
+            }
+            QuickPulseTarget::UndersteerBoth => {
+                // Symmetric straight-ahead black-ice front plow (FL + FR equal).
+                snap.front_understeer = 0.90;
+                snap.lateral_g = 0.0;
+                snap.susp_deflection_norm = [0.55, 0.55, 0.50, 0.50];
+            }
+            QuickPulseTarget::OversteerLeft => {
+                // Isolated rear-axle slide biased to Left grip (RL outside loaded, FL/FR silent).
+                snap.rear_oversteer = 0.82;
+                snap.lateral_g = 0.95;
+                snap.throttle = 0.65;
+                snap.susp_deflection_norm = [0.66, 0.40, 0.76, 0.36];
+                set_corner(&mut snap, RL, 64.0);
+                set_corner(&mut snap, RR, 42.0);
+            }
+            QuickPulseTarget::OversteerRight => {
+                // Isolated rear-axle slide biased to Right grip (RR outside loaded, FL/FR silent).
+                snap.rear_oversteer = 0.82;
+                snap.lateral_g = -0.95;
+                snap.throttle = 0.65;
+                snap.susp_deflection_norm = [0.40, 0.66, 0.36, 0.76];
+                set_corner(&mut snap, RL, 42.0);
+                set_corner(&mut snap, RR, 64.0);
+            }
             QuickPulseTarget::CurbHitFL => {
                 let fresh = self.pulse_remaining_s > 0.68;
                 snap.susp_deflection_norm[FL] = if fresh { 0.96 } else { 0.56 };
@@ -461,18 +509,21 @@ impl SyntheticBenchSource {
                 snap.ground_speed_kmh = 0.0;
                 snap.susp_deflection_norm = if fresh { [0.98, 0.35, 0.95, 0.35] } else { [0.5; 4] };
                 snap.impact_intensity = if fresh { [1.0, 0.30, 1.0, 0.30] } else { [0.0; 4] };
+                snap.chassis_crash = if fresh { [1.0, 0.30] } else { [0.0; 2] };
             }
             QuickPulseTarget::CrashRight => {
                 let fresh = self.pulse_remaining_s > 0.72;
                 snap.ground_speed_kmh = 0.0;
                 snap.susp_deflection_norm = if fresh { [0.35, 0.98, 0.35, 0.95] } else { [0.5; 4] };
                 snap.impact_intensity = if fresh { [0.30, 1.0, 0.30, 1.0] } else { [0.0; 4] };
+                snap.chassis_crash = if fresh { [0.30, 1.0] } else { [0.0; 2] };
             }
             QuickPulseTarget::CrashHeadOn => {
                 let fresh = self.pulse_remaining_s > 0.72;
                 snap.ground_speed_kmh = 0.0;
                 snap.susp_deflection_norm = if fresh { [1.0, 1.0, 0.75, 0.75] } else { [0.5; 4] };
                 snap.impact_intensity = if fresh { [1.0, 1.0, 0.75, 0.75] } else { [0.0; 4] };
+                snap.chassis_crash = if fresh { [1.0, 1.0] } else { [0.0; 2] };
             }
             QuickPulseTarget::JumpLanding => {
                 // First 0.85 s airborne (weightless), then landing impact!
@@ -529,6 +580,8 @@ impl SyntheticBenchSource {
                 snap.surface_roughness = [0.75; 4];
                 snap.throttle = 0.92;
                 snap.rpm_norm = 0.88;
+                snap.rear_oversteer = 0.72;
+                snap.lateral_g = -0.85;
                 apply(
                     &mut snap,
                     [14.0, 22.0, 64.0, 78.0],

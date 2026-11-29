@@ -1,9 +1,9 @@
 use egui::{Pos2, RawInput, Rect, Shape, vec2};
 use haptics_dsp::HapticConfig;
 use platform_io::{ActiveBackend, AudioHealth, ControllerConfig, ControllerStatus};
-use sim_telemetry::{BenchState, GameId, ReplayUiState};
+use sim_telemetry::{BenchState, GameId, RbrFfbSource, ReplayUiState};
 use telemetry_ui::{
-    HudConfig, HudLayout, HudSnapshot, MainTab, PALETTE, UiRuntimeView, apply_theme,
+    HudConfig, HudLayout, HudSnapshot, MainTab, MonitorOption, PALETTE, UiRuntimeView, apply_theme,
     draw_main_panel,
 };
 
@@ -18,6 +18,10 @@ fn tab_cards_fit_at_minimum_and_default_size() {
         ..Default::default()
     };
     let audio = AudioHealth::default();
+    let monitors = [MonitorOption {
+        name: "DP-1".into(),
+        label: "DP-1 (2560×1440 @ 280 Hz · GBT MO27Q28GR)".into(),
+    }];
     let mut failures = Vec::new();
 
     for size in [vec2(880.0, 620.0), vec2(1080.0, 740.0)] {
@@ -31,6 +35,7 @@ fn tab_cards_fit_at_minimum_and_default_size() {
             apply_theme(&ctx);
             let mut hud = HudConfig {
                 layout: HudLayout::TuningExpanded,
+                target_monitor: "DP-1".into(),
                 ..Default::default()
             };
             let mut haptics = HapticConfig::default();
@@ -56,8 +61,11 @@ fn tab_cards_fit_at_minimum_and_default_size() {
                 udp_relay_csv: &mut String::new(),
                 recording_active: true,
                 auto_record_live: &mut true,
+                rbr_ffb_source: RbrFfbSource::PluginUdp(6777),
                 has_unsaved_changes: true,
                 overlay_backend_label: "Native Wayland wlr-layer-shell (Layer::Overlay Click-Through)",
+                hud_monitors: &monitors,
+                hud_active_monitor: "DP-1",
             };
             let output = ctx.run_ui(
                 RawInput {

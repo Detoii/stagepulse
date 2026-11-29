@@ -273,8 +273,10 @@ pub fn compute_triggers(
         }
 
         TriggerPhilosophy::FrontCornerSpatial => {
-            let corner_vib = |slip: f32, airborne: bool| -> TriggerEffect {
-                let a = slip.abs();
+            let us_w = telem.front_understeer_corner_weights();
+            let us_base = telem.front_understeer.clamp(0.0, 1.0) * 78.0;
+            let corner_vib = |slip: f32, understeer_pct: f32, airborne: bool| -> TriggerEffect {
+                let a = slip.abs().max(understeer_pct);
                 if airborne || a <= thr {
                     return TriggerEffect::Off;
                 }
@@ -286,8 +288,8 @@ pub fn compute_triggers(
                 }
             };
             (
-                corner_vib(fl, telem.wheel_airborne[0]),
-                corner_vib(fr, telem.wheel_airborne[1]),
+                corner_vib(fl, us_base * us_w[0], telem.wheel_airborne[0]),
+                corner_vib(fr, us_base * us_w[1], telem.wheel_airborne[1]),
             )
         }
 
@@ -448,5 +450,36 @@ mod tests {
         let (l2, r2) = compute_triggers(&snap, &cfg);
         assert!(matches!(l2, TriggerEffect::Vibration { .. }));
         assert_eq!(r2, TriggerEffect::Off, "rear slip must stay in palms, not R2");
+    }
+
+    #[test]
+    fn front_understeer_does_not_false_trigger_purist_but_drives_spatial_front_triggers() {
+        let snap = TelemetrySnapshot {
+            active: true,
+            paused: false,
+            ground_speed_kmh: 70.0,
+            slip_pct: [0.0; 4],
+            front_understeer: 0.80,
+            lateral_g: 0.9,
+            ..Default::default()
+        };
+        let (purist_l2, purist_r2) = compute_triggers(&snap, &TriggerConfig::default());
+        assert!(
+            matches!(purist_l2, TriggerEffect::SlopeFeedback { .. }),
+            "coasting front understeer must not false-trigger L2 brake lockup"
+        );
+        assert_eq!(
+            purist_r2,
+            TriggerEffect::Off,
+            "coasting front understeer must not false-trigger R2 wheelspin"
+        );
+
+        let spatial_cfg = TriggerConfig {
+            philosophy: TriggerPhilosophy::FrontCornerSpatial,
+            ..Default::default()
+        };
+        let (sp_l2, sp_r2) = compute_triggers(&snap, &spatial_cfg);
+        assert!(matches!(sp_l2, TriggerEffect::Vibration { .. }));
+        assert!(matches!(sp_r2, TriggerEffect::Vibration { .. }));
     }
 }

@@ -12,7 +12,7 @@ use platform_io::{
 };
 use sim_telemetry::{
     BENCH_PATTERNS, BenchControl, BenchScenario, BenchState, GameId, QuickPulseTarget,
-    ReplayControl, ReplayUiState, SlipPolarity, SurfaceType,
+    RbrFfbSource, ReplayControl, ReplayUiState, SlipPolarity, SurfaceType,
 };
 use std::path::PathBuf;
 
@@ -72,6 +72,7 @@ pub struct UiRuntimeView<'a> {
     pub udp_relay_csv: &'a mut String,
     pub recording_active: bool,
     pub auto_record_live: &'a mut bool,
+    pub rbr_ffb_source: RbrFfbSource,
     pub has_unsaved_changes: bool,
     pub overlay_backend_label: &'a str,
     pub hud_monitors: &'a [MonitorOption],
@@ -126,6 +127,16 @@ pub fn draw_main_panel(
 
                     if view.recording_active {
                         ui.status_pill("REC", PALETTE.danger);
+                    }
+
+                    // RBR Plugin / FFB Bridge status pill (shown when active)
+                    if view.rbr_ffb_source.is_active() {
+                        let col = match view.rbr_ffb_source {
+                            RbrFfbSource::PluginUdp(_) => PALETTE.ok,
+                            RbrFfbSource::ProcessMemory(_) => PALETTE.accent,
+                            RbrFfbSource::Disconnected => PALETTE.text_muted,
+                        };
+                        ui.status_pill(&view.rbr_ffb_source.short_label(), col);
                     }
 
                     // Battery pill
@@ -690,6 +701,43 @@ fn draw_bench_tab(
             });
 
             ui.space_group();
+            ui.subsection_title("Isolated Lateral Pulses (1.2 s · Understeer / Oversteer)");
+            ui.horizontal_wrapped(|ui| {
+                for (lbl, tgt, tip) in [
+                    (
+                        "Left Understeer",
+                        QuickPulseTarget::UndersteerLeft,
+                        "Pure front washout (92–130 Hz dry scrub) biased to Left grip (FL outside loaded, right turn)",
+                    ),
+                    (
+                        "Right Understeer",
+                        QuickPulseTarget::UndersteerRight,
+                        "Pure front washout (92–130 Hz dry scrub) biased to Right grip (FR outside loaded, left turn)",
+                    ),
+                    (
+                        "Ice Understeer",
+                        QuickPulseTarget::UndersteerBoth,
+                        "Symmetric front washout across both grips (straight-ahead black-ice plow)",
+                    ),
+                    (
+                        "Left Oversteer",
+                        QuickPulseTarget::OversteerLeft,
+                        "Isolated rear-axle slide (50–70 Hz deep band) biased to Left grip (RL loaded, front silent)",
+                    ),
+                    (
+                        "Right Oversteer",
+                        QuickPulseTarget::OversteerRight,
+                        "Isolated rear-axle slide (50–70 Hz deep band) biased to Right grip (RR loaded, front silent)",
+                    ),
+                ] {
+                    if ui.button(lbl).on_hover_text(tip).clicked() {
+                        actions.push(AppAction::SelectGameSource(GameId::SyntheticBench));
+                        actions.push(AppAction::Bench(BenchControl::QuickPulse(tgt)));
+                    }
+                }
+            });
+
+            ui.space_group();
             ui.subsection_title("Instant Impact & Crash Pulses (Heavy Thump)");
             ui.horizontal_wrapped(|ui| {
                 for (lbl, tgt) in [
@@ -1005,6 +1053,10 @@ fn draw_diagnostics_tab(
             {
                 actions.push(AppAction::SetAutoRecord(*view.auto_record_live));
             }
+            ui.muted_label(&format!(
+                "FFB / Wheel-Omega Bridge: {} (drop StagePulsePlugin.dll in RBR/Plugins/ for zero-latency omega + raw FFB on :6777)",
+                view.rbr_ffb_source.short_label()
+            ));
         });
 
         if !view.controller.diagnostics.is_empty() {

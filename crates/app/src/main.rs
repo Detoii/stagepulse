@@ -200,6 +200,7 @@ impl eframe::App for StagePulseApp {
                 udp_relay_csv: &mut self.cfg.udp_relay_csv,
                 recording_active: snap.recording_active,
                 auto_record_live: &mut self.cfg.auto_record_live,
+                rbr_ffb_source: snap.rbr_ffb_source,
                 has_unsaved_changes,
                 overlay_backend_label: overlay_label,
                 #[cfg(target_os = "linux")]
@@ -561,6 +562,7 @@ fn run_hil_replay(simrec_path: &str, start_s: f64, dur_s: f64, out_csv: &str) {
 
         let telem = player.step(dt);
         meters.latch_impacts(telem.impact_intensity);
+        meters.latch_chassis_crash(telem.chassis_crash);
         dsp_telem_tx.write(telem);
         dsp_cfg_tx.write(cfg.haptics);
 

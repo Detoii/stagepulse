@@ -5,7 +5,7 @@ use sim_telemetry::{SurfaceType, TelemetrySnapshot};
 use std::f32::consts::TAU;
 
 pub const DEFAULT_SAMPLE_RATE: f32 = 48_000.0;
-const CEILING_SCALE: f32 = 0.94;
+const CEILING_SCALE: f32 = 0.95;
 const SURFACE_MAX_AMP: f32 = 0.18;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -116,6 +116,19 @@ impl Default for CornerState {
 pub struct DualSenseHapticSynth {
     sample_rate: f32,
     corners: [CornerState; 4],
+    // Dedicated phase-coherent dual-grip chassis collision layer (`[left, right]`):
+    // single shared oscillator phase so head-on rock/wall hits slam both VCMs strictly in-phase
+    // and never cancel out between FL/RL or Left/Right grips.
+    crash_env: [f32; 2],
+    crash_crunch_env: [f32; 2],
+    crash_phase: f32,
+    crash_sub_phase: f32,
+    crash_freq: f32,
+    crash_end_freq: f32,
+    crash_decay_tau: f32,
+    crash_crunch_tau: f32,
+    crash_bp: [BiquadBandpass; 2],
+    prev_crash: [f32; 2],
     rng_state: u32,
     sweep_phase: f32,
     smooth_duck: f32,
@@ -129,9 +142,23 @@ impl Default for DualSenseHapticSynth {
 
 impl DualSenseHapticSynth {
     pub fn new(sample_rate: f32) -> Self {
+        let sr = sample_rate.max(8_000.0);
+        let mut crash_bp = [BiquadBandpass::default(), BiquadBandpass::default()];
+        crash_bp[0].configure(95.0, 1.0, sr);
+        crash_bp[1].configure(95.0, 1.0, sr);
         Self {
-            sample_rate: sample_rate.max(8_000.0),
+            sample_rate: sr,
             corners: Default::default(),
+            crash_env: [0.0; 2],
+            crash_crunch_env: [0.0; 2],
+            crash_phase: 0.0,
+            crash_sub_phase: 0.0,
+            crash_freq: 66.0,
+            crash_end_freq: 40.0,
+            crash_decay_tau: 0.24,
+            crash_crunch_tau: 0.16,
+            crash_bp,
+            prev_crash: [0.0; 2],
             rng_state: 0x5A7E_9B13,
             sweep_phase: 0.0,
             smooth_duck: 1.0,
@@ -235,12 +262,83 @@ impl DualSenseHapticSynth {
         let mut max_slip_norm = 0.0f32;
 
         let spd_global = (telem.ground_speed_kmh / cfg.speed_ref_kmh.max(1.0)).clamp(0.0, 1.0);
+        let front_us_weights = telem.front_understeer_corner_weights();
+        let front_us_base = telem.front_understeer.clamp(0.0, 1.0);
+
+        // Snapshot active per-corner impact phase/env before updating so same-side FL<->RL and
+        // FR<->RR retriggers always phase-lock constructively instead of canceling at 180 deg!
+        let prev_imp_env = [
+            self.corners[0].imp_env,
+            self.corners[1].imp_env,
+            self.corners[2].imp_env,
+            self.corners[3].imp_env,
+        ];
+        let prev_imp_phase = [
+            self.corners[0].imp_phase,
+            self.corners[1].imp_phase,
+            self.corners[2].imp_phase,
+            self.corners[3].imp_phase,
+        ];
+        let prev_imp_sub = [
+            self.corners[0].imp_sub_phase,
+            self.corners[1].imp_sub_phase,
+            self.corners[2].imp_sub_phase,
+            self.corners[3].imp_sub_phase,
+        ];
+
+        // Dedicated coherent dual-grip chassis collision trigger (never gated by airborne/speed!)
+        let max_crash_in = telem.chassis_crash[0]
+            .max(telem.chassis_crash[1])
+            .clamp(0.0, 1.0);
+        if engine_active {
+            let both_quiet = self.crash_env[0] < 0.15 && self.crash_env[1] < 0.15;
+            let mut any_triggered = false;
+            for s in 0..2 {
+                let cr = telem.chassis_crash[s].clamp(0.0, 1.0);
+                let cr_rising = (cr - self.prev_crash[s]).max(0.0);
+                self.prev_crash[s] = cr;
+                let retrigger = cr >= 0.45 && self.crash_env[s] < cr * 0.72;
+                if (cr > 0.10 && cr_rising > 0.03) || retrigger {
+                    let gain_floor = cfg.suspension_gain.clamp(0.85, 1.25);
+                    let slam = ((0.75 + 1.65 * cr.powf(0.70)) * gain_floor).min(2.60);
+                    if slam > self.crash_env[s] {
+                        self.crash_env[s] = slam;
+                        any_triggered = true;
+                    }
+                    let crunch = ((0.45 + 0.85 * cr) * gain_floor).min(1.40);
+                    if crunch > self.crash_crunch_env[s] {
+                        self.crash_crunch_env[s] = crunch;
+                    }
+                }
+            }
+            if any_triggered {
+                if both_quiet {
+                    self.crash_phase = 0.0;
+                    self.crash_sub_phase = 0.0;
+                }
+                self.crash_freq = 64.0;
+                self.crash_end_freq = 44.0;
+                self.crash_decay_tau = 0.160 + 0.220 * max_crash_in;
+                self.crash_crunch_tau = 0.100 + 0.150 * max_crash_in;
+            }
+        } else {
+            self.prev_crash = [0.0; 2];
+        }
 
         for i in 0..4 {
             let is_front = i < 2;
             let is_right = (i % 2) == 1;
             let slip = telem.slip_pct[i];
             let abs_slip = slip.abs();
+            // Front lateral understeer scrub maps cleanly into the crisp 92-130 Hz front band,
+            // biased slightly toward the loaded outside front wheel (`front_us_weights`).
+            let front_scrub_pct = if is_front {
+                front_us_base * front_us_weights[i] * 78.0
+            } else {
+                0.0
+            };
+            let eff_abs_slip = abs_slip.max(front_scrub_pct);
+            let is_front_understeer = is_front && front_scrub_pct > abs_slip;
 
             let spd_norm =
                 (telem.wheel_speed_kmh[i].abs() / cfg.speed_ref_kmh.max(1.0)).clamp(0.0, 1.0);
@@ -252,8 +350,8 @@ impl DualSenseHapticSynth {
             let detune = if is_right { cfg.right_detune_hz } else { 0.0 };
             target_freq[i] = f_lo + (f_hi - f_lo) * spd_norm + detune;
 
-            if slip_active && abs_slip > cfg.slip_threshold_pct {
-                let norm = ((abs_slip - cfg.slip_threshold_pct)
+            if slip_active && eff_abs_slip > cfg.slip_threshold_pct {
+                let norm = ((eff_abs_slip - cfg.slip_threshold_pct)
                     / (100.0 - cfg.slip_threshold_pct).max(1.0))
                 .clamp(0.0, 1.0);
                 if norm > max_slip_norm {
@@ -274,10 +372,20 @@ impl DualSenseHapticSynth {
                 let lockup = slip < -cfg.slip_threshold_pct;
                 target_am_hz[i] = if lockup {
                     12.0 + 10.0 * spd_norm
+                } else if is_front_understeer {
+                    // Distinct higher-rate dry-scrub flutter so front washout reads clearly
+                    // in the 92-130 Hz front band without feeling like rear rumble.
+                    16.0 + 6.0 * spd_norm
                 } else {
                     13.0
                 };
-                target_am_depth[i] = if lockup { 0.55 } else { 0.35 };
+                target_am_depth[i] = if lockup {
+                    0.55
+                } else if is_front_understeer {
+                    0.46
+                } else {
+                    0.35
+                };
                 sub_mix[i] = 0.0;
             } else {
                 target_am_hz[i] = 0.0;
@@ -298,35 +406,50 @@ impl DualSenseHapticSynth {
             c.prev_impact = imp;
 
             if engine_active && cfg.suspension_gain > 0.01 {
+                let partner = i ^ 2; // FL <-> RL, FR <-> RR on the same DualSense grip
                 // Retrigger cleanly on consecutive 40ms washboard ruts / double-taps once prior
                 // transient has decayed below 65% of the incoming impact.
                 let retrigger_rut_or_heavy =
                     (imp >= 0.35 && c.imp_env < imp * 0.65) || (imp >= 0.75 && c.imp_env < 0.50);
                 if touchdown {
-                    let punch = ((0.85 + 0.35 * imp) * cfg.suspension_gain).min(1.28);
+                    let punch = ((0.72 + 0.30 * imp) * cfg.suspension_gain).min(1.02);
                     if punch > c.imp_env {
+                        if c.imp_env <= 0.15 {
+                            if prev_imp_env[partner] > 0.15 {
+                                c.imp_phase = prev_imp_phase[partner];
+                                c.imp_sub_phase = prev_imp_sub[partner];
+                            } else {
+                                c.imp_phase = 0.0;
+                                c.imp_sub_phase = 0.0;
+                            }
+                        }
                         c.imp_env = punch;
-                        c.imp_phase = 0.0;
-                        c.imp_sub_phase = 0.0;
                         // Sweep dead-center through HIL-measured 55-70 Hz DualSense Edge peak
-                        c.imp_freq = 74.0 + if is_right { 2.0 } else { 0.0 };
-                        c.imp_end_freq = 50.0 + if is_right { 2.0 } else { 0.0 };
-                        c.imp_decay_tau = 0.080 + 0.050 * imp;
-                        c.curb_env = c.curb_env.max((0.45 * cfg.suspension_gain).min(0.52));
+                        c.imp_freq = 72.0;
+                        c.imp_end_freq = 48.0;
+                        c.imp_decay_tau = 0.080 + 0.045 * imp;
+                        c.curb_env = c.curb_env.max((0.40 * cfg.suspension_gain).min(0.46));
                         c.curb_phase = 0.0;
                     }
                 } else if (imp > 0.16 && imp_rising > 0.03) || retrigger_rut_or_heavy {
-                    let punch = (imp.powf(0.80) * 1.28 * cfg.suspension_gain).min(1.28);
+                    // Keep routine suspension bumps cleanly below 1.0 so dedicated chassis crashes
+                    // always command unmistakably higher peak + sustained headroom.
+                    let punch = (imp.powf(0.80) * 0.98 * cfg.suspension_gain).min(1.02);
                     if punch > c.imp_env || retrigger_rut_or_heavy {
-                        c.imp_env = punch;
-                        // Reset phase to 0.0 so simultaneous FL+RL (or FR+RR) hits ALWAYS sum
-                        // constructively in phase rather than randomly canceling each other out!
-                        c.imp_phase = 0.0;
-                        c.imp_sub_phase = 0.0;
+                        if c.imp_env <= 0.15 {
+                            if prev_imp_env[partner] > 0.15 {
+                                c.imp_phase = prev_imp_phase[partner];
+                                c.imp_sub_phase = prev_imp_sub[partner];
+                            } else {
+                                c.imp_phase = 0.0;
+                                c.imp_sub_phase = 0.0;
+                            }
+                        }
+                        c.imp_env = punch.max(c.imp_env);
                         if imp >= 0.65 {
-                            c.imp_freq = 74.0 + if is_right { 2.0 } else { 0.0 };
-                            c.imp_end_freq = 50.0 + if is_right { 2.0 } else { 0.0 };
-                            c.imp_decay_tau = 0.095 + 0.040 * ((imp - 0.65) / 0.35);
+                            c.imp_freq = 72.0;
+                            c.imp_end_freq = 48.0;
+                            c.imp_decay_tau = 0.090 + 0.035 * ((imp - 0.65) / 0.35);
                         } else if is_front {
                             c.imp_freq = 72.0 + if is_right { 2.0 } else { 0.0 };
                             c.imp_end_freq = 54.0 + if is_right { 2.0 } else { 0.0 };
@@ -339,7 +462,7 @@ impl DualSenseHapticSynth {
                     }
                     // Discrete 14 ms tactile knock at 120 Hz (6.5 ms rise-time Edge plateau!)
                     if imp >= 0.24 {
-                        let knock = (imp * 0.62 * cfg.suspension_gain).min(0.58);
+                        let knock = (imp * 0.56 * cfg.suspension_gain).min(0.52);
                         if knock > c.curb_env || retrigger_rut_or_heavy {
                             c.curb_env = knock;
                             c.curb_phase = 0.0;
@@ -385,18 +508,24 @@ impl DualSenseHapticSynth {
 
         let target_duck = 1.0 - cfg.surface_duck_amount.clamp(0.0, 0.95) * max_slip_norm;
 
+        let crash_body_decay = (-1.0 / (self.crash_decay_tau.max(0.08) * sr)).exp();
+        let crash_crunch_decay = (-1.0 / (self.crash_crunch_tau.max(0.05) * sr)).exp();
+        let alpha_crash_pitch = 1.0 - (-1.0 / (0.055 * sr)).exp();
+
         for frame in out_4ch.chunks_exact_mut(4) {
             self.smooth_duck += alpha_duck * (target_duck - self.smooth_duck);
             let left_imp_env = self.corners[0]
                 .imp_env
                 .max(self.corners[2].imp_env)
                 .max(self.corners[0].curb_env)
-                .max(self.corners[2].curb_env);
+                .max(self.corners[2].curb_env)
+                .max(self.crash_env[0]);
             let right_imp_env = self.corners[1]
                 .imp_env
                 .max(self.corners[3].imp_env)
                 .max(self.corners[1].curb_env)
-                .max(self.corners[3].curb_env);
+                .max(self.corners[3].curb_env)
+                .max(self.crash_env[1]);
             let mut corner_out = [0.0f32; 4];
 
             for i in 0..4 {
@@ -484,9 +613,45 @@ impl DualSenseHapticSynth {
                 corner_out[i] = slip_sig + imp_sig + surf_sig;
             }
 
-            // Sum left wheels (FL+RL -> ch2), right wheels (FR+RR -> ch3) with soft tanh ceiling
-            let left_grip = ((corner_out[0] + corner_out[2]) * cfg.master_gain).tanh() * CEILING_SCALE;
-            let right_grip = ((corner_out[1] + corner_out[3]) * cfg.master_gain).tanh() * CEILING_SCALE;
+            // Dedicated coherent dual-grip chassis collision synthesizer:
+            // Both grips share `crash_phase` so head-on rock/wall/tree impacts slam strictly
+            // in-phase with deep 66->40 Hz body + textured 95 Hz broadband crunch.
+            let mut crash_sig = [0.0f32; 2];
+            if self.crash_env[0] > 1e-4
+                || self.crash_env[1] > 1e-4
+                || self.crash_crunch_env[0] > 1e-4
+                || self.crash_crunch_env[1] > 1e-4
+            {
+                self.crash_freq += alpha_crash_pitch * (self.crash_end_freq - self.crash_freq);
+                self.crash_phase = (self.crash_phase + TAU * self.crash_freq / sr) % TAU;
+                self.crash_sub_phase = (2.0 * self.crash_phase) % TAU;
+                let body = 0.86 * self.crash_phase.sin() + 0.14 * self.crash_sub_phase.sin();
+                for s in 0..2 {
+                    let mut sig = 0.0f32;
+                    if self.crash_env[s] > 1e-4 {
+                        sig += body * self.crash_env[s];
+                        self.crash_env[s] *= crash_body_decay;
+                    }
+                    if self.crash_crunch_env[s] > 1e-4 {
+                        let n = self.next_noise();
+                        let crunch = self.crash_bp[s].process(n) * 2.2;
+                        sig += crunch * self.crash_crunch_env[s];
+                        self.crash_crunch_env[s] *= crash_crunch_decay;
+                    }
+                    crash_sig[s] = sig;
+                }
+            }
+
+            // Duck routine wheel impacts on any side currently ringing from a chassis crash so
+            // delayed wheel struts never fight or phase-cancel the coherent body slam.
+            let crash_wheel_duck_l = 1.0 - 0.80 * (self.crash_env[0] / 0.65).clamp(0.0, 1.0);
+            let crash_wheel_duck_r = 1.0 - 0.80 * (self.crash_env[1] / 0.65).clamp(0.0, 1.0);
+
+            // Sum left wheels (FL+RL -> ch2), right wheels (FR+RR -> ch3) + coherent crash bus
+            let left_raw = (corner_out[0] + corner_out[2]) * crash_wheel_duck_l + crash_sig[0];
+            let right_raw = (corner_out[1] + corner_out[3]) * crash_wheel_duck_r + crash_sig[1];
+            let left_grip = (left_raw * cfg.master_gain).tanh() * CEILING_SCALE;
+            let right_grip = (right_raw * cfg.master_gain).tanh() * CEILING_SCALE;
 
             frame[0] = 0.0;
             frame[1] = 0.0;
@@ -626,6 +791,190 @@ mod tests {
             "expected launch wheelspin at 0 km/h under throttle, got L={} R={}",
             meters.left_peak,
             meters.right_peak
+        );
+    }
+
+    #[test]
+    fn front_understeer_fires_vcm_and_biases_toward_loaded_outside_wheel() {
+        let mut synth = DualSenseHapticSynth::default();
+        let mut snap = active_snap();
+        snap.surface = [SurfaceType::Tarmac; 4];
+        snap.slip_pct = [0.0; 4]; // Pure lateral washout with zero longitudinal slip!
+        snap.front_understeer = 0.85;
+        snap.lateral_g = 1.1; // Right turn -> FL (left grip) is loaded outside wheel
+        let mut cfg = HapticConfig::default();
+        cfg.surface_gain = 0.0;
+        cfg.suspension_gain = 0.0;
+
+        let mut buf = vec![0.0f32; 4 * 2400];
+        let meters = synth.process(&mut buf, &snap, &cfg);
+        assert!(
+            meters.left_peak > 0.25 && meters.right_peak > 0.15,
+            "expected front understeer scrub on both grips, got L={} R={}",
+            meters.left_peak,
+            meters.right_peak
+        );
+        assert!(
+            meters.left_peak > meters.right_peak * 1.15,
+            "right-turn understeer should bias stronger to loaded outside FL grip (L={} vs R={})",
+            meters.left_peak,
+            meters.right_peak
+        );
+    }
+
+    #[test]
+    fn head_on_multi_tick_crash_stays_in_phase_and_beats_routine_gravel_bump() {
+        let mut cfg = HapticConfig::default();
+        cfg.master_gain = 0.90;
+        cfg.suspension_gain = 0.75;
+
+        // 1. Measure sustained RMS energy of a routine 0.55 gravel bump over 160 ms
+        let mut synth_bump = DualSenseHapticSynth::default();
+        let mut snap_bump = active_snap();
+        snap_bump.impact_intensity = [0.55, 0.55, 0.45, 0.45];
+        let mut buf = vec![0.0f32; 4 * 256]; // 5.33 ms PipeWire quantum
+        let mut bump_energy = 0.0f64;
+        for q in 0..30 {
+            if q > 0 {
+                snap_bump.impact_intensity = [0.0; 4];
+            }
+            synth_bump.process(&mut buf, &snap_bump, &cfg);
+            for f in buf.chunks_exact(4) {
+                bump_energy += (f[2] as f64).powi(2);
+            }
+        }
+
+        // 2. Simulate staggered multi-tick 2,293G head-on rock crash (0 ms, +5 ms, +11 ms, +25 ms FL strut)
+        let mut synth_crash = DualSenseHapticSynth::default();
+        let mut snap_crash = active_snap();
+        let mut crash_energy = 0.0f64;
+        let mut dot_lr = 0.0f64;
+        let mut norm_l = 0.0f64;
+        let mut norm_r = 0.0f64;
+        let mut q_peaks = Vec::new();
+        for q in 0..30 {
+            snap_crash.impact_intensity = match q {
+                0 => [1.0, 1.0, 1.0, 1.0],
+                1 => [0.95, 0.95, 0.85, 0.85], // +5.3 ms secondary crush
+                2 => [0.90, 0.90, 0.80, 0.80], // +10.7 ms tertiary bounce
+                5 => [0.95, 0.25, 0.30, 0.20], // +26.7 ms staggered FL strut hit (used to cancel FL+RL!)
+                _ => [0.0; 4],
+            };
+            snap_crash.chassis_crash = match q {
+                0 => [1.0, 1.0],
+                1 => [0.85, 0.85],
+                2 => [0.70, 0.70],
+                _ => [0.0; 2],
+            };
+            let m = synth_crash.process(&mut buf, &snap_crash, &cfg);
+            q_peaks.push((m.left_peak, m.right_peak));
+            for f in buf.chunks_exact(4) {
+                let l = f[2] as f64;
+                let r = f[3] as f64;
+                crash_energy += l * l;
+                dot_lr += l * r;
+                norm_l += l * l;
+                norm_r += r * r;
+            }
+        }
+        // Check every rolling 16 ms window (3 quanta >= 1 full 50 Hz half-cycle) across first 100 ms
+        let min_16ms_peak = (0..=16)
+            .map(|i| {
+                let lp = q_peaks[i..i + 3]
+                    .iter()
+                    .map(|p| p.0)
+                    .fold(0.0f32, f32::max);
+                let rp = q_peaks[i..i + 3]
+                    .iter()
+                    .map(|p| p.1)
+                    .fold(0.0f32, f32::max);
+                lp.min(rp)
+            })
+            .fold(1.0f32, f32::min);
+        let corr_lr = dot_lr / (norm_l.sqrt() * norm_r.sqrt()).max(1e-9);
+        assert!(
+            min_16ms_peak > 0.75,
+            "head-on crash must stay strong across first 100 ms (no phase collapse), min_16ms_peak={min_16ms_peak:.3}"
+        );
+        assert!(
+            corr_lr > 0.75,
+            "head-on crash L/R grips must stay coherent in-phase, corr={corr_lr:.3}"
+        );
+        assert!(
+            crash_energy > bump_energy * 2.5,
+            "head-on crash energy ({crash_energy:.1}) should dramatically exceed routine gravel bump ({bump_energy:.1})"
+        );
+    }
+
+    #[test]
+    fn replays_stage517_rock_crash_with_sustained_coherent_slam_if_present() {
+        use sim_telemetry::{NgpTelemetryState, SimRecReader};
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../recordings/rbr_stage517_car6_1795901597.simrec");
+        if !p.exists() {
+            return;
+        }
+        let frames = SimRecReader::open(&p).unwrap().read_all().unwrap();
+        let mut st = NgpTelemetryState::default();
+        let mut synth = DualSenseHapticSynth::default();
+        let mut cfg = HapticConfig::default();
+        cfg.master_gain = 0.90;
+        cfg.suspension_gain = 0.75;
+        let mut buf = vec![0.0f32; 4 * 256]; // 5.33 ms PipeWire quantum
+
+        let mut next_audio_ms = 38_700.0f64;
+        let mut lat_imp = [0.0f32; 4];
+        let mut lat_crash = [0.0f32; 2];
+        let mut crash_window_peaks = Vec::new();
+        for f in &frames {
+            if f.timestamp_ms < 38_000 {
+                continue;
+            }
+            if f.timestamp_ms > 39_200 {
+                break;
+            }
+            let Some(mut snap) = st.update(&f.payload) else {
+                continue;
+            };
+            for i in 0..4 {
+                lat_imp[i] = lat_imp[i].max(snap.impact_intensity[i]);
+            }
+            for s in 0..2 {
+                lat_crash[s] = lat_crash[s].max(snap.chassis_crash[s]);
+            }
+            while (f.timestamp_ms as f64) >= next_audio_ms {
+                snap.impact_intensity = lat_imp;
+                snap.chassis_crash = lat_crash;
+                lat_imp = [0.0; 4];
+                lat_crash = [0.0; 2];
+                let m = synth.process(&mut buf, &snap, &cfg);
+                if (38_933.0..=39_080.0).contains(&next_audio_ms) {
+                    crash_window_peaks.push((next_audio_ms, m.left_peak, m.right_peak));
+                }
+                next_audio_ms += 5.3333;
+            }
+        }
+        assert!(!crash_window_peaks.is_empty());
+        let max_l = crash_window_peaks.iter().map(|x| x.1).fold(0.0f32, f32::max);
+        let max_r = crash_window_peaks.iter().map(|x| x.2).fold(0.0f32, f32::max);
+        let first_100: Vec<_> = crash_window_peaks
+            .iter()
+            .filter(|x| x.0 >= 38_938.0 && x.0 <= 39_040.0)
+            .collect();
+        let min_16ms_l = first_100
+            .windows(3)
+            .map(|w| w.iter().map(|x| x.1).fold(0.0f32, f32::max))
+            .fold(1.0f32, f32::min);
+        println!(
+            "[STAGE517 ROCK CRASH] peak L={max_l:.3} R={max_r:.3}, min_16ms_L(38938..39040ms)={min_16ms_l:.3}"
+        );
+        assert!(
+            max_l > 0.88 && max_r > 0.88,
+            "expected full-scale slam, got L={max_l} R={max_r}"
+        );
+        assert!(
+            min_16ms_l > 0.72,
+            "rock crash must stay sustained >0.72 across +100 ms (old bug collapsed to 0.270!), got {min_16ms_l:.3}"
         );
     }
 }

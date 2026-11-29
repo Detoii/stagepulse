@@ -338,6 +338,7 @@ fn draw_tire_pod(
     origin: Pos2,
     label: &str,
     slip: f32,
+    understeer_scrub: f32,
     susp: f32,
     impact: f32,
     airborne: bool,
@@ -378,17 +379,34 @@ fn draw_tire_pod(
     }
 
     let pal = slip_palette(slip);
+    let us_active = !airborne && understeer_scrub > 0.20;
     let border_col = if pal.flash {
         with_alpha(Color32::from_rgb(248, 113, 113), 0.55 + 0.45 * pulse_on)
+    } else if us_active {
+        with_alpha(
+            Color32::from_rgb(251, 146, 60),
+            (0.45 + 0.55 * understeer_scrub).clamp(0.0, 1.0),
+        )
     } else {
         Color32::from_rgba_unmultiplied(255, 255, 255, 40)
     };
-    let border_w = if pal.flash { 1.6 } else { 1.0 };
+    let border_w = if pal.flash || us_active { 1.6 } else { 1.0 };
+
+    let pod_bg = if us_active && slip.abs() < 12.0 {
+        Color32::from_rgba_unmultiplied(
+            249,
+            115,
+            22,
+            (38.0 + 48.0 * understeer_scrub).clamp(38.0, 86.0) as u8,
+        )
+    } else {
+        pal.bg
+    };
 
     p.rect(
         pod_rect,
         CornerRadius::same((6.0 * s) as u8),
-        pal.bg,
+        pod_bg,
         Stroke::new(border_w, border_col),
         StrokeKind::Inside,
     );
@@ -494,6 +512,43 @@ fn draw_actuator_mirror(p: &egui::Painter, rect: Rect, snap: &HudSnapshot, s: f3
     }
 }
 
+fn draw_balance_pill(p: &egui::Painter, center: Pos2, telem: &TelemetrySnapshot, s: f32) {
+    let (label, bg, bd, fg) = if telem.front_understeer > 0.25 {
+        (
+            "PUSH",
+            Color32::from_rgba_unmultiplied(249, 115, 22, 180),
+            Color32::from_rgb(251, 146, 60),
+            Color32::from_rgb(255, 247, 237),
+        )
+    } else if telem.rear_oversteer > 0.30 {
+        (
+            "SLIDE",
+            Color32::from_rgba_unmultiplied(14, 165, 233, 170),
+            PALETTE.accent,
+            Color32::from_rgb(240, 249, 255),
+        )
+    } else {
+        return;
+    };
+    let w = (label.len() as f32 * 5.2 + 8.0) * s;
+    let h = 13.0 * s;
+    let r = Rect::from_center_size(center, Vec2::new(w, h));
+    p.rect(
+        r,
+        CornerRadius::same((3.5 * s) as u8),
+        bg,
+        Stroke::new(1.0, bd),
+        StrokeKind::Inside,
+    );
+    p.text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::monospace(8.5 * s),
+        fg,
+    );
+}
+
 fn draw_chassis_hud(
     p: &egui::Painter,
     rect: Rect,
@@ -543,6 +598,7 @@ fn draw_chassis_hud(
     let row2_y = grid_top + 52.0 * s;
 
     let t = &snap.telem;
+    let us_w = t.front_understeer_corner_weights();
     let corners = [
         ("FL", Pos2::new(lx, grid_top), 0, true),
         ("FR", Pos2::new(rx, grid_top), 1, false),
@@ -550,11 +606,13 @@ fn draw_chassis_hud(
         ("RR", Pos2::new(rx, row2_y), 3, false),
     ];
     for (lbl, pos, i, is_left) in corners {
+        let us = if i < 2 { t.front_understeer * us_w[i] } else { 0.0 };
         draw_tire_pod(
             p,
             pos,
             lbl,
             t.slip_pct[i],
+            us,
             t.susp_deflection_norm[i],
             t.impact_intensity[i],
             t.wheel_airborne[i],
@@ -564,6 +622,7 @@ fn draw_chassis_hud(
             pulse_on,
         );
     }
+    draw_balance_pill(p, Pos2::new(cx, grid_top + 48.0 * s), t, s);
 
     if cfg.show_actuator_mirror {
         let strip = Rect::from_min_max(
@@ -700,17 +759,20 @@ fn draw_expanded_hud(
     let row2_y = grid_top + 50.0 * s;
 
     let t = &snap.telem;
+    let us_w = t.front_understeer_corner_weights();
     for (lbl, pos, i, is_left) in [
         ("FL", Pos2::new(lx, grid_top), 0, true),
         ("FR", Pos2::new(rx, grid_top), 1, false),
         ("RL", Pos2::new(lx, row2_y), 2, true),
         ("RR", Pos2::new(rx, row2_y), 3, false),
     ] {
+        let us = if i < 2 { t.front_understeer * us_w[i] } else { 0.0 };
         draw_tire_pod(
             p,
             pos,
             lbl,
             t.slip_pct[i],
+            us,
             t.susp_deflection_norm[i],
             t.impact_intensity[i],
             t.wheel_airborne[i],
@@ -720,6 +782,12 @@ fn draw_expanded_hud(
             pulse_on,
         );
     }
+    draw_balance_pill(
+        p,
+        Pos2::new(lx + unit_w + 4.0 * s, grid_top + 47.0 * s),
+        t,
+        s,
+    );
 
     // Right column: Wheel delta km/h bars + L2/R2 active mode readouts
     let div_x = rx + unit_w + 10.0 * s;

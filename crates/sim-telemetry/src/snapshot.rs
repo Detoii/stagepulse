@@ -66,6 +66,9 @@ pub struct TelemetrySnapshot {
     pub damper_vel: [f32; 4],
     /// Normalized transient impact intensity (`0.0..=1.0`) for HUD rail flash & DSP impulse trigger.
     pub impact_intensity: [f32; 4],
+    /// Dedicated log-scaled chassis collision severity (`[left, right]` in `0.0..=1.0`) for
+    /// body/rock/tree/wall hits (`total_g > 6 G`), panned strictly by 3D impact direction.
+    pub chassis_crash: [f32; 2],
     /// True when the wheel is at full droop / airborne.
     pub wheel_airborne: [bool; 4],
     /// Per-wheel road surface classification.
@@ -78,6 +81,12 @@ pub struct TelemetrySnapshot {
     pub throttle: f32,
     /// Driver brake input (`0.0..=1.0`).
     pub brake: f32,
+    /// Front-axle lateral understeer / washout intensity (`0.0..=1.0`), `ayaw`-gated against flicks.
+    pub front_understeer: f32,
+    /// Rear-axle lateral oversteer / tail-out slide intensity (`0.0..=1.0`).
+    pub rear_oversteer: f32,
+    /// Signed chassis lateral acceleration in `G` (`+` = right turn / FL outside, `-` = left turn / FR outside).
+    pub lateral_g: f32,
 }
 
 impl Default for TelemetrySnapshot {
@@ -94,12 +103,16 @@ impl Default for TelemetrySnapshot {
             susp_deflection_norm: [0.5; 4],
             damper_vel: [0.0; 4],
             impact_intensity: [0.0; 4],
+            chassis_crash: [0.0; 2],
             wheel_airborne: [false; 4],
             surface: [SurfaceType::Tarmac; 4],
             surface_roughness: [0.0; 4],
             rpm_norm: 0.0,
             throttle: 0.0,
             brake: 0.0,
+            front_understeer: 0.0,
+            rear_oversteer: 0.0,
+            lateral_g: 0.0,
         }
     }
 }
@@ -149,5 +162,28 @@ impl TelemetrySnapshot {
 
     pub fn is_all_airborne(&self) -> bool {
         self.wheel_airborne.iter().all(|&a| a)
+    }
+
+    /// Returns `[FL, FR]` load-biased weights (`0.0..=1.0`) for front understeer scrub:
+    /// the loaded outside front wheel stays at `1.0` while the unloaded inside wheel tapers
+    /// gently down to `0.62` (symmetric `[1.0, 1.0]` on straight/ice washout; `0.0` if airborne).
+    pub fn front_understeer_corner_weights(&self) -> [f32; 2] {
+        let lat_bias = (self.lateral_g / 1.1).clamp(-1.0, 1.0);
+        // `lateral_g > 0` = right turn -> FL is outside loaded wheel, FR is inside wheel
+        let fl = if self.wheel_airborne[FL] {
+            0.0
+        } else if lat_bias < 0.0 {
+            (1.0 + 0.38 * lat_bias).clamp(0.62, 1.0)
+        } else {
+            1.0
+        };
+        let fr = if self.wheel_airborne[FR] {
+            0.0
+        } else if lat_bias > 0.0 {
+            (1.0 - 0.38 * lat_bias).clamp(0.62, 1.0)
+        } else {
+            1.0
+        };
+        [fl, fr]
     }
 }

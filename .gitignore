@@ -2,6 +2,9 @@
 /target/
 **/*.rs.bk
 
+# Compiled RBR plugin binaries (built via plugins/rbr-stagepulse/build.sh)
+plugins/*/dist/
+
 # Local Windows handoff scratch, binaries, and extracted reference assets
 Linux handoff/
 
@@ -9,6 +12,7 @@ Linux handoff/
 recordings/
 *.simrec
 *.imu.csv
+*.ffb.csv
 *.rbrrec
 *.log
 *.bak

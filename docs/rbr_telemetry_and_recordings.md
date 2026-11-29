@@ -100,6 +100,9 @@ Default port: **UDP `6776`**, nominal rate **720.5 Hz** (`1` physics step per da
 
 ## 3. Verified NGP Physics Quirks & Gotchas
 
+> [!NOTE]
+> For RBR/NGP Force Feedback internals (`car + 0xAEC`, NGP `1 - 0.975^x` DirectInput scaling), verified `control.steering` / `velocities.yaw` / `accelerations.yaw` lateral sign conventions, and front-understeer vs. rear-oversteer benchmarks, see [docs/rbr_ffb_and_lateral_dynamics.md](rbr_ffb_and_lateral_dynamics.md).
+
 Every item below was discovered and verified directly against real 720.5 Hz RSF stage recordings:
 
 1. **`car.index` is useless for car identification in RSF:** RSF always slots the chosen custom car into `car.index == 6`. Identify vehicle class/drivetrain from physics signals instead (see §5).

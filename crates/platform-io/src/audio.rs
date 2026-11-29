@@ -51,6 +51,9 @@ pub struct AudioMetersAtomic {
     /// Monotonic non-negative f32 bits (`0.0..=1.0`) latched by telemetry and drained by audio DSP
     /// so brief 1-tick rut/curb/crash spikes can NEVER decay away between audio callbacks.
     impact_latch: [AtomicU32; 4],
+    /// Dedicated `[left, right]` chassis collision severity latch (`0.0..=1.0`) so 1-tick
+    /// 100+ km/h rock/tree/wall hits always trigger the coherent dual-grip crash synth.
+    crash_latch: [AtomicU32; 2],
 }
 
 impl AudioMetersAtomic {
@@ -77,10 +80,27 @@ impl AudioMetersAtomic {
         }
     }
 
+    pub fn latch_chassis_crash(&self, crash: [f32; 2]) {
+        for i in 0..2 {
+            let bits = crash[i].clamp(0.0, 1.0).to_bits();
+            if bits > 0 {
+                self.crash_latch[i].fetch_max(bits, Ordering::AcqRel);
+            }
+        }
+    }
+
     pub fn take_latched_impacts(&self) -> [f32; 4] {
         let mut out = [0.0f32; 4];
         for i in 0..4 {
             out[i] = f32::from_bits(self.impact_latch[i].swap(0, Ordering::AcqRel));
+        }
+        out
+    }
+
+    pub fn take_latched_chassis_crash(&self) -> [f32; 2] {
+        let mut out = [0.0f32; 2];
+        for i in 0..2 {
+            out[i] = f32::from_bits(self.crash_latch[i].swap(0, Ordering::AcqRel));
         }
         out
     }
@@ -614,6 +634,10 @@ mod backend {
                     for i in 0..4 {
                         telem.impact_intensity[i] = telem.impact_intensity[i].max(latched_imp[i]);
                     }
+                    let latched_crash = ud.meters.take_latched_chassis_crash();
+                    for i in 0..2 {
+                        telem.chassis_crash[i] = telem.chassis_crash[i].max(latched_crash[i]);
+                    }
                     let cfg = *ud.cfg_rx.read();
                     let m = ud.synth.process(&mut ud.scratch[..samples], &telem, &cfg);
                     ud.meters
@@ -809,6 +833,10 @@ mod backend {
                         for i in 0..4 {
                             telem.impact_intensity[i] = telem.impact_intensity[i].max(latched[i]);
                         }
+                        let latched_crash = meters.take_latched_chassis_crash();
+                        for i in 0..2 {
+                            telem.chassis_crash[i] = telem.chassis_crash[i].max(latched_crash[i]);
+                        }
                         let cfg = *cfg_rx.read();
                         let m = synth.process(data, &telem, &cfg);
                         meters.store(m.left_peak, m.right_peak, m.surface_duck_factor);
@@ -829,6 +857,10 @@ mod backend {
                         let latched = meters.take_latched_impacts();
                         for i in 0..4 {
                             telem.impact_intensity[i] = telem.impact_intensity[i].max(latched[i]);
+                        }
+                        let latched_crash = meters.take_latched_chassis_crash();
+                        for i in 0..2 {
+                            telem.chassis_crash[i] = telem.chassis_crash[i].max(latched_crash[i]);
                         }
                         let cfg = *cfg_rx.read();
                         let m = synth.process(slice, &telem, &cfg);

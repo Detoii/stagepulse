@@ -3,6 +3,7 @@
 //! Format: 8-byte magic `b"STGPULSE"`, `u32 LE` version (1), followed by frames:
 //! `[timestamp_ms: u64 LE][payload_len: u32 LE][raw_bytes...]`.
 
+use crate::games::rbr_mem::{RbrMemSample, load_ffb_csv};
 use crate::games::rbr_ngp::NgpTelemetryState;
 use crate::snapshot::{GameId, SurfaceType, TelemetrySnapshot};
 use std::fs::File;
@@ -118,6 +119,8 @@ pub enum ReplayControl {
 /// [`NgpTelemetryState`] so offline haptics/trigger tuning is 100% identical to live driving.
 pub struct SimRecPlayer {
     frames: Vec<SimRecFrame>,
+    ffb_rows: Vec<(u32, RbrMemSample)>,
+    ffb_cursor: usize,
     cursor: usize,
     parser: NgpTelemetryState,
     last_snap: TelemetrySnapshot,
@@ -128,6 +131,8 @@ impl Default for SimRecPlayer {
     fn default() -> Self {
         Self {
             frames: Vec::new(),
+            ffb_rows: Vec::new(),
+            ffb_cursor: 0,
             cursor: 0,
             parser: NgpTelemetryState::default(),
             last_snap: TelemetrySnapshot {
@@ -147,10 +152,30 @@ impl SimRecPlayer {
         self.parser.surface_override = surface;
     }
 
+    fn ffb_sample_for_steps(&mut self, steps: u32) -> Option<RbrMemSample> {
+        if self.ffb_rows.is_empty() {
+            return None;
+        }
+        while self.ffb_cursor + 1 < self.ffb_rows.len()
+            && self.ffb_rows[self.ffb_cursor + 1].0 <= steps
+        {
+            self.ffb_cursor += 1;
+        }
+        let (row_steps, sample) = self.ffb_rows[self.ffb_cursor];
+        if steps.abs_diff(row_steps) <= 60 {
+            Some(sample)
+        } else {
+            None
+        }
+    }
+
     pub fn apply_control(&mut self, ctrl: ReplayControl) -> Result<(), RecorderError> {
         match ctrl {
             ReplayControl::Load(path) => {
                 let frames = SimRecReader::open(&path)?.read_all()?;
+                let ffb_path = path.with_extension("ffb.csv");
+                self.ffb_rows = load_ffb_csv(&ffb_path).unwrap_or_default();
+                self.ffb_cursor = 0;
                 let duration_s = frames
                     .last()
                     .map(|f| f.timestamp_ms as f64 / 1000.0)
@@ -206,14 +231,23 @@ impl SimRecPlayer {
             .partition_point(|f| f.timestamp_ms < target_ms)
             .min(self.frames.len().saturating_sub(1));
         self.cursor = idx;
+        self.ffb_cursor = 0;
         self.state.position_s = self.frames[idx].timestamp_ms as f64 / 1000.0;
         let surf = self.parser.surface_override;
         self.parser = NgpTelemetryState::default();
         self.parser.surface_override = surf;
         // Prime estimator with up to 40 preceding frames (~55 ms) so wheel speeds are immediately warm
         let warm_start = idx.saturating_sub(40);
-        for f in &self.frames[warm_start..=idx] {
-            if let Some(mut s) = self.parser.update(&f.payload) {
+        for i in warm_start..=idx {
+            let mem = self.frames[i]
+                .payload
+                .get(..4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .and_then(|steps| self.ffb_sample_for_steps(steps));
+            if let Some(mut s) = self
+                .parser
+                .update_with_mem(&self.frames[i].payload, mem.as_ref())
+            {
                 s.game_id = GameId::ReplayFile;
                 self.last_snap = s;
             }
@@ -245,11 +279,23 @@ impl SimRecPlayer {
 
         let target_ms = (self.state.position_s * 1000.0) as u64;
         let mut step_peak_impact = [0.0f32; 4];
+        let mut step_peak_crash = [0.0f32; 2];
         while self.cursor < self.frames.len() && self.frames[self.cursor].timestamp_ms <= target_ms
         {
-            if let Some(mut s) = self.parser.update(&self.frames[self.cursor].payload) {
+            let mem = self.frames[self.cursor]
+                .payload
+                .get(..4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .and_then(|steps| self.ffb_sample_for_steps(steps));
+            if let Some(mut s) = self
+                .parser
+                .update_with_mem(&self.frames[self.cursor].payload, mem.as_ref())
+            {
                 for i in 0..4 {
                     step_peak_impact[i] = step_peak_impact[i].max(s.impact_intensity[i]);
+                }
+                for side in 0..2 {
+                    step_peak_crash[side] = step_peak_crash[side].max(s.chassis_crash[side]);
                 }
                 s.game_id = GameId::ReplayFile;
                 self.last_snap = s;
@@ -259,6 +305,10 @@ impl SimRecPlayer {
         for i in 0..4 {
             self.last_snap.impact_intensity[i] =
                 self.last_snap.impact_intensity[i].max(step_peak_impact[i]);
+        }
+        for side in 0..2 {
+            self.last_snap.chassis_crash[side] =
+                self.last_snap.chassis_crash[side].max(step_peak_crash[side]);
         }
 
         self.last_snap

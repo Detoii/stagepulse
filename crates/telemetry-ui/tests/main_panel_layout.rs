@@ -1,0 +1,98 @@
+use egui::{Pos2, RawInput, Rect, Shape, vec2};
+use haptics_dsp::HapticConfig;
+use platform_io::{ActiveBackend, AudioHealth, ControllerConfig, ControllerStatus};
+use sim_telemetry::{BenchState, GameId, ReplayUiState};
+use telemetry_ui::{
+    HudConfig, HudLayout, HudSnapshot, MainTab, PALETTE, UiRuntimeView, apply_theme,
+    draw_main_panel,
+};
+
+#[test]
+fn tab_cards_fit_at_minimum_and_default_size() {
+    let hud_snap = HudSnapshot::default();
+    let bench = BenchState::default();
+    let replay = ReplayUiState::default();
+    let controller = ControllerStatus {
+        backend: ActiveBackend::NativeBluetoothFallback,
+        battery_pct: 100,
+        ..Default::default()
+    };
+    let audio = AudioHealth::default();
+    let mut failures = Vec::new();
+
+    for size in [vec2(880.0, 620.0), vec2(1080.0, 740.0)] {
+        for mut tab in [
+            MainTab::LiveTelemetry,
+            MainTab::TactileTuning,
+            MainTab::BenchCalibration,
+            MainTab::OverlayDiagnostics,
+        ] {
+            let ctx = egui::Context::default();
+            apply_theme(&ctx);
+            let mut hud = HudConfig {
+                layout: HudLayout::TuningExpanded,
+                ..Default::default()
+            };
+            let mut haptics = HapticConfig::default();
+            let mut ctrl = ControllerConfig::default();
+            let mut view = UiRuntimeView {
+                hud_snap: &hud_snap,
+                active_source: GameId::RbrNgp,
+                bench_state: &bench,
+                replay_state: &replay,
+                replay_files: &[],
+                controller: &controller,
+                audio_health: &audio,
+                audio_devices: &[],
+                selected_audio_device: &mut String::new(),
+                slip_history: &[],
+                vcm_left_history: &[],
+                vcm_right_history: &[],
+                sweep_active: false,
+                sweep_progress: 0.0,
+                sweep_results: &[],
+                sweep_suggestion: None,
+                udp_port: &mut 6776,
+                udp_relay_csv: &mut String::new(),
+                recording_active: true,
+                auto_record_live: &mut true,
+                has_unsaved_changes: true,
+                overlay_backend_label: "Native Wayland wlr-layer-shell (Layer::Overlay Click-Through)",
+            };
+            let output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(
+                        draw_main_panel(ui, &mut tab, &mut haptics, &mut ctrl, &mut hud, &mut view)
+                            .is_empty()
+                    );
+                },
+            );
+            let cards: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    Shape::Rect(r) if r.fill == PALETTE.bg_card => Some(r.rect),
+                    _ => None,
+                })
+                .collect();
+            assert!(!cards.is_empty(), "{tab:?} at {size:?} produced no cards");
+            for (i, card) in cards.iter().enumerate() {
+                if card.right() > size.x + 0.5 {
+                    failures.push(format!("{tab:?} at {size:?}: {card:?} overflows"));
+                }
+                for neighbor in &cards[i + 1..] {
+                    if card.shrink(0.5).intersects(neighbor.shrink(0.5)) {
+                        failures.push(format!(
+                            "{tab:?} at {size:?}: cards overlap: {card:?}, {neighbor:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

@@ -11,11 +11,59 @@ use config::AppConfig;
 use eframe::egui;
 use runtime::{RuntimeCommand, StagePulseRuntime, parse_relay_csv};
 use std::collections::VecDeque;
-use std::time::Duration;
-use telemetry_ui::{AppAction, MainTab, UiRuntimeView, draw_main_panel};
+use std::time::{Duration, Instant};
+use telemetry_ui::{AppAction, MainTab, PALETTE, UiRuntimeView, draw_main_panel};
 use tracing::info;
 
 const HISTORY_LEN: usize = 240;
+const TOAST_LIFETIME: Duration = Duration::from_secs(3);
+const TOAST_FADE: Duration = Duration::from_millis(400);
+
+/// Short-lived floating status message (e.g. "Saved config.toml").
+struct StatusToast {
+    text: String,
+    is_error: bool,
+    expires_at: Instant,
+}
+
+impl StatusToast {
+    fn new(text: String, is_error: bool) -> Self {
+        Self {
+            text,
+            is_error,
+            expires_at: Instant::now() + TOAST_LIFETIME,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_toast_schedules_fade_then_expires() {
+        let ctx = egui::Context::default();
+        let mut toast = Some(StatusToast::new("Saved config.toml".into(), false));
+        let expires_at = toast.as_ref().unwrap().expires_at;
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+            assert_eq!(draw_status_toast(&ctx, &mut toast, expires_at - TOAST_LIFETIME),
+                Some(TOAST_LIFETIME - TOAST_FADE));
+        });
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+            assert_eq!(draw_status_toast(&ctx, &mut toast, expires_at - Duration::from_millis(200)),
+                Some(Duration::from_millis(16)));
+        });
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+            assert_eq!(draw_status_toast(&ctx, &mut toast, expires_at - Duration::from_millis(1)),
+                Some(Duration::from_millis(1)));
+        });
+        assert!(toast.is_some());
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+            assert_eq!(draw_status_toast(&ctx, &mut toast, expires_at), None);
+        });
+        assert!(toast.is_none());
+    }
+}
 
 struct StagePulseApp {
     cfg: AppConfig,
@@ -29,12 +77,12 @@ struct StagePulseApp {
     last_sent_haptics: haptics_dsp::HapticConfig,
     last_sent_ctrl: platform_io::ControllerConfig,
     saved_cfg_toml: String,
-    status_toast: Option<String>,
+    status_toast: Option<StatusToast>,
 }
 
 impl StagePulseApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        apply_dark_motorsport_theme(&cc.egui_ctx);
+        telemetry_ui::theme::apply_theme(&cc.egui_ctx);
         let cfg = AppConfig::load();
         let saved_cfg_toml = toml::to_string(&cfg).unwrap_or_default();
         let mut runtime = StagePulseRuntime::spawn(&cfg);
@@ -229,10 +277,12 @@ impl eframe::App for StagePulseApp {
                     Ok(p) => {
                         info!("Saved config to {}", p.display());
                         self.saved_cfg_toml = toml::to_string(&self.cfg).unwrap_or_default();
-                        self.status_toast = Some(format!("Saved {}", p.display()));
+                        self.status_toast =
+                            Some(StatusToast::new(format!("Saved {}", p.display()), false));
                     }
                     Err(e) => {
-                        self.status_toast = Some(format!("Save failed: {e}"));
+                        self.status_toast =
+                            Some(StatusToast::new(format!("Save failed: {e}"), true));
                     }
                 },
                 AppAction::ApplyUdpSettings { port, relay_csv } => {
@@ -257,11 +307,7 @@ impl eframe::App for StagePulseApp {
             }
         }
 
-        if let Some(toast) = &self.status_toast {
-            egui::Panel::bottom("toast_bar").show(ui, |ui| {
-                ui.label(egui::RichText::new(toast).small().weak());
-            });
-        }
+        let toast_repaint = draw_status_toast(&ctx, &mut self.status_toast, Instant::now());
 
         // Update Wayland wlr-layer-shell overlay OR show Windows/X11 secondary viewport
         #[cfg(target_os = "linux")]
@@ -274,11 +320,13 @@ impl eframe::App for StagePulseApp {
         }
 
         // Adaptive repaint discipline: 60 Hz while focused or viewport HUD active, 3 Hz in background
+        // (a visible toast keeps repainting so it fades out and clears on time).
         let focused = ctx.input(|i| i.focused);
         if focused || (self.cfg.hud.enabled && !self.uses_wayland_layer_overlay()) {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else {
-            ctx.request_repaint_after(Duration::from_millis(330));
+            let idle = Duration::from_millis(330);
+            ctx.request_repaint_after(toast_repaint.map_or(idle, |d| d.min(idle)));
         }
     }
 
@@ -297,37 +345,44 @@ fn push_ring(ring: &mut VecDeque<[f64; 2]>, pt: [f64; 2]) {
     ring.push_back(pt);
 }
 
-fn apply_dark_motorsport_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = egui::Color32::from_rgb(11, 14, 20);
-    visuals.window_fill = egui::Color32::from_rgb(15, 20, 29);
-    visuals.extreme_bg_color = egui::Color32::from_rgb(9, 12, 18);
-    visuals.selection.bg_fill = egui::Color32::from_rgb(14, 116, 144);
-    ctx.set_visuals(visuals);
+fn draw_status_toast(
+    ctx: &egui::Context,
+    status_toast: &mut Option<StatusToast>,
+    now: Instant,
+) -> Option<Duration> {
+    let toast = status_toast.as_ref()?;
+    let remaining = toast.expires_at.saturating_duration_since(now);
+    if remaining.is_zero() {
+        *status_toast = None;
+        return None;
+    }
 
-    ctx.style_mut_of(egui::Theme::Dark, |style| {
-        use egui::{FontFamily, FontId, TextStyle};
-        style.text_styles.insert(
-            TextStyle::Heading,
-            FontId::new(18.5, FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            TextStyle::Body,
-            FontId::new(14.5, FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            TextStyle::Button,
-            FontId::new(14.0, FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            TextStyle::Small,
-            FontId::new(12.5, FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            TextStyle::Monospace,
-            FontId::new(13.5, FontFamily::Monospace),
-        );
-    });
+    let color = if toast.is_error {
+        PALETTE.danger_text
+    } else {
+        PALETTE.text_primary
+    };
+    let opacity = (remaining.as_secs_f32() / TOAST_FADE.as_secs_f32()).min(1.0);
+    egui::Area::new(egui::Id::unique("stagepulse_toast"))
+        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -14.0))
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.set_opacity(opacity);
+            egui::Frame::NONE
+                .fill(PALETTE.bg_elevated)
+                .stroke(egui::Stroke::new(1.0, PALETTE.border_strong))
+                .corner_radius(12)
+                .inner_margin(egui::Margin::symmetric(12, 6))
+                .show(ui, |ui| ui.label(egui::RichText::new(&toast.text).color(color)));
+        });
+
+    Some(if remaining > TOAST_FADE {
+        remaining - TOAST_FADE
+    } else {
+        remaining.min(Duration::from_millis(16))
+    })
 }
 
 fn run_self_check() {

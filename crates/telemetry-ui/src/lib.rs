@@ -3,6 +3,10 @@
 
 pub mod hud;
 pub mod main_panel;
+pub mod theme;
+pub mod widgets;
 
 pub use hud::{HudAnchor, HudConfig, HudLayout, HudSnapshot, draw_hud, hud_logical_size};
 pub use main_panel::{AppAction, MainTab, UiRuntimeView, draw_main_panel};
+pub use theme::{METRICS, PALETTE, apply_theme};
+pub use widgets::{ButtonVariant, CalloutKind, UiExt};

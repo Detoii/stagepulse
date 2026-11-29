@@ -1,6 +1,7 @@
 //! Verbatim `egui` implementation of the approved StagePulse Grip & Chassis HUD overlay
 //! (`docs/hud_mockup.html`). Zero dependency on `eframe`, `winit`, or Wayland.
 
+use crate::theme::PALETTE;
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use serde::{Deserialize, Serialize};
 use sim_telemetry::TelemetrySnapshot;
@@ -446,8 +447,8 @@ fn draw_actuator_mirror(p: &egui::Painter, rect: Rect, snap: &HudSnapshot, s: f3
 
     let items = [
         ("L2", snap.l2_intensity, Color32::from_rgb(248, 113, 113)),
-        ("L-VCM", snap.left_vcm, Color32::from_rgb(56, 189, 248)),
-        ("R-VCM", snap.right_vcm, Color32::from_rgb(129, 140, 248)),
+        ("L-VCM", snap.left_vcm, PALETTE.accent),
+        ("R-VCM", snap.right_vcm, PALETTE.accent_secondary),
         ("R2", snap.r2_intensity, Color32::from_rgb(74, 222, 128)),
     ];
     let gap = 6.0 * s;

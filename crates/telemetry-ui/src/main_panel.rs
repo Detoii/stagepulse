@@ -1087,6 +1087,12 @@ fn draw_diagnostics_tab(
                 &mut ctrl_cfg.dsx_mod_haptics_fallback,
                 "Use DSX Type=10 Haptics when 4-ch USB audio is unavailable (BT)",
             );
+            #[cfg(target_os = "windows")]
+            ui.muted_label(&format!(
+                "DSX Mod Pipe (DSX.Mod.v1): {}",
+                if view.controller.dsx_socket_detected { "Yes" } else { "No" }
+            ));
+            #[cfg(not(target_os = "windows"))]
             ui.muted_label(&format!(
                 "DSX Linux Socket: {} · DSX Proxy Active: {}",
                 if view.controller.dsx_socket_detected { "Yes" } else { "No" },

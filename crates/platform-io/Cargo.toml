@@ -20,6 +20,10 @@ hidapi = { workspace = true, features = ["linux-static-hidraw"] }
 pipewire = { version = "0.10", features = ["v0_3_49"] }
 libspa-sys = "0.10"
 
-[target.'cfg(not(target_os = "linux"))'.dependencies]
+[target.'cfg(target_os = "windows")'.dependencies]
+cpal = { workspace = true }
+hidapi = { workspace = true, features = ["windows-native"] }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "windows")))'.dependencies]
 cpal = { workspace = true }
 hidapi = { workspace = true }

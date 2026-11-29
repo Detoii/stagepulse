@@ -90,6 +90,7 @@ impl TrayController {
             })));
         }
 
+        #[cfg_attr(target_os = "windows", allow(unused_mut))]
         let mut controller = Self {
             cmd_rx,
             menu_ids,

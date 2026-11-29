@@ -34,6 +34,23 @@ pub fn detect_dsx_linux_socket() -> Option<PathBuf> {
     }
 }
 
+/// Returns `true` when the DSX Windows Named Pipe (`\\.\pipe\DSX.Mod.v1`) exists.
+pub fn detect_dsx_windows_pipe() -> bool {
+    #[cfg(windows)]
+    {
+        win_pipe::pipe_exists(r"\\.\pipe\DSX.Mod.v1")
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Returns `true` when the OS-native `DSX.Mod.v1` endpoint (Unix socket or Windows Named Pipe) is present.
+pub fn detect_dsx_endpoint_available() -> bool {
+    detect_dsx_linux_socket().is_some() || detect_dsx_windows_pipe()
+}
+
 /// Returns true if the DSX Linux proxy driver (`/run/dsx-proxy/active`) is currently hiding raw HID nodes.
 pub fn detect_dsx_proxy_active() -> bool {
     #[cfg(unix)]
@@ -78,7 +95,7 @@ enum Transport {
 
 #[cfg(windows)]
 enum Transport {
-    Pipe(std::fs::File),
+    Pipe(win_pipe::WindowsPipe),
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -160,11 +177,10 @@ impl DsxV3Client {
 
     #[cfg(windows)]
     pub fn connect_windows_pipe(pipe_path: &str) -> Result<Self, DsxError> {
-        use std::fs::OpenOptions;
-        let file = OpenOptions::new().read(true).write(true).open(pipe_path)?;
+        let pipe = win_pipe::WindowsPipe::open(pipe_path, Duration::from_millis(800))?;
         let now = Instant::now();
         Ok(Self {
-            transport: Transport::Pipe(file),
+            transport: Transport::Pipe(pipe),
             mod_id: DEFAULT_MOD_ID.to_string(),
             app_id: None,
             last_packet_sent: now,
@@ -229,6 +245,232 @@ impl DsxV3Client {
         controller_index: i32,
     ) -> Result<ServerResponse, DsxError> {
         self.send_instructions(vec![build_reset(controller_index)])
+    }
+}
+
+#[cfg(windows)]
+mod win_pipe {
+    use core::ffi::c_void;
+    use std::ffi::OsStr;
+    use std::io::{self, Read, Write};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use std::time::Duration;
+
+    type Handle = *mut c_void;
+    type Bool = i32;
+    type Dword = u32;
+
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+    const GENERIC_READ: Dword = 0x8000_0000;
+    const GENERIC_WRITE: Dword = 0x4000_0000;
+    const OPEN_EXISTING: Dword = 3;
+    const FILE_FLAG_OVERLAPPED: Dword = 0x4000_0000;
+    const WAIT_OBJECT_0: Dword = 0;
+    const ERROR_SEM_TIMEOUT: Dword = 121;
+    const ERROR_IO_PENDING: Dword = 997;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: Dword,
+        offset_high: Dword,
+        h_event: Handle,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: Dword,
+            dw_share_mode: Dword,
+            lp_security_attributes: *const c_void,
+            dw_creation_disposition: Dword,
+            dw_flags_and_attributes: Dword,
+            h_template_file: Handle,
+        ) -> Handle;
+        fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: Dword) -> Bool;
+        fn CreateEventW(
+            lp_event_attributes: *const c_void,
+            b_manual_reset: Bool,
+            b_initial_state: Bool,
+            lp_name: *const u16,
+        ) -> Handle;
+        fn ResetEvent(h_event: Handle) -> Bool;
+        fn ReadFile(
+            h_file: Handle,
+            lp_buffer: *mut c_void,
+            n_number_of_bytes_to_read: Dword,
+            lp_number_of_bytes_read: *mut Dword,
+            lp_overlapped: *mut Overlapped,
+        ) -> Bool;
+        fn WriteFile(
+            h_file: Handle,
+            lp_buffer: *const c_void,
+            n_number_of_bytes_to_write: Dword,
+            lp_number_of_bytes_written: *mut Dword,
+            lp_overlapped: *mut Overlapped,
+        ) -> Bool;
+        fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: Dword) -> Dword;
+        fn GetOverlappedResult(
+            h_file: Handle,
+            lp_overlapped: *const Overlapped,
+            lp_number_of_bytes_transferred: *mut Dword,
+            b_wait: Bool,
+        ) -> Bool;
+        fn CancelIoEx(h_file: Handle, lp_overlapped: *const Overlapped) -> Bool;
+        fn CloseHandle(h_object: Handle) -> Bool;
+        fn GetLastError() -> Dword;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    pub fn pipe_exists(pipe_path: &str) -> bool {
+        let wide = to_wide(pipe_path);
+        let ok = unsafe { WaitNamedPipeW(wide.as_ptr(), 0) };
+        if ok != 0 {
+            return true;
+        }
+        unsafe { GetLastError() == ERROR_SEM_TIMEOUT }
+    }
+
+    pub struct WindowsPipe {
+        handle: Handle,
+        event: Handle,
+        timeout_ms: Dword,
+    }
+
+    unsafe impl Send for WindowsPipe {}
+
+    impl WindowsPipe {
+        pub fn open(pipe_path: &str, timeout: Duration) -> io::Result<Self> {
+            let wide = to_wide(pipe_path);
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    null_mut(),
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let event = unsafe { CreateEventW(null(), 1, 0, null()) };
+            if event.is_null() {
+                let err = io::Error::last_os_error();
+                unsafe { CloseHandle(handle) };
+                return Err(err);
+            }
+            Ok(Self {
+                handle,
+                event,
+                timeout_ms: timeout.as_millis().clamp(1, u32::MAX as u128) as Dword,
+            })
+        }
+
+        fn finish_overlapped(&self, ok: Bool, ov: &Overlapped) -> io::Result<usize> {
+            let mut done: Dword = 0;
+            if ok != 0 {
+                if unsafe { GetOverlappedResult(self.handle, ov, &raw mut done, 0) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                return Ok(done as usize);
+            }
+            let err = unsafe { GetLastError() };
+            if err != ERROR_IO_PENDING {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+            let wait = unsafe { WaitForSingleObject(self.event, self.timeout_ms) };
+            if wait == WAIT_OBJECT_0 {
+                if unsafe { GetOverlappedResult(self.handle, ov, &raw mut done, 0) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                return Ok(done as usize);
+            }
+            // Cancel and drain before returning so the kernel never touches stack `ov` or `buf`.
+            unsafe {
+                CancelIoEx(self.handle, ov);
+                GetOverlappedResult(self.handle, ov, &raw mut done, 1);
+            }
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Windows DSX named pipe I/O timed out",
+            ))
+        }
+    }
+
+    impl Drop for WindowsPipe {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.event);
+                CloseHandle(self.handle);
+            }
+        }
+    }
+
+    impl Read for WindowsPipe {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            unsafe { ResetEvent(self.event) };
+            let mut ov = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: self.event,
+            };
+            let len = buf.len().min(u32::MAX as usize) as Dword;
+            let ok = unsafe {
+                ReadFile(
+                    self.handle,
+                    buf.as_mut_ptr().cast(),
+                    len,
+                    null_mut(),
+                    &raw mut ov,
+                )
+            };
+            self.finish_overlapped(ok, &ov)
+        }
+    }
+
+    impl Write for WindowsPipe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            unsafe { ResetEvent(self.event) };
+            let mut ov = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: self.event,
+            };
+            let len = buf.len().min(u32::MAX as usize) as Dword;
+            let ok = unsafe {
+                WriteFile(
+                    self.handle,
+                    buf.as_ptr().cast(),
+                    len,
+                    null_mut(),
+                    &raw mut ov,
+                )
+            };
+            self.finish_overlapped(ok, &ov)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 }
 

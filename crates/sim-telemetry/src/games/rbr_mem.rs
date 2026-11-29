@@ -130,32 +130,55 @@ fn sanitize_f32(v: f32) -> f32 {
 /// Fixed 32-bit virtual address of `CCar* dword_8EF660` in `RichardBurnsRally_SSE.exe` (non-ASLR,
 /// base `0x00400000`, verified against both `RichardBurnsRally_SSE.exe` and `NGP.dll`).
 pub const RBR_CAR_PTR_VA: usize = 0x008E_F660;
+#[cfg(target_os = "linux")]
 const RBR_PHYS_MGR_PTR_VA: usize = 0x0165_9B70;
+#[cfg(target_os = "linux")]
 const OFF_PHYS_MAT_TABLE: usize = 0x0024;
+#[cfg(target_os = "linux")]
 const OFF_MAT_TABLE_BASE: usize = 0x0018;
+#[cfg(target_os = "linux")]
 const MAT_ENTRY_STRIDE: usize = 352;
+#[cfg(target_os = "linux")]
 const OFF_MAT_ACTIVE_FLAG: usize = 356;
+#[cfg(target_os = "linux")]
 const OFF_MAT_DATA_BASE: usize = 12;
+#[cfg(target_os = "linux")]
 const OFF_MAT_SURFACE_TYPE: usize = 0x0148;
 
+#[cfg(target_os = "linux")]
 const OFF_CAR_CFG_PTR: usize = 0x0034;
+#[cfg(target_os = "linux")]
 const OFF_CAR_WHEEL_PTRS: usize = 0x0470; // 4 x u32 [LF, RF, LB, RB]
+#[cfg(target_os = "linux")]
 const OFF_CAR_FFB_TORQUE_NM: usize = 0x0AEC; // speed-smoothed raw steering column torque (Nm)
+#[cfg(target_os = "linux")]
 const OFF_CFG_FFB_SENS: usize = 0x44A0; // ForceFeedbackSensitivity
 
+#[cfg(target_os = "linux")]
 const OFF_WHEEL_TIRE_PTR: usize = 0x0AA0; // 2720
+#[cfg(target_os = "linux")]
 const OFF_WHEEL_MAT1_ID: usize = 0x0C04; // 3076: ground contact material 1 ID
+#[cfg(target_os = "linux")]
 const OFF_WHEEL_OMEGA: usize = 0x0EA0; // 3744: continuous angular velocity (rad/s)
+#[cfg(target_os = "linux")]
 const OFF_WHEEL_IN_CONTACT: usize = 0x0EBC; // 3772: wheel ground contact flag (0/1)
 
+#[cfg(target_os = "linux")]
 const OFF_TIRE_CONTACT_OUT_PTR: usize = 0x0014; // 20: contact output struct*
+#[cfg(target_os = "linux")]
 const OFF_TIRE_GRIP: usize = 0x01E8; // 488: friction-scaled load/grip
+#[cfg(target_os = "linux")]
 const OFF_TIRE_FCOMB: usize = 0x0388; // 904: combined tire contact magnitude
+#[cfg(target_os = "linux")]
 const OFF_TIRE_TLONG: usize = 0x03C8; // 968: longitudinal tire torque
+#[cfg(target_os = "linux")]
 const OFF_TIRE_MU: usize = 0x04BC; // 1212: effective surface friction mu
 
+#[cfg(target_os = "linux")]
 const OFF_CONTACT_OUT_FLAG: usize = 0x000C; // 12: tire contact active flag (0/1)
+#[cfg(target_os = "linux")]
 const OFF_CONTACT_OUT_FX: usize = 0x0040; // 64: longitudinal contact output
+#[cfg(target_os = "linux")]
 const OFF_CONTACT_OUT_FY: usize = 0x0044; // 68: lateral contact output
 
 /// Per-wheel persistent physics state read from RBR memory (`[FL, FR, RL, RR]`).

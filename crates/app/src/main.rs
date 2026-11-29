@@ -151,6 +151,7 @@ impl HostState {
     fn new() -> Self {
         let cfg = AppConfig::load();
         let saved_cfg_toml = toml::to_string(&cfg).unwrap_or_default();
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut runtime = StagePulseRuntime::spawn(&cfg);
 
         #[cfg(target_os = "linux")]
@@ -692,14 +693,26 @@ fn run_self_check() {
     println!("============================================");
 
     // 1. DSX.Mod.v1 live probe (read-only GetDSXStatus)
+    #[cfg(target_os = "windows")]
     println!(
-        "DSX Linux proxy active : {}",
-        dsx_bridge::detect_dsx_proxy_active()
+        "DSX Windows mod pipe   : {}",
+        if dsx_bridge::detect_dsx_windows_pipe() {
+            "present (\\\\.\\pipe\\DSX.Mod.v1)"
+        } else {
+            "not found"
+        }
     );
-    println!(
-        "DSX Linux mod socket   : {:?}",
-        dsx_bridge::detect_dsx_linux_socket()
-    );
+    #[cfg(not(target_os = "windows"))]
+    {
+        println!(
+            "DSX Linux proxy active : {}",
+            dsx_bridge::detect_dsx_proxy_active()
+        );
+        println!(
+            "DSX Linux mod socket   : {:?}",
+            dsx_bridge::detect_dsx_linux_socket()
+        );
+    }
     match dsx_bridge::DsxV3Client::connect_default().and_then(|mut c| c.get_status()) {
         Ok(resp) => {
             println!(
@@ -779,6 +792,26 @@ fn run_self_check() {
                 );
             }
         }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        println!(
+            "HUD overlay backend    : {}",
+            if cfg!(target_os = "windows") {
+                "Windows Transparent Always-On-Top Viewport (WS_EX_TRANSPARENT)"
+            } else {
+                "eframe Secondary Viewport"
+            }
+        );
+        println!(
+            "RBR game window        : {}",
+            if rbr_window::probe_now() {
+                "detected"
+            } else {
+                "not detected"
+            }
+        );
     }
 }
 
@@ -1048,9 +1081,9 @@ fn wait_while_hidden_wayland(host: &Rc<RefCell<HostState>>) -> bool {
             Ok(TrayCommand::ToggleHud) => {
                 let mut h = host.borrow_mut();
                 h.cfg.hud.enabled = !h.cfg.hud.enabled;
-                let hud_cfg = h.cfg.hud.clone();
                 #[cfg(target_os = "linux")]
                 if h.wl_overlay.available {
+                    let hud_cfg = h.cfg.hud.clone();
                     h.wl_overlay.update_config(hud_cfg);
                 }
                 let tray_enabled = h.cfg.tray.enabled;

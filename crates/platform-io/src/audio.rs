@@ -826,7 +826,7 @@ mod backend {
         let stream = match sample_format {
             SampleFormat::F32 => device
                 .build_output_stream(
-                    &config,
+                    config,
                     move |data: &mut [f32], _| {
                         let mut telem = *telem_rx.read();
                         let latched = meters.take_latched_impacts();
@@ -847,7 +847,7 @@ mod backend {
                 .map_err(|e| AudioError::StreamError(e.to_string()))?,
             SampleFormat::I16 => device
                 .build_output_stream(
-                    &config,
+                    config,
                     move |data: &mut [i16], _| {
                         if scratch.len() < data.len() {
                             scratch.resize(data.len(), 0.0);

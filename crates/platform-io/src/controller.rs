@@ -9,7 +9,7 @@ use crate::trigger_policy::{
 };
 use dsx_bridge::{
     DsxLegacyUdpClient, DsxV3Client, TriggerSide, build_haptics_preset, build_haptics_stop,
-    build_player_led, build_rgb, build_trigger_effect, detect_dsx_linux_socket,
+    build_player_led, build_rgb, build_trigger_effect, detect_dsx_endpoint_available,
     detect_dsx_proxy_active,
 };
 use dualsense_proto::{
@@ -239,7 +239,7 @@ impl ControllerRuntime {
         if self.last_dsx_probe.elapsed() >= Duration::from_secs(2) {
             self.last_dsx_probe = Instant::now();
             self.status.dsx_proxy_detected = detect_dsx_proxy_active();
-            self.status.dsx_socket_detected = detect_dsx_linux_socket().is_some();
+            self.status.dsx_socket_detected = detect_dsx_endpoint_available();
         }
 
         if self.current_pref != ctrl_cfg.preference {

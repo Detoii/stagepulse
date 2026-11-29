@@ -83,6 +83,7 @@ impl Default for UiSharedSnapshot {
 pub struct StagePulseRuntime {
     pub cmd_tx: Sender<RuntimeCommand>,
     pub ui_rx: triple_buffer::Output<UiSharedSnapshot>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub hud_rx: Option<triple_buffer::Output<HudSnapshot>>,
     shutdown_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,

@@ -13,7 +13,10 @@ pub use models::{
     build_haptics_stop, build_player_led, build_reset, build_rgb, build_rumble, build_status,
     build_trigger_effect,
 };
-pub use pipe_client::{DsxV3Client, detect_dsx_linux_socket, detect_dsx_proxy_active};
+pub use pipe_client::{
+    DsxV3Client, detect_dsx_endpoint_available, detect_dsx_linux_socket, detect_dsx_proxy_active,
+    detect_dsx_windows_pipe,
+};
 pub use udp_client::DsxLegacyUdpClient;
 
 use thiserror::Error;

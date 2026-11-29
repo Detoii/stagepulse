@@ -8,6 +8,9 @@ plugins/*/dist/
 # Local Windows handoff scratch, binaries, and extracted reference assets
 Linux handoff/
 
+# Hermes repo note
+/IDEA.md
+
 # Recordings, logs, local runtime artifacts
 recordings/
 *.simrec

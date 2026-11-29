@@ -10,11 +10,37 @@ use platform_io::{
     ActiveBackend, AudioDeviceInfo, AudioHealth, BackendPreference, ControllerConfig,
     ControllerStatus, TriggerPhilosophy,
 };
+use serde::{Deserialize, Serialize};
 use sim_telemetry::{
     BENCH_PATTERNS, BenchControl, BenchScenario, BenchState, GameId, QuickPulseTarget,
     RbrFfbSource, ReplayControl, ReplayUiState, SlipPolarity, SurfaceType,
 };
 use std::path::PathBuf;
+
+/// Persistent system-tray & hide-to-taskbar/tray preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrayConfig {
+    /// Show a StagePulse icon in the OS system tray / notification area.
+    pub enabled: bool,
+    /// Closing the main window hides it to the system tray instead of quitting.
+    pub close_to_tray: bool,
+    /// Minimizing the main window hides it to the system tray (Windows / X11).
+    pub minimize_to_tray: bool,
+    /// Start StagePulse hidden in the system tray on launch.
+    pub start_in_tray: bool,
+}
+
+impl Default for TrayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            close_to_tray: true,
+            minimize_to_tray: true,
+            start_in_tray: false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MainTab {
@@ -48,6 +74,8 @@ pub enum AppAction {
     },
     ToggleRecording,
     SetAutoRecord(bool),
+    HideToTray,
+    QuitApp,
 }
 
 /// Read-only view of runtime telemetry/hardware state passed into `draw_main_panel` each frame.
@@ -79,6 +107,8 @@ pub struct UiRuntimeView<'a> {
     pub hud_active_monitor: &'a str,
     pub hud_rbr_detected: bool,
     pub hud_visible: bool,
+    pub tray_cfg: &'a mut TrayConfig,
+    pub tray_available: bool,
 }
 
 pub fn draw_main_panel(
@@ -193,6 +223,17 @@ pub fn draw_main_panel(
                         .clicked()
                     {
                         actions.push(AppAction::SaveConfig);
+                    }
+                    if view.tray_available
+                        && view.tray_cfg.enabled
+                        && ui
+                            .styled_button("Hide to Tray", ButtonVariant::Ghost)
+                            .on_hover_text(
+                                "Hide window from the taskbar while keeping haptics & HUD active in the system tray",
+                            )
+                            .clicked()
+                    {
+                        actions.push(AppAction::HideToTray);
                     }
                 });
             });
@@ -954,6 +995,55 @@ fn draw_diagnostics_tab(
                 &mut hud_cfg.blink_on_show,
                 "Blink Briefly When HUD Opens",
             );
+        });
+
+        cols[0].space_group();
+        cols[0].card("Window & System Tray", |ui| {
+            let (tray_status, tray_col) = if !view.tray_cfg.enabled {
+                ("System Tray: Disabled", PALETTE.text_muted)
+            } else if view.tray_available {
+                (
+                    "System Tray: Active (click icon to toggle, right-click for menu)",
+                    PALETTE.ok,
+                )
+            } else {
+                (
+                    "System Tray: Unavailable in this desktop session",
+                    PALETTE.warn,
+                )
+            };
+            ui.label(RichText::new(tray_status).small().color(tray_col));
+            ui.space_group();
+            ui.toggle_switch(&mut view.tray_cfg.enabled, "Enable System Tray Icon");
+            ui.toggle_switch(
+                &mut view.tray_cfg.close_to_tray,
+                "Close Button Hides to Tray (Quit via Tray Menu)",
+            );
+            ui.toggle_switch(
+                &mut view.tray_cfg.minimize_to_tray,
+                "Minimize Hides to Tray (Windows / X11)",
+            );
+            ui.toggle_switch(
+                &mut view.tray_cfg.start_in_tray,
+                "Start Hidden in System Tray",
+            );
+            ui.space_group();
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(view.tray_available && view.tray_cfg.enabled, |ui| {
+                    if ui
+                        .styled_button("Hide to Tray", ButtonVariant::Secondary)
+                        .clicked()
+                    {
+                        actions.push(AppAction::HideToTray);
+                    }
+                });
+                if ui
+                    .styled_button("Quit StagePulse", ButtonVariant::Danger)
+                    .clicked()
+                {
+                    actions.push(AppAction::QuitApp);
+                }
+            });
         });
 
         // Right: Backend, 4-Ch Audio Doctor, UDP Relay & Diagnostics

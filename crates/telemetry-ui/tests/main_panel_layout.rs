@@ -3,8 +3,8 @@ use haptics_dsp::HapticConfig;
 use platform_io::{ActiveBackend, AudioHealth, ControllerConfig, ControllerStatus};
 use sim_telemetry::{BenchState, GameId, RbrFfbSource, ReplayUiState};
 use telemetry_ui::{
-    HudConfig, HudLayout, HudSnapshot, MainTab, MonitorOption, PALETTE, UiRuntimeView, apply_theme,
-    draw_main_panel,
+    HudConfig, HudLayout, HudSnapshot, MainTab, MonitorOption, PALETTE, TrayConfig, UiRuntimeView,
+    apply_theme, draw_main_panel,
 };
 
 #[test]
@@ -40,6 +40,7 @@ fn tab_cards_fit_at_minimum_and_default_size() {
             };
             let mut haptics = HapticConfig::default();
             let mut ctrl = ControllerConfig::default();
+            let mut tray_cfg = TrayConfig::default();
             let mut view = UiRuntimeView {
                 hud_snap: &hud_snap,
                 active_source: GameId::RbrNgp,
@@ -68,6 +69,8 @@ fn tab_cards_fit_at_minimum_and_default_size() {
                 hud_active_monitor: "DP-1",
                 hud_rbr_detected: true,
                 hud_visible: true,
+                tray_cfg: &mut tray_cfg,
+                tray_available: true,
             };
             let output = ctx.run_ui(
                 RawInput {

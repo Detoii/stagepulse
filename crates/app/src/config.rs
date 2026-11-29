@@ -6,7 +6,7 @@ use platform_io::ControllerConfig;
 use serde::{Deserialize, Serialize};
 use sim_telemetry::DEFAULT_RBR_PORT;
 use std::path::PathBuf;
-use telemetry_ui::HudConfig;
+use telemetry_ui::{HudConfig, TrayConfig};
 use tracing::warn;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,6 +15,7 @@ pub struct AppConfig {
     pub haptics: HapticConfig,
     pub controller: ControllerConfig,
     pub hud: HudConfig,
+    pub tray: TrayConfig,
     pub preferred_audio_device: String,
     pub rbr_udp_port: u16,
     pub udp_relay_csv: String,
@@ -29,6 +30,7 @@ impl Default for AppConfig {
             haptics: HapticConfig::default(),
             controller: ControllerConfig::default(),
             hud: HudConfig::default(),
+            tray: TrayConfig::default(),
             preferred_audio_device: String::new(),
             rbr_udp_port: DEFAULT_RBR_PORT,
             udp_relay_csv: String::new(),
@@ -82,5 +84,9 @@ layout = "TuningExpanded"
         assert!(cfg.hud.enabled);
         assert!(cfg.hud.hide_when_no_rbr);
         assert!(cfg.hud.blink_on_show);
+        assert!(cfg.tray.enabled);
+        assert!(cfg.tray.close_to_tray);
+        assert!(cfg.tray.minimize_to_tray);
+        assert!(!cfg.tray.start_in_tray);
     }
 }

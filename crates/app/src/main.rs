@@ -7,14 +7,19 @@ mod overlay_viewport;
 mod overlay_wayland;
 mod rbr_window;
 mod runtime;
+mod tray;
 
 use config::AppConfig;
 use eframe::egui;
+use raw_window_handle::{HasDisplayHandle as _, RawDisplayHandle};
 use runtime::{RuntimeCommand, StagePulseRuntime, parse_relay_csv};
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 use telemetry_ui::{AppAction, MainTab, PALETTE, UiRuntimeView, draw_main_panel};
 use tracing::info;
+use tray::{TrayCommand, TrayController};
 
 const HISTORY_LEN: usize = 240;
 const TOAST_LIFETIME: Duration = Duration::from_secs(3);
@@ -66,8 +71,11 @@ mod tests {
     }
 }
 
-struct StagePulseApp {
+/// Persistent state owned outside `eframe::run_native` so the audio DSP, DualSense HID,
+/// Wayland layer-shell HUD, and system tray survive hide-to-tray window close/reopen cycles.
+struct HostState {
     cfg: AppConfig,
+    saved_cfg_toml: String,
     runtime: StagePulseRuntime,
     #[cfg(target_os = "linux")]
     wl_overlay: overlay_wayland::WaylandLayerOverlay,
@@ -78,13 +86,14 @@ struct StagePulseApp {
     vcm_right_history: VecDeque<[f64; 2]>,
     last_sent_haptics: haptics_dsp::HapticConfig,
     last_sent_ctrl: platform_io::ControllerConfig,
-    saved_cfg_toml: String,
-    status_toast: Option<StatusToast>,
+    tray: TrayController,
+    window_visible: bool,
+    quit_requested: bool,
+    is_wayland_runtime: bool,
 }
 
-impl StagePulseApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        telemetry_ui::theme::apply_theme(&cc.egui_ctx);
+impl HostState {
+    fn new() -> Self {
         let cfg = AppConfig::load();
         let saved_cfg_toml = toml::to_string(&cfg).unwrap_or_default();
         let mut runtime = StagePulseRuntime::spawn(&cfg);
@@ -97,9 +106,15 @@ impl StagePulseApp {
 
         let last_sent_haptics = cfg.haptics;
         let last_sent_ctrl = cfg.controller.clone();
+        let tray = TrayController::new(cfg.tray.enabled, true, cfg.hud.enabled);
+
+        let start_hidden = cfg.tray.enabled
+            && cfg.tray.start_in_tray
+            && (tray.is_available() || cfg!(target_os = "windows"));
 
         Self {
             cfg,
+            saved_cfg_toml,
             runtime,
             #[cfg(target_os = "linux")]
             wl_overlay,
@@ -110,8 +125,10 @@ impl StagePulseApp {
             vcm_right_history: VecDeque::with_capacity(HISTORY_LEN),
             last_sent_haptics,
             last_sent_ctrl,
-            saved_cfg_toml,
-            status_toast: None,
+            tray,
+            window_visible: !start_hidden,
+            quit_requested: false,
+            is_wayland_runtime: is_wayland_env(),
         }
     }
 
@@ -143,246 +160,384 @@ impl StagePulseApp {
             false
         }
     }
+
+    fn shutdown(&mut self) {
+        let _ = self.cfg.save();
+        self.tray.shutdown();
+        #[cfg(target_os = "linux")]
+        self.wl_overlay.shutdown();
+        self.runtime.shutdown();
+    }
+}
+
+struct StagePulseApp {
+    host: Rc<RefCell<HostState>>,
+    status_toast: Option<StatusToast>,
+    is_wayland: bool,
+    was_minimized: bool,
+}
+
+impl StagePulseApp {
+    fn new(cc: &eframe::CreationContext<'_>, host: Rc<RefCell<HostState>>) -> Self {
+        telemetry_ui::theme::apply_theme(&cc.egui_ctx);
+        let is_wayland = matches!(
+            cc.display_handle().map(|h| h.as_raw()),
+            Ok(RawDisplayHandle::Wayland(_))
+        );
+        {
+            let mut h = host.borrow_mut();
+            h.is_wayland_runtime = is_wayland;
+            h.tray.set_egui_ctx(Some(cc.egui_ctx.clone()));
+            let tray_enabled = h.cfg.tray.enabled;
+            let visible = h.window_visible;
+            let hud_enabled = h.cfg.hud.enabled;
+            h.tray.sync(tray_enabled, visible, hud_enabled);
+        }
+        Self {
+            host,
+            status_toast: None,
+            is_wayland,
+            was_minimized: false,
+        }
+    }
+
+    fn hide_window(ctx: &egui::Context, host: &mut HostState, is_wayland: bool) {
+        host.window_visible = false;
+        if is_wayland {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+    }
+
+    fn show_window(ctx: &egui::Context, host: &mut HostState, was_minimized: &mut bool) {
+        host.window_visible = true;
+        *was_minimized = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
 }
 
 impl eframe::App for StagePulseApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let snap = self.runtime.ui_rx.read().clone();
+        let is_wayland = self.is_wayland;
+        let mut host_ref = self.host.borrow_mut();
+        let host = &mut *host_ref;
 
-        // Append rolling trace history
-        let t = snap.hud.time_s;
-        let peak_signed_slip = snap
-            .hud
-            .telem
-            .slip_pct
-            .into_iter()
-            .max_by(|a, b| a.abs().total_cmp(&b.abs()))
-            .unwrap_or(0.0) as f64
-            / 100.0;
-        push_ring(&mut self.slip_history, [t, peak_signed_slip]);
-        push_ring(&mut self.vcm_left_history, [t, snap.hud.left_vcm as f64]);
-        push_ring(&mut self.vcm_right_history, [t, snap.hud.right_vcm as f64]);
+        host.tray
+            .sync(host.cfg.tray.enabled, host.window_visible, host.cfg.hud.enabled);
 
-        let slip_vec: Vec<[f64; 2]> = self.slip_history.iter().copied().collect();
-        let lv_vec: Vec<[f64; 2]> = self.vcm_left_history.iter().copied().collect();
-        let rv_vec: Vec<[f64; 2]> = self.vcm_right_history.iter().copied().collect();
-        let overlay_label = self.overlay_backend_label();
-        #[cfg(target_os = "linux")]
-        let overlay_status = if self.wl_overlay.available {
-            self.wl_overlay.status()
-        } else {
-            overlay_wayland::OverlayStatus::default()
-        };
-        #[cfg(not(target_os = "linux"))]
-        let overlay_monitors: Vec<telemetry_ui::MonitorOption> = Vec::new();
-        #[cfg(not(target_os = "linux"))]
-        let overlay_active_monitor = "";
-        let has_unsaved_changes =
-            toml::to_string(&self.cfg).unwrap_or_default() != self.saved_cfg_toml;
-
-        let actions = {
-            let mut view = UiRuntimeView {
-                hud_snap: &snap.hud,
-                active_source: snap.active_source,
-                bench_state: &snap.bench_state,
-                replay_state: &snap.replay_state,
-                replay_files: &snap.replay_files,
-                controller: &snap.controller,
-                audio_health: &snap.audio_health,
-                audio_devices: &snap.audio_devices,
-                selected_audio_device: &mut self.cfg.preferred_audio_device,
-                slip_history: &slip_vec,
-                vcm_left_history: &lv_vec,
-                vcm_right_history: &rv_vec,
-                sweep_active: snap.sweep_active,
-                sweep_progress: snap.sweep_progress,
-                sweep_results: &snap.sweep_results,
-                sweep_suggestion: snap.sweep_suggestion,
-                udp_port: &mut self.cfg.rbr_udp_port,
-                udp_relay_csv: &mut self.cfg.udp_relay_csv,
-                recording_active: snap.recording_active,
-                auto_record_live: &mut self.cfg.auto_record_live,
-                rbr_ffb_source: snap.rbr_ffb_source,
-                has_unsaved_changes,
-                overlay_backend_label: overlay_label,
-                #[cfg(target_os = "linux")]
-                hud_monitors: &overlay_status.monitors,
-                #[cfg(target_os = "linux")]
-                hud_active_monitor: &overlay_status.active_target,
-                #[cfg(target_os = "linux")]
-                hud_rbr_detected: if self.wl_overlay.available {
-                    overlay_status.rbr_window_present
-                } else {
-                    self.viewport_hud.rbr_present
-                },
-                #[cfg(target_os = "linux")]
-                hud_visible: if self.wl_overlay.available {
-                    overlay_status.hud_visible
-                } else {
-                    self.viewport_hud.hud_visible
-                },
-                #[cfg(not(target_os = "linux"))]
-                hud_monitors: &overlay_monitors,
-                #[cfg(not(target_os = "linux"))]
-                hud_active_monitor: overlay_active_monitor,
-                #[cfg(not(target_os = "linux"))]
-                hud_rbr_detected: self.viewport_hud.rbr_present,
-                #[cfg(not(target_os = "linux"))]
-                hud_visible: self.viewport_hud.hud_visible,
-            };
-
-            draw_main_panel(
-                ui,
-                &mut self.active_tab,
-                &mut self.cfg.haptics,
-                &mut self.cfg.controller,
-                &mut self.cfg.hud,
-                &mut view,
-            )
-        };
-
-        // Push live config edits immediately to the engine
-        if self.cfg.haptics != self.last_sent_haptics {
-            let _ = self
-                .runtime
-                .cmd_tx
-                .try_send(RuntimeCommand::UpdateHapticConfig(self.cfg.haptics));
-            self.last_sent_haptics = self.cfg.haptics;
-        }
-        if self.cfg.controller != self.last_sent_ctrl {
-            let _ = self
-                .runtime
-                .cmd_tx
-                .try_send(RuntimeCommand::UpdateControllerConfig(
-                    self.cfg.controller.clone(),
-                ));
-            self.last_sent_ctrl = self.cfg.controller.clone();
-        }
-
-        // Dispatch discrete UI actions
-        for action in actions {
-            match action {
-                AppAction::Bench(b) => {
-                    let _ = self.runtime.cmd_tx.try_send(RuntimeCommand::Bench(b));
-                }
-                AppAction::Replay(r) => {
-                    let _ = self.runtime.cmd_tx.try_send(RuntimeCommand::Replay(r));
-                }
-                AppAction::RefreshRecordings => {
-                    let _ = self
-                        .runtime
-                        .cmd_tx
-                        .try_send(RuntimeCommand::RefreshRecordings);
-                }
-                AppAction::SelectGameSource(g) => {
-                    let _ = self.runtime.cmd_tx.try_send(RuntimeCommand::SetSource(g));
-                }
-                AppAction::SetStageSurface(s) => {
-                    let _ = self
-                        .runtime
-                        .cmd_tx
-                        .try_send(RuntimeCommand::SetStageSurface(s));
-                }
-                AppAction::ReconnectAudio(pref) => {
-                    let _ = self
-                        .runtime
-                        .cmd_tx
-                        .try_send(RuntimeCommand::ReconnectAudio(pref));
-                }
-                AppAction::RefreshAudioDevices => {
-                    let _ = self
-                        .runtime
-                        .cmd_tx
-                        .try_send(RuntimeCommand::RefreshAudioDevices);
-                }
-                AppAction::StartImuSweep => {
-                    let _ = self.runtime.cmd_tx.try_send(RuntimeCommand::StartSweep);
-                }
-                AppAction::CancelImuSweep => {
-                    let _ = self.runtime.cmd_tx.try_send(RuntimeCommand::CancelSweep);
-                }
-                AppAction::ApplySweepSuggestion {
-                    rear_hz,
-                    front_hz,
-                    rear_gain,
-                } => {
-                    self.cfg.haptics.rear_hz_range = rear_hz;
-                    self.cfg.haptics.front_hz_range = front_hz;
-                    self.cfg.haptics.rear_gain = rear_gain;
-                }
-                AppAction::SaveConfig => match self.cfg.save() {
-                    Ok(p) => {
-                        info!("Saved config to {}", p.display());
-                        self.saved_cfg_toml = toml::to_string(&self.cfg).unwrap_or_default();
-                        self.status_toast =
-                            Some(StatusToast::new(format!("Saved {}", p.display()), false));
+        // Drain system tray events before handling close/minimize/UI
+        while let Some(cmd) = host.tray.try_recv() {
+            match cmd {
+                TrayCommand::ToggleWindow => {
+                    if host.window_visible {
+                        Self::hide_window(&ctx, host, is_wayland);
+                    } else {
+                        Self::show_window(&ctx, host, &mut self.was_minimized);
                     }
-                    Err(e) => {
-                        self.status_toast =
-                            Some(StatusToast::new(format!("Save failed: {e}"), true));
-                    }
-                },
-                AppAction::ApplyUdpSettings { port, relay_csv } => {
-                    let relays = parse_relay_csv(&relay_csv);
-                    let _ = self
-                        .runtime
-                        .cmd_tx
-                        .try_send(RuntimeCommand::UpdateUdp { port, relays });
                 }
-                AppAction::ToggleRecording => {
-                    let _ = self
-                        .runtime
-                        .cmd_tx
-                        .try_send(RuntimeCommand::ToggleRecording);
+                TrayCommand::ToggleHud => {
+                    host.cfg.hud.enabled = !host.cfg.hud.enabled;
                 }
-                AppAction::SetAutoRecord(enabled) => {
-                    let _ = self
-                        .runtime
-                        .cmd_tx
-                        .try_send(RuntimeCommand::SetAutoRecord(enabled));
+                TrayCommand::Quit => {
+                    host.quit_requested = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
         }
 
-        let toast_repaint = draw_status_toast(&ctx, &mut self.status_toast, Instant::now());
+        // Minimize-to-tray (Windows & X11 where winit reports minimized state)
+        if !is_wayland {
+            let minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
+            if minimized
+                && !self.was_minimized
+                && host.window_visible
+                && host.cfg.tray.enabled
+                && host.cfg.tray.minimize_to_tray
+                && host.tray.is_available()
+            {
+                Self::hide_window(&ctx, host, is_wayland);
+            }
+            self.was_minimized = minimized;
+        }
+
+        // Close-to-tray interception
+        if ctx.input(|i| i.viewport().close_requested()) && !host.quit_requested {
+            if host.cfg.tray.enabled && host.cfg.tray.close_to_tray && host.tray.is_available() {
+                if is_wayland {
+                    // Let Wayland close the toplevel surface so it disappears from taskbar/dock;
+                    // `main()` will keep HostState alive and wait on tray events to reopen.
+                    host.window_visible = false;
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    host.window_visible = false;
+                }
+            } else {
+                host.quit_requested = true;
+            }
+        }
+
+        let snap = host.runtime.ui_rx.read().clone();
+
+        if host.window_visible {
+            // Append rolling trace history
+            let t = snap.hud.time_s;
+            let peak_signed_slip = snap
+                .hud
+                .telem
+                .slip_pct
+                .into_iter()
+                .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+                .unwrap_or(0.0) as f64
+                / 100.0;
+            push_ring(&mut host.slip_history, [t, peak_signed_slip]);
+            push_ring(&mut host.vcm_left_history, [t, snap.hud.left_vcm as f64]);
+            push_ring(&mut host.vcm_right_history, [t, snap.hud.right_vcm as f64]);
+
+            let slip_vec: Vec<[f64; 2]> = host.slip_history.iter().copied().collect();
+            let lv_vec: Vec<[f64; 2]> = host.vcm_left_history.iter().copied().collect();
+            let rv_vec: Vec<[f64; 2]> = host.vcm_right_history.iter().copied().collect();
+            let overlay_label = host.overlay_backend_label();
+            let tray_available = host.tray.is_available();
+            #[cfg(target_os = "linux")]
+            let overlay_status = if host.wl_overlay.available {
+                host.wl_overlay.status()
+            } else {
+                overlay_wayland::OverlayStatus::default()
+            };
+            #[cfg(not(target_os = "linux"))]
+            let overlay_monitors: Vec<telemetry_ui::MonitorOption> = Vec::new();
+            #[cfg(not(target_os = "linux"))]
+            let overlay_active_monitor = "";
+            let has_unsaved_changes =
+                toml::to_string(&host.cfg).unwrap_or_default() != host.saved_cfg_toml;
+
+            let actions = {
+                let mut view = UiRuntimeView {
+                    hud_snap: &snap.hud,
+                    active_source: snap.active_source,
+                    bench_state: &snap.bench_state,
+                    replay_state: &snap.replay_state,
+                    replay_files: &snap.replay_files,
+                    controller: &snap.controller,
+                    audio_health: &snap.audio_health,
+                    audio_devices: &snap.audio_devices,
+                    selected_audio_device: &mut host.cfg.preferred_audio_device,
+                    slip_history: &slip_vec,
+                    vcm_left_history: &lv_vec,
+                    vcm_right_history: &rv_vec,
+                    sweep_active: snap.sweep_active,
+                    sweep_progress: snap.sweep_progress,
+                    sweep_results: &snap.sweep_results,
+                    sweep_suggestion: snap.sweep_suggestion,
+                    udp_port: &mut host.cfg.rbr_udp_port,
+                    udp_relay_csv: &mut host.cfg.udp_relay_csv,
+                    recording_active: snap.recording_active,
+                    auto_record_live: &mut host.cfg.auto_record_live,
+                    rbr_ffb_source: snap.rbr_ffb_source,
+                    has_unsaved_changes,
+                    overlay_backend_label: overlay_label,
+                    #[cfg(target_os = "linux")]
+                    hud_monitors: &overlay_status.monitors,
+                    #[cfg(target_os = "linux")]
+                    hud_active_monitor: &overlay_status.active_target,
+                    #[cfg(target_os = "linux")]
+                    hud_rbr_detected: if host.wl_overlay.available {
+                        overlay_status.rbr_window_present
+                    } else {
+                        host.viewport_hud.rbr_present
+                    },
+                    #[cfg(target_os = "linux")]
+                    hud_visible: if host.wl_overlay.available {
+                        overlay_status.hud_visible
+                    } else {
+                        host.viewport_hud.hud_visible
+                    },
+                    #[cfg(not(target_os = "linux"))]
+                    hud_monitors: &overlay_monitors,
+                    #[cfg(not(target_os = "linux"))]
+                    hud_active_monitor: overlay_active_monitor,
+                    #[cfg(not(target_os = "linux"))]
+                    hud_rbr_detected: host.viewport_hud.rbr_present,
+                    #[cfg(not(target_os = "linux"))]
+                    hud_visible: host.viewport_hud.hud_visible,
+                    tray_cfg: &mut host.cfg.tray,
+                    tray_available,
+                };
+
+                draw_main_panel(
+                    ui,
+                    &mut host.active_tab,
+                    &mut host.cfg.haptics,
+                    &mut host.cfg.controller,
+                    &mut host.cfg.hud,
+                    &mut view,
+                )
+            };
+
+            // Dispatch discrete UI actions
+            for action in actions {
+                match action {
+                    AppAction::Bench(b) => {
+                        let _ = host.runtime.cmd_tx.try_send(RuntimeCommand::Bench(b));
+                    }
+                    AppAction::Replay(r) => {
+                        let _ = host.runtime.cmd_tx.try_send(RuntimeCommand::Replay(r));
+                    }
+                    AppAction::RefreshRecordings => {
+                        let _ = host
+                            .runtime
+                            .cmd_tx
+                            .try_send(RuntimeCommand::RefreshRecordings);
+                    }
+                    AppAction::SelectGameSource(g) => {
+                        let _ = host.runtime.cmd_tx.try_send(RuntimeCommand::SetSource(g));
+                    }
+                    AppAction::SetStageSurface(s) => {
+                        let _ = host
+                            .runtime
+                            .cmd_tx
+                            .try_send(RuntimeCommand::SetStageSurface(s));
+                    }
+                    AppAction::ReconnectAudio(pref) => {
+                        let _ = host
+                            .runtime
+                            .cmd_tx
+                            .try_send(RuntimeCommand::ReconnectAudio(pref));
+                    }
+                    AppAction::RefreshAudioDevices => {
+                        let _ = host
+                            .runtime
+                            .cmd_tx
+                            .try_send(RuntimeCommand::RefreshAudioDevices);
+                    }
+                    AppAction::StartImuSweep => {
+                        let _ = host.runtime.cmd_tx.try_send(RuntimeCommand::StartSweep);
+                    }
+                    AppAction::CancelImuSweep => {
+                        let _ = host.runtime.cmd_tx.try_send(RuntimeCommand::CancelSweep);
+                    }
+                    AppAction::ApplySweepSuggestion {
+                        rear_hz,
+                        front_hz,
+                        rear_gain,
+                    } => {
+                        host.cfg.haptics.rear_hz_range = rear_hz;
+                        host.cfg.haptics.front_hz_range = front_hz;
+                        host.cfg.haptics.rear_gain = rear_gain;
+                    }
+                    AppAction::SaveConfig => match host.cfg.save() {
+                        Ok(p) => {
+                            info!("Saved config to {}", p.display());
+                            host.saved_cfg_toml = toml::to_string(&host.cfg).unwrap_or_default();
+                            self.status_toast =
+                                Some(StatusToast::new(format!("Saved {}", p.display()), false));
+                        }
+                        Err(e) => {
+                            self.status_toast =
+                                Some(StatusToast::new(format!("Save failed: {e}"), true));
+                        }
+                    },
+                    AppAction::ApplyUdpSettings { port, relay_csv } => {
+                        let relays = parse_relay_csv(&relay_csv);
+                        let _ = host
+                            .runtime
+                            .cmd_tx
+                            .try_send(RuntimeCommand::UpdateUdp { port, relays });
+                    }
+                    AppAction::ToggleRecording => {
+                        let _ = host
+                            .runtime
+                            .cmd_tx
+                            .try_send(RuntimeCommand::ToggleRecording);
+                    }
+                    AppAction::SetAutoRecord(enabled) => {
+                        let _ = host
+                            .runtime
+                            .cmd_tx
+                            .try_send(RuntimeCommand::SetAutoRecord(enabled));
+                    }
+                    AppAction::HideToTray => {
+                        if host.tray.is_available() && host.cfg.tray.enabled {
+                            Self::hide_window(&ctx, host, is_wayland);
+                        }
+                    }
+                    AppAction::QuitApp => {
+                        host.quit_requested = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+        }
+
+        // Push live config edits immediately to the engine
+        if host.cfg.haptics != host.last_sent_haptics {
+            let _ = host
+                .runtime
+                .cmd_tx
+                .try_send(RuntimeCommand::UpdateHapticConfig(host.cfg.haptics));
+            host.last_sent_haptics = host.cfg.haptics;
+        }
+        if host.cfg.controller != host.last_sent_ctrl {
+            let _ = host
+                .runtime
+                .cmd_tx
+                .try_send(RuntimeCommand::UpdateControllerConfig(
+                    host.cfg.controller.clone(),
+                ));
+            host.last_sent_ctrl = host.cfg.controller.clone();
+        }
+
+        // Sync tray after UI & TrayCommand edits
+        host.tray
+            .sync(host.cfg.tray.enabled, host.window_visible, host.cfg.hud.enabled);
+
+        let toast_repaint = if host.window_visible {
+            draw_status_toast(&ctx, &mut self.status_toast, Instant::now())
+        } else {
+            None
+        };
 
         // Update Wayland wlr-layer-shell overlay OR show Windows/X11 secondary viewport
         #[cfg(target_os = "linux")]
-        if self.wl_overlay.available {
-            self.wl_overlay.update_config(self.cfg.hud.clone());
+        if host.wl_overlay.available {
+            host.wl_overlay.update_config(host.cfg.hud.clone());
         }
 
-        if !self.uses_wayland_layer_overlay() {
+        let uses_wl_overlay = host.uses_wayland_layer_overlay();
+        if !uses_wl_overlay {
             overlay_viewport::show_viewport_overlay(
                 &ctx,
                 &snap.hud,
-                &self.cfg.hud,
-                &mut self.viewport_hud,
+                &host.cfg.hud,
+                &mut host.viewport_hud,
             );
         }
 
         // Adaptive repaint discipline: 60 Hz while focused or viewport HUD visible, 3–4 Hz in background
         // (a visible toast keeps repainting so it fades out and clears on time).
-        let focused = ctx.input(|i| i.focused);
-        let viewport_hud_active = !self.uses_wayland_layer_overlay() && self.viewport_hud.hud_visible;
+        let focused = host.window_visible && ctx.input(|i| i.focused);
+        let viewport_hud_active = !uses_wl_overlay && host.viewport_hud.hud_visible;
         if focused || viewport_hud_active {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else {
-            let idle = if !self.uses_wayland_layer_overlay() && self.cfg.hud.enabled {
+            let idle = if !uses_wl_overlay && host.cfg.hud.enabled {
                 Duration::from_millis(250)
-            } else {
+            } else if host.window_visible {
                 Duration::from_millis(330)
+            } else {
+                Duration::from_millis(500)
             };
             ctx.request_repaint_after(toast_repaint.map_or(idle, |d| d.min(idle)));
         }
     }
 
     fn on_exit(&mut self) {
-        let _ = self.cfg.save();
-        #[cfg(target_os = "linux")]
-        self.wl_overlay.shutdown();
-        self.runtime.shutdown();
+        self.host.borrow().tray.set_egui_ctx(None);
     }
 }
 
@@ -712,20 +867,101 @@ fn main() -> eframe::Result<()> {
         }
     }
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_app_id("stagepulse")
-            .with_title("StagePulse — DualSense Haptics & Grip HUD (Works with DSX)")
-            .with_inner_size([1080.0, 740.0])
-            .with_min_inner_size([880.0, 620.0])
-            .with_max_inner_size([1360.0, 880.0])
-            .with_maximize_button(false),
-        ..Default::default()
-    };
+    let host = Rc::new(RefCell::new(HostState::new()));
+    let app_icon = std::sync::Arc::new(tray::window_icon_data());
 
-    eframe::run_native(
-        "StagePulse",
-        options,
-        Box::new(|cc| Ok(Box::new(StagePulseApp::new(cc)))),
-    )
+    let mut run_result: eframe::Result<()> = Ok(());
+    loop {
+        let (is_wl, visible, quit) = {
+            let h = host.borrow();
+            (h.is_wayland_runtime, h.window_visible, h.quit_requested)
+        };
+        if quit {
+            break;
+        }
+        if is_wl && !visible {
+            if wait_while_hidden_wayland(&host) {
+                break;
+            }
+            continue;
+        }
+
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_app_id("stagepulse")
+                .with_title("StagePulse — DualSense Haptics & Grip HUD (Works with DSX)")
+                .with_icon(std::sync::Arc::clone(&app_icon))
+                .with_inner_size([1080.0, 740.0])
+                .with_min_inner_size([880.0, 620.0])
+                .with_max_inner_size([1360.0, 880.0])
+                .with_maximize_button(false)
+                .with_visible(visible),
+            ..Default::default()
+        };
+
+        let host_clone = Rc::clone(&host);
+        run_result = eframe::run_native(
+            "StagePulse",
+            options,
+            Box::new(move |cc| Ok(Box::new(StagePulseApp::new(cc, host_clone)))),
+        );
+
+        let (quit_after, is_wl_after, visible_after) = {
+            let h = host.borrow();
+            (h.quit_requested, h.is_wayland_runtime, h.window_visible)
+        };
+        if run_result.is_err() || quit_after || !is_wl_after || visible_after {
+            break;
+        }
+    }
+
+    host.borrow_mut().shutdown();
+    run_result
+}
+
+fn is_wayland_env() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Blocks on the system tray channel while the main Wayland window is hidden, keeping
+/// `StagePulseRuntime` and `WaylandLayerOverlay` active with zero UI CPU usage.
+/// Returns `true` if the process should quit, `false` when the window should reopen.
+fn wait_while_hidden_wayland(host: &Rc<RefCell<HostState>>) -> bool {
+    let rx = host.borrow().tray.receiver().clone();
+    loop {
+        match rx.recv() {
+            Ok(TrayCommand::ToggleWindow) => {
+                let mut h = host.borrow_mut();
+                h.window_visible = true;
+                let tray_enabled = h.cfg.tray.enabled;
+                let hud_enabled = h.cfg.hud.enabled;
+                h.tray.sync(tray_enabled, true, hud_enabled);
+                return false;
+            }
+            Ok(TrayCommand::ToggleHud) => {
+                let mut h = host.borrow_mut();
+                h.cfg.hud.enabled = !h.cfg.hud.enabled;
+                let hud_cfg = h.cfg.hud.clone();
+                #[cfg(target_os = "linux")]
+                if h.wl_overlay.available {
+                    h.wl_overlay.update_config(hud_cfg);
+                }
+                let tray_enabled = h.cfg.tray.enabled;
+                let hud_enabled = h.cfg.hud.enabled;
+                h.tray.sync(tray_enabled, false, hud_enabled);
+            }
+            Ok(TrayCommand::Quit) | Err(_) => {
+                host.borrow_mut().quit_requested = true;
+                return true;
+            }
+        }
+    }
 }

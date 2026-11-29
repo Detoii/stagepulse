@@ -89,7 +89,7 @@ impl StagePulseApp {
 
         #[cfg(target_os = "linux")]
         let wl_overlay = overlay_wayland::WaylandLayerOverlay::try_spawn(
-            cfg.hud,
+            cfg.hud.clone(),
             runtime.hud_rx.take().expect("hud triple_buffer"),
         );
 
@@ -165,6 +165,16 @@ impl eframe::App for StagePulseApp {
         let lv_vec: Vec<[f64; 2]> = self.vcm_left_history.iter().copied().collect();
         let rv_vec: Vec<[f64; 2]> = self.vcm_right_history.iter().copied().collect();
         let overlay_label = self.overlay_backend_label();
+        #[cfg(target_os = "linux")]
+        let overlay_status = if self.wl_overlay.available {
+            self.wl_overlay.status()
+        } else {
+            overlay_wayland::OverlayStatus::default()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let overlay_monitors: Vec<telemetry_ui::MonitorOption> = Vec::new();
+        #[cfg(not(target_os = "linux"))]
+        let overlay_active_monitor = "";
         let has_unsaved_changes =
             toml::to_string(&self.cfg).unwrap_or_default() != self.saved_cfg_toml;
 
@@ -192,6 +202,14 @@ impl eframe::App for StagePulseApp {
                 auto_record_live: &mut self.cfg.auto_record_live,
                 has_unsaved_changes,
                 overlay_backend_label: overlay_label,
+                #[cfg(target_os = "linux")]
+                hud_monitors: &overlay_status.monitors,
+                #[cfg(target_os = "linux")]
+                hud_active_monitor: &overlay_status.active_target,
+                #[cfg(not(target_os = "linux"))]
+                hud_monitors: &overlay_monitors,
+                #[cfg(not(target_os = "linux"))]
+                hud_active_monitor: overlay_active_monitor,
             };
 
             draw_main_panel(
@@ -312,7 +330,7 @@ impl eframe::App for StagePulseApp {
         // Update Wayland wlr-layer-shell overlay OR show Windows/X11 secondary viewport
         #[cfg(target_os = "linux")]
         if self.wl_overlay.available {
-            self.wl_overlay.update_config(self.cfg.hud);
+            self.wl_overlay.update_config(self.cfg.hud.clone());
         }
 
         if !self.uses_wayland_layer_overlay() {
@@ -447,13 +465,20 @@ fn run_self_check() {
     // 3. Wayland wlr-layer-shell check (Linux)
     #[cfg(target_os = "linux")]
     {
-        let (_, hud_rx) = triple_buffer::triple_buffer(&telemetry_ui::HudSnapshot::default());
-        let mut wl = overlay_wayland::WaylandLayerOverlay::try_spawn(
-            telemetry_ui::HudConfig::default(),
-            hud_rx,
-        );
-        println!("Wayland layer-shell    : {}", if wl.available { "SUPPORTED (Layer::Overlay click-through ready)" } else { "unavailable (will use viewport fallback)" });
-        wl.shutdown();
+        match overlay_wayland::probe_overlay_diagnostics() {
+            Some(diag) => {
+                println!(
+                    "Wayland layer-shell    : SUPPORTED (Layer::Overlay click-through ready)"
+                );
+                println!("Wayland auto target    : {}", diag.active_target);
+                for m in &diag.monitors {
+                    println!("  - {}", m.label);
+                }
+            }
+            None => {
+                println!("Wayland layer-shell    : unavailable (will use viewport fallback)");
+            }
+        }
     }
 }
 

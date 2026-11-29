@@ -4,6 +4,13 @@
 //! Renders `telemetry_ui::hud::draw_hud` on `Layer::Overlay` with `KeyboardInteractivity::None`
 //! and an empty `wl_region` input mask so the HUD floats transparently above both native Wayland
 //! and XWayland/Proton games without stealing focus or mouse clicks.
+//!
+//! Target monitor selection:
+//! - Explicit output name (`cfg.target_monitor = "DP-1"`): binds directly to that `wl_output`.
+//! - Auto (`cfg.target_monitor = ""`): watches `zwlr_foreign_toplevel_manager_v1` to locate the
+//!   `wl_output` where Richard Burns Rally is active (falling back to the primary landscape
+//!   monitor when RBR is not open), and automatically re-initializes the layer surface whenever
+//!   the target output differs from the output currently hosting the overlay.
 
 use egui_wgpu::ScreenDescriptor;
 use raw_window_handle::{
@@ -12,7 +19,11 @@ use raw_window_handle::{
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
     delegate_compositor, delegate_layer, delegate_output, delegate_registry,
-    output::{OutputHandler, OutputState},
+    output::{OutputHandler, OutputInfo, OutputState},
+    reexports::protocols_wlr::foreign_toplevel::v1::client::{
+        zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
+        zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
+    },
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     shell::{
@@ -23,21 +34,36 @@ use smithay_client_toolkit::{
         },
     },
 };
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
-use telemetry_ui::{HudAnchor, HudConfig, HudSnapshot, draw_hud, hud_logical_size};
+use std::time::{Duration, Instant};
+use telemetry_ui::{
+    HudAnchor, HudConfig, HudSnapshot, MonitorOption, draw_hud, hud_logical_size,
+};
 use tracing::{info, warn};
 use wayland_client::{
-    Connection, Proxy, QueueHandle,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+    backend::ObjectId,
+    event_created_child,
     globals::registry_queue_init,
     protocol::{wl_output, wl_surface},
 };
 
+#[derive(Debug, Clone, Default)]
+pub struct OverlayStatus {
+    pub monitors: Vec<MonitorOption>,
+    pub active_target: String,
+}
+
 pub struct WaylandLayerOverlay {
     cfg_tx: triple_buffer::Input<HudConfig>,
+    status: Arc<Mutex<OverlayStatus>>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     pub available: bool,
@@ -51,6 +77,7 @@ impl WaylandLayerOverlay {
         hud_rx: triple_buffer::Output<HudSnapshot>,
     ) -> Self {
         let (cfg_tx, cfg_rx) = triple_buffer::triple_buffer(&initial_cfg);
+        let status = Arc::new(Mutex::new(OverlayStatus::default()));
         let stop = Arc::new(AtomicBool::new(false));
 
         // Quick probe on current thread so caller knows immediately whether layer-shell works
@@ -58,6 +85,7 @@ impl WaylandLayerOverlay {
         if !probe_ok {
             return Self {
                 cfg_tx,
+                status,
                 stop,
                 handle: None,
                 available: false,
@@ -65,10 +93,11 @@ impl WaylandLayerOverlay {
         }
 
         let stop_clone = Arc::clone(&stop);
+        let status_clone = Arc::clone(&status);
         let handle = thread::Builder::new()
             .name("stagepulse-wl-hud".to_string())
             .spawn(move || {
-                if let Err(e) = run_wayland_overlay(cfg_rx, hud_rx, stop_clone) {
+                if let Err(e) = run_wayland_overlay(cfg_rx, hud_rx, status_clone, stop_clone) {
                     warn!("Wayland layer-shell overlay exited: {e}");
                 }
             })
@@ -77,6 +106,7 @@ impl WaylandLayerOverlay {
         let available = handle.is_some();
         Self {
             cfg_tx,
+            status,
             stop,
             handle,
             available,
@@ -85,6 +115,13 @@ impl WaylandLayerOverlay {
 
     pub fn update_config(&mut self, cfg: HudConfig) {
         self.cfg_tx.write(cfg);
+    }
+
+    pub fn status(&self) -> OverlayStatus {
+        self.status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
     }
 
     pub fn shutdown(&mut self) {
@@ -110,6 +147,38 @@ fn probe_layer_shell_available() -> bool {
     };
     let qh = queue.handle();
     LayerShell::bind(&globals, &qh).is_ok()
+}
+
+/// Synchronously inspects connected Wayland outputs and the Auto RBR target heuristic
+/// for `--self-check` diagnostics.
+pub fn probe_overlay_diagnostics() -> Option<OverlayStatus> {
+    let conn = Connection::connect_to_env().ok()?;
+    let (globals, mut event_queue) = registry_queue_init::<WaylandAppState>(&conn).ok()?;
+    let qh = event_queue.handle();
+    let _layer_shell = LayerShell::bind(&globals, &qh).ok()?;
+
+    // Bind wl_outputs FIRST (via OutputState) and roundtrip so the server knows our
+    // wl_output proxies before we bind zwlr_foreign_toplevel_manager_v1 (required for
+    // the compositor to emit `output_enter` events referencing our wl_output resources!).
+    let mut state = WaylandAppState::new(&globals, &qh);
+    let _ = event_queue.roundtrip(&mut state);
+
+    let _foreign_toplevel = globals
+        .bind::<ZwlrForeignToplevelManagerV1, _, _>(&qh, 1..=3, ())
+        .ok();
+    let _ = event_queue.roundtrip(&mut state);
+    let _ = event_queue.roundtrip(&mut state);
+
+    let monitors = build_monitor_options(&state.output_state);
+    let ipc_rbr = query_zoolander_rbr_output();
+    let active_target = resolve_target_output(&state, &HudConfig::default(), ipc_rbr.as_deref())
+        .map(|t| format!("{} ({})", t.name, t.reason))
+        .unwrap_or_else(|| "Compositor default".to_string());
+
+    Some(OverlayStatus {
+        monitors,
+        active_target,
+    })
 }
 
 fn map_anchor(anchor: HudAnchor) -> Anchor {
@@ -143,14 +212,46 @@ fn apply_layer_layout(layer: &LayerSurface, cfg: &HudConfig) -> (u32, u32) {
     (w, h)
 }
 
+#[derive(Debug, Clone, Default)]
+struct ToplevelInfo {
+    app_id: String,
+    title: String,
+    outputs: Vec<ObjectId>,
+    minimized: bool,
+    activated: bool,
+    fullscreen: bool,
+}
+
 struct WaylandAppState {
     registry_state: RegistryState,
     output_state: OutputState,
+    toplevels: HashMap<ObjectId, ToplevelInfo>,
     configured: bool,
     closed: bool,
     width: u32,
     height: u32,
     scale_factor: u32,
+    /// `wl_output` id the compositor reports our active layer surface is currently on.
+    current_surface_output: Option<ObjectId>,
+    /// Set whenever outputs or toplevels change so we refresh UI status cleanly.
+    topology_dirty: bool,
+}
+
+impl WaylandAppState {
+    fn new(globals: &wayland_client::globals::GlobalList, qh: &QueueHandle<Self>) -> Self {
+        Self {
+            registry_state: RegistryState::new(globals),
+            output_state: OutputState::new(globals, qh),
+            toplevels: HashMap::new(),
+            configured: false,
+            closed: false,
+            width: 220,
+            height: 170,
+            scale_factor: 1,
+            current_surface_output: None,
+            topology_dirty: true,
+        }
+    }
 }
 
 impl CompositorHandler for WaylandAppState {
@@ -187,8 +288,10 @@ impl CompositorHandler for WaylandAppState {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_surface::WlSurface,
-        _: &wl_output::WlOutput,
+        output: &wl_output::WlOutput,
     ) {
+        self.current_surface_output = Some(output.id());
+        self.topology_dirty = true;
     }
 
     fn surface_leave(
@@ -196,8 +299,12 @@ impl CompositorHandler for WaylandAppState {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_surface::WlSurface,
-        _: &wl_output::WlOutput,
+        output: &wl_output::WlOutput,
     ) {
+        if self.current_surface_output.as_ref() == Some(&output.id()) {
+            self.current_surface_output = None;
+            self.topology_dirty = true;
+        }
     }
 }
 
@@ -205,9 +312,22 @@ impl OutputHandler for WaylandAppState {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
     }
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.topology_dirty = true;
+    }
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.topology_dirty = true;
+    }
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        let oid = output.id();
+        if self.current_surface_output.as_ref() == Some(&oid) {
+            self.current_surface_output = None;
+        }
+        for tl in self.toplevels.values_mut() {
+            tl.outputs.retain(|id| id != &oid);
+        }
+        self.topology_dirty = true;
+    }
 }
 
 impl LayerShellHandler for WaylandAppState {
@@ -233,6 +353,88 @@ impl LayerShellHandler for WaylandAppState {
     }
 }
 
+impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwlrForeignToplevelManagerV1,
+        event: zwlr_foreign_toplevel_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } => {
+                state.toplevels.entry(toplevel.id()).or_default();
+                state.topology_dirty = true;
+            }
+            zwlr_foreign_toplevel_manager_v1::Event::Finished => {
+                state.toplevels.clear();
+                state.topology_dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(WaylandAppState, ZwlrForeignToplevelManagerV1, [
+        zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (ZwlrForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwlrForeignToplevelHandleV1,
+        event: zwlr_foreign_toplevel_handle_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let id = proxy.id();
+        match event {
+            zwlr_foreign_toplevel_handle_v1::Event::Title { title } => {
+                state.toplevels.entry(id).or_default().title = title;
+                state.topology_dirty = true;
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
+                state.toplevels.entry(id).or_default().app_id = app_id;
+                state.topology_dirty = true;
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::OutputEnter { output } => {
+                let entry = state.toplevels.entry(id).or_default();
+                let oid = output.id();
+                if !entry.outputs.contains(&oid) {
+                    entry.outputs.push(oid);
+                }
+                state.topology_dirty = true;
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::OutputLeave { output } => {
+                if let Some(entry) = state.toplevels.get_mut(&id) {
+                    let oid = output.id();
+                    entry.outputs.retain(|o| o != &oid);
+                }
+                state.topology_dirty = true;
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::State { state: raw } => {
+                let (minimized, activated, fullscreen) = parse_toplevel_state(&raw);
+                let entry = state.toplevels.entry(id).or_default();
+                entry.minimized = minimized;
+                entry.activated = activated;
+                entry.fullscreen = fullscreen;
+                state.topology_dirty = true;
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::Done => {
+                state.topology_dirty = true;
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::Closed => {
+                state.toplevels.remove(&id);
+                proxy.destroy();
+                state.topology_dirty = true;
+            }
+            _ => {}
+        }
+    }
+}
+
 delegate_compositor!(WaylandAppState);
 delegate_output!(WaylandAppState);
 delegate_layer!(WaylandAppState);
@@ -245,20 +447,339 @@ impl ProvidesRegistryState for WaylandAppState {
     registry_handlers![OutputState];
 }
 
+fn parse_toplevel_state(raw: &[u8]) -> (bool, bool, bool) {
+    let mut minimized = false;
+    let mut activated = false;
+    let mut fullscreen = false;
+    for chunk in raw.chunks_exact(4) {
+        let code = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        match code {
+            1 => minimized = true,
+            2 => activated = true,
+            3 => fullscreen = true,
+            _ => {}
+        }
+    }
+    (minimized, activated, fullscreen)
+}
+
+/// Scores a Wayland toplevel window as a candidate Richard Burns Rally game window.
+/// Returns `None` for non-RBR windows.
+fn score_rbr_toplevel(app_id: &str, title: &str, minimized: bool, activated: bool, fullscreen: bool) -> Option<i32> {
+    let app = app_id.to_ascii_lowercase();
+    let ttl = title.to_ascii_lowercase();
+
+    let is_rbr_sim = app.contains("richardburnsrally")
+        || app.contains("rbr_sse")
+        || ttl.contains("richard burns rally");
+    let is_rsf_launcher = app.contains("rsf_launcher") || ttl.contains("rsf launcher");
+
+    let base = if is_rbr_sim {
+        1000
+    } else if is_rsf_launcher {
+        150
+    } else {
+        return None;
+    };
+
+    let mut score = base;
+    if !minimized {
+        score += 200;
+    }
+    if fullscreen {
+        score += 100;
+    }
+    if activated {
+        score += 50;
+    }
+    Some(score)
+}
+
+/// Scores a Wayland output as the primary gaming monitor fallback when RBR is not open.
+fn score_primary_output(
+    logical_size: (i32, i32),
+    position: (i32, i32),
+    refresh_mhz: i32,
+    is_normal_or_180: bool,
+) -> i64 {
+    let mut score: i64 = 0;
+    // Strongly prefer landscape / unrotated monitors over vertical side displays
+    if logical_size.0 >= logical_size.1 {
+        score += 10_000;
+    }
+    if is_normal_or_180 {
+        score += 2_000;
+    }
+    // Conventional primary monitor origin (0, 0)
+    if position == (0, 0) {
+        score += 5_000;
+    }
+    // Prefer higher refresh rate & larger resolution as tie-breakers
+    score += (refresh_mhz.max(0) / 1000) as i64 * 10;
+    score += ((logical_size.0.max(0) as i64) * (logical_size.1.max(0) as i64)) / 100_000;
+    score
+}
+
+fn output_display_name(info: &OutputInfo) -> String {
+    info.name
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("output-{}", info.id))
+}
+
+fn output_current_mode(info: &OutputInfo) -> Option<(i32, i32, i32)> {
+    info.modes
+        .iter()
+        .find(|m| m.current)
+        .or_else(|| info.modes.first())
+        .map(|m| (m.dimensions.0, m.dimensions.1, m.refresh_rate))
+}
+
+fn build_monitor_options(output_state: &OutputState) -> Vec<MonitorOption> {
+    let mut list = Vec::new();
+    for out in output_state.outputs() {
+        let Some(info) = output_state.info(&out) else {
+            continue;
+        };
+        let name = output_display_name(&info);
+        let mut details = Vec::new();
+        if let Some((w, h)) = info.logical_size {
+            if let Some((_, _, mhz)) = output_current_mode(&info) {
+                let hz = (mhz as f32 / 1000.0).round() as i32;
+                if hz > 0 {
+                    details.push(format!("{w}×{h} @ {hz} Hz"));
+                } else {
+                    details.push(format!("{w}×{h}"));
+                }
+            } else {
+                details.push(format!("{w}×{h}"));
+            }
+        }
+        let model_str = format!("{} {}", info.make.trim(), info.model.trim())
+            .trim()
+            .to_string();
+        if !model_str.is_empty() {
+            details.push(model_str);
+        }
+        let label = if details.is_empty() {
+            name.clone()
+        } else {
+            format!("{name} ({})", details.join(" · "))
+        };
+        list.push(MonitorOption { name, label });
+    }
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    list
+}
+
+struct ResolvedTarget {
+    output: wl_output::WlOutput,
+    output_id: ObjectId,
+    name: String,
+    reason: &'static str,
+}
+
+/// Optional zero-subprocess fallback for compositors whose `zwlr_foreign_toplevel_handle_v1`
+/// only emits `output_enter` for visible workspaces (e.g. Zoolander when RBR sits on an
+/// inactive workspace). Queries `$XDG_RUNTIME_DIR/zoolander-<wayland_display>.sock` with a
+/// short timeout and returns the output name hosting the highest-scoring RBR window.
+fn query_zoolander_rbr_output() -> Option<String> {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok()?;
+    let display_name = wayland_display.rsplit('/').next().unwrap_or(&wayland_display);
+    let sock_path = PathBuf::from(runtime_dir).join(format!("zoolander-{display_name}.sock"));
+    let mut stream = UnixStream::connect(&sock_path).ok()?;
+    let timeout = Some(Duration::from_millis(120));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    stream.write_all(b"clients-json\n").ok()?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).ok()?;
+    parse_zoolander_clients_rbr_output(&reply)
+}
+
+fn parse_zoolander_clients_rbr_output(reply: &str) -> Option<String> {
+    let json_start = reply.find('[')?;
+    let clients: Vec<serde_json::Value> = serde_json::from_str(&reply[json_start..]).ok()?;
+    let mut best: Option<(i32, String)> = None;
+    for c in clients {
+        let app_id = c.get("app_id").and_then(|v| v.as_str()).unwrap_or("");
+        let title = c.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let minimized = c.get("minimized").and_then(|v| v.as_bool()).unwrap_or(false);
+        let focused = c.get("focused").and_then(|v| v.as_bool()).unwrap_or(false);
+        let fullscreen = c.get("fullscreen").and_then(|v| v.as_bool()).unwrap_or(false);
+        let Some(output) = c
+            .get("output")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(score) = score_rbr_toplevel(app_id, title, minimized, focused, fullscreen) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(b, _)| score > *b) {
+            best = Some((score, output.to_string()));
+        }
+    }
+    best.map(|(_, out)| out)
+}
+
+fn resolve_target_output(
+    state: &WaylandAppState,
+    cfg: &HudConfig,
+    ipc_rbr_output: Option<&str>,
+) -> Option<ResolvedTarget> {
+    let outputs: Vec<(wl_output::WlOutput, OutputInfo)> = state
+        .output_state
+        .outputs()
+        .filter_map(|o| state.output_state.info(&o).map(|i| (o, i)))
+        .collect();
+    if outputs.is_empty() {
+        return None;
+    }
+
+    // 1. Explicit manual target monitor selection
+    if !cfg.target_monitor.is_empty() {
+        if let Some((out, info)) = outputs
+            .iter()
+            .find(|(_, info)| output_display_name(info) == cfg.target_monitor)
+        {
+            return Some(ResolvedTarget {
+                output: out.clone(),
+                output_id: out.id(),
+                name: output_display_name(info),
+                reason: "manual",
+            });
+        }
+    }
+
+    // 2. Auto heuristic (Tier 1): active/visible RBR toplevel via zwlr_foreign_toplevel_manager_v1
+    let mut best_rbr: Option<(i32, wl_output::WlOutput, String)> = None;
+    for tl in state.toplevels.values() {
+        let Some(score) = score_rbr_toplevel(
+            &tl.app_id,
+            &tl.title,
+            tl.minimized,
+            tl.activated,
+            tl.fullscreen,
+        ) else {
+            continue;
+        };
+        for oid in &tl.outputs {
+            if let Some((out, info)) = outputs.iter().find(|(o, _)| o.id() == *oid) {
+                if best_rbr.as_ref().is_none_or(|(best, _, _)| score > *best) {
+                    best_rbr = Some((score, out.clone(), output_display_name(info)));
+                }
+            }
+        }
+    }
+    if let Some((_, output, name)) = best_rbr {
+        let output_id = output.id();
+        let reason = if cfg.target_monitor.is_empty() {
+            "auto: RBR"
+        } else {
+            "fallback: RBR"
+        };
+        return Some(ResolvedTarget {
+            output,
+            output_id,
+            name,
+            reason,
+        });
+    }
+
+    // 2b. Auto heuristic (Tier 2): compositor IPC for RBR on inactive/background workspaces
+    if let Some(rbr_out_name) = ipc_rbr_output {
+        if let Some((out, info)) = outputs
+            .iter()
+            .find(|(_, info)| output_display_name(info) == rbr_out_name)
+        {
+            let reason = if cfg.target_monitor.is_empty() {
+                "auto: RBR"
+            } else {
+                "fallback: RBR"
+            };
+            return Some(ResolvedTarget {
+                output: out.clone(),
+                output_id: out.id(),
+                name: output_display_name(info),
+                reason,
+            });
+        }
+    }
+
+    // 3. Smart primary monitor fallback (landscape + origin (0,0) + highest refresh)
+    let mut best_primary: Option<(i64, wl_output::WlOutput, String)> = None;
+    for (out, info) in &outputs {
+        let (w, h, mhz) = output_current_mode(info).unwrap_or((0, 0, 0));
+        let logical_size = info.logical_size.unwrap_or((w, h));
+        let pos = info.logical_position.unwrap_or(info.location);
+        let normal_or_180 = matches!(
+            info.transform,
+            wl_output::Transform::Normal | wl_output::Transform::_180
+        );
+        let score = score_primary_output(logical_size, pos, mhz, normal_or_180);
+        if best_primary
+            .as_ref()
+            .is_none_or(|(best, _, _)| score > *best)
+        {
+            best_primary = Some((score, out.clone(), output_display_name(info)));
+        }
+    }
+
+    best_primary.map(|(_, output, name)| {
+        let output_id = output.id();
+        let reason = if cfg.target_monitor.is_empty() {
+            "auto: primary"
+        } else {
+            "fallback: primary"
+        };
+        ResolvedTarget {
+            output,
+            output_id,
+            name,
+            reason,
+        }
+    })
+}
+
+/// Non-blocking Wayland event pump: flushes outbound requests, reads any buffered server
+/// events (ignoring `WouldBlock`), and dispatches them into `WaylandAppState`.
+fn pump_wayland_events(
+    conn: &Connection,
+    event_queue: &mut EventQueue<WaylandAppState>,
+    state: &mut WaylandAppState,
+) {
+    let _ = event_queue.dispatch_pending(state);
+    let _ = conn.flush();
+    if let Some(guard) = conn.prepare_read() {
+        let _ = guard.read();
+    }
+    let _ = event_queue.dispatch_pending(state);
+}
+
 struct ActiveSurface {
-    layer: LayerSurface,
+    // Drop GPU resources BEFORE `layer` (which owns `wl_surface`) to avoid destroying
+    // the underlying Wayland surface ahead of `vkDestroySurfaceKHR`.
+    renderer: egui_wgpu::Renderer,
     surface: wgpu::Surface<'static>,
     surface_cfg: wgpu::SurfaceConfiguration,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    renderer: egui_wgpu::Renderer,
     egui_ctx: egui::Context,
     applied_cfg: HudConfig,
+    target_output_id: Option<ObjectId>,
+    target_output_name: Option<String>,
+    layer: LayerSurface,
 }
 
 fn run_wayland_overlay(
     mut cfg_rx: triple_buffer::Output<HudConfig>,
     mut hud_rx: triple_buffer::Output<HudSnapshot>,
+    shared_status: Arc<Mutex<OverlayStatus>>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let conn = Connection::connect_to_env().map_err(|e| e.to_string())?;
@@ -269,29 +790,93 @@ fn run_wayland_overlay(
     let compositor = CompositorState::bind(&globals, &qh).map_err(|e| e.to_string())?;
     let layer_shell = LayerShell::bind(&globals, &qh).map_err(|e| e.to_string())?;
 
-    let mut state = WaylandAppState {
-        registry_state: RegistryState::new(&globals),
-        output_state: OutputState::new(&globals, &qh),
-        configured: false,
-        closed: false,
-        width: 220,
-        height: 170,
-        scale_factor: 1,
-    };
+    // Bind wl_outputs BEFORE zwlr_foreign_toplevel_manager_v1 so the compositor can emit
+    // `output_enter` events referencing our bound `wl_output` proxies immediately.
+    let mut state = WaylandAppState::new(&globals, &qh);
+    let _ = event_queue.roundtrip(&mut state);
+
+    let _foreign_toplevel = globals
+        .bind::<ZwlrForeignToplevelManagerV1, _, _>(&qh, 1..=3, ())
+        .ok();
+    let _ = event_queue.roundtrip(&mut state);
+    let _ = event_queue.roundtrip(&mut state);
 
     let mut active: Option<ActiveSurface> = None;
+    let mut last_published_target = String::new();
+    let mut last_published_monitors: Vec<MonitorOption> = Vec::new();
+    let mut cached_ipc_rbr_output: Option<String> = query_zoolander_rbr_output();
+    let mut last_ipc_poll = Instant::now();
 
-    while !stop.load(Ordering::Relaxed) && !state.closed {
-        let cfg = *cfg_rx.read();
+    while !stop.load(Ordering::Relaxed) {
+        pump_wayland_events(&conn, &mut event_queue, &mut state);
+
+        let cfg = cfg_rx.read().clone();
+        // Refresh compositor IPC cache on topology changes or every 1 s when in Auto mode
+        if cfg.target_monitor.is_empty()
+            && (state.topology_dirty || last_ipc_poll.elapsed() >= Duration::from_secs(1))
+        {
+            cached_ipc_rbr_output = query_zoolander_rbr_output();
+            last_ipc_poll = Instant::now();
+        }
+        let desired = resolve_target_output(&state, &cfg, cached_ipc_rbr_output.as_deref());
+
+        // Publish updated monitor list and resolved target label to the UI whenever they change
+        let target_label = desired
+            .as_ref()
+            .map(|t| format!("{} ({})", t.name, t.reason))
+            .unwrap_or_else(|| "Compositor default".to_string());
+        if state.topology_dirty || target_label != last_published_target {
+            let monitors = build_monitor_options(&state.output_state);
+            if monitors != last_published_monitors || target_label != last_published_target {
+                if let Ok(mut s) = shared_status.lock() {
+                    s.monitors = monitors.clone();
+                    s.active_target = target_label.clone();
+                }
+                last_published_monitors = monitors;
+                last_published_target = target_label;
+            }
+            state.topology_dirty = false;
+        }
 
         if !cfg.enabled {
             if active.take().is_some() {
+                state.current_surface_output = None;
+                state.closed = false;
                 info!("Closed Wayland layer-shell HUD surface");
                 let _ = conn.flush();
             }
-            let _ = event_queue.dispatch_pending(&mut state);
             thread::sleep(Duration::from_millis(60));
             continue;
+        }
+
+        // Re-initialize surface if compositor closed it or target output changed
+        if let Some(act) = active.as_ref() {
+            let output_mismatch = match (&desired, &act.target_output_id) {
+                (Some(d), Some(cur)) => d.output_id != *cur,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            let compositor_moved_surface = match (&desired, &state.current_surface_output) {
+                (Some(d), Some(actual)) => *actual != d.output_id,
+                _ => false,
+            };
+            if state.closed || output_mismatch || compositor_moved_surface {
+                info!(
+                    "Re-initializing Wayland HUD overlay: {:?} -> {} (closed={}, mismatch={}, moved={})",
+                    act.target_output_name,
+                    desired
+                        .as_ref()
+                        .map(|d| format!("{} ({})", d.name, d.reason))
+                        .unwrap_or_else(|| "default".to_string()),
+                    state.closed,
+                    output_mismatch,
+                    compositor_moved_surface,
+                );
+                active = None;
+                state.current_surface_output = None;
+                state.closed = false;
+                let _ = conn.flush();
+            }
         }
 
         // Create Layer::Overlay click-through surface on demand
@@ -301,23 +886,31 @@ fn run_wayland_overlay(
             if let Ok(empty_region) = Region::new(&compositor) {
                 wl_surf.set_input_region(Some(empty_region.wl_region()));
             }
+            let target_wl_output = desired.as_ref().map(|d| &d.output);
             let layer = layer_shell.create_layer_surface(
                 &qh,
                 wl_surf,
                 Layer::Overlay,
                 Some("stagepulse-hud"),
-                None,
+                target_wl_output,
             );
             let (w, h) = apply_layer_layout(&layer, &cfg);
             state.width = w;
             state.height = h;
             state.configured = false;
+            state.closed = false;
+            state.current_surface_output = desired.as_ref().map(|d| d.output_id.clone());
             layer.commit();
 
-            while !state.configured && !stop.load(Ordering::Relaxed) {
+            while !state.configured && !state.closed && !stop.load(Ordering::Relaxed) {
                 event_queue
                     .blocking_dispatch(&mut state)
                     .map_err(|e| e.to_string())?;
+            }
+            if state.closed || stop.load(Ordering::Relaxed) {
+                state.closed = false;
+                thread::sleep(Duration::from_millis(60));
+                continue;
             }
 
             let raw_display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
@@ -328,7 +921,8 @@ fn run_wayland_overlay(
                     .ok_or("null wl_surface")?,
             ));
 
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
             let surface = unsafe {
                 instance
                     .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
@@ -338,13 +932,14 @@ fn run_wayland_overlay(
                     .map_err(|e| format!("wgpu surface: {e}"))?
             };
 
-            let adapter = pollster_block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-                ..Default::default()
-            }))
-            .map_err(|e| format!("wgpu adapter: {e}"))?;
+            let adapter =
+                pollster_block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: false,
+                    ..Default::default()
+                }))
+                .map_err(|e| format!("wgpu adapter: {e}"))?;
 
             let (device, queue) = pollster_block_on(
                 adapter.request_device(&wgpu::DeviceDescriptor::default()),
@@ -391,25 +986,32 @@ fn run_wayland_overlay(
             );
             let egui_ctx = egui::Context::default();
 
+            let target_name = desired.as_ref().map(|d| d.name.clone());
+            let target_id = desired.as_ref().map(|d| d.output_id.clone());
             info!(
-                "Started native Wayland wlr-layer-shell HUD ({}x{}, alpha={:?})",
-                surface_cfg.width, surface_cfg.height, alpha_mode
+                "Started native Wayland wlr-layer-shell HUD on {} ({}x{}, alpha={:?})",
+                desired
+                    .as_ref()
+                    .map(|d| format!("{} [{}]", d.name, d.reason))
+                    .unwrap_or_else(|| "default".to_string()),
+                surface_cfg.width,
+                surface_cfg.height,
+                alpha_mode
             );
 
             active = Some(ActiveSurface {
-                layer,
+                renderer,
                 surface,
                 surface_cfg,
                 device,
                 queue,
-                renderer,
                 egui_ctx,
-                applied_cfg: cfg,
+                applied_cfg: cfg.clone(),
+                target_output_id: target_id,
+                target_output_name: target_name,
+                layer,
             });
         }
-
-        let _ = event_queue.dispatch_pending(&mut state);
-        let _ = conn.flush();
 
         if let Some(act) = active.as_mut() {
             // Re-anchor / resize dynamically if user changed HUD sliders
@@ -424,7 +1026,7 @@ fn run_wayland_overlay(
                 state.width = w;
                 state.height = h;
                 act.layer.commit();
-                act.applied_cfg = cfg;
+                act.applied_cfg = cfg.clone();
             }
 
             let target_w = state.width.max(1) * state.scale_factor;
@@ -536,5 +1138,55 @@ fn pollster_block_on<F: std::future::Future>(fut: F) -> F::Output {
             Poll::Ready(val) => return val,
             Poll::Pending => thread::yield_now(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rbr_sim_window_beats_launcher_and_ignores_unrelated_apps() {
+        let sim = score_rbr_toplevel(
+            "richardburnsrally_sse.exe",
+            "Richard Burns Rally - DirectX9",
+            false,
+            false,
+            true,
+        )
+        .expect("RBR sim matches");
+        let launcher = score_rbr_toplevel("rsf_launcher.exe", "RSF Launcher", true, false, false)
+            .expect("launcher matches as fallback");
+        assert!(sim > launcher);
+        assert!(score_rbr_toplevel("stagepulse", "StagePulse", false, true, false).is_none());
+        assert!(score_rbr_toplevel("discord", "Discord", false, false, false).is_none());
+    }
+
+    #[test]
+    fn primary_output_heuristic_prefers_landscape_origin_high_refresh() {
+        let dp1 = score_primary_output((2560, 1440), (0, 0), 279_961, true);
+        let dp3 = score_primary_output((1440, 2560), (2560, -620), 74_971, false);
+        assert!(dp1 > dp3);
+    }
+
+    #[test]
+    fn parse_toplevel_state_decodes_flags() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&2u32.to_ne_bytes()); // activated
+        raw.extend_from_slice(&3u32.to_ne_bytes()); // fullscreen
+        assert_eq!(parse_toplevel_state(&raw), (false, true, true));
+    }
+
+    #[test]
+    fn zoolander_clients_json_finds_rbr_output_across_workspaces() {
+        let sample = "HELLO zoolander\nOK json\n[\
+            {\"app_id\":\"stagepulse\",\"title\":\"StagePulse\",\"output\":\"DP-3\",\"minimized\":false,\"focused\":true,\"fullscreen\":false},\
+            {\"app_id\":\"rsf_launcher.exe\",\"title\":\"RSF Launcher\",\"output\":\"DP-3\",\"minimized\":true,\"focused\":false,\"fullscreen\":false},\
+            {\"app_id\":\"richardburnsrally_sse.exe\",\"title\":\"Richard Burns Rally - DirectX9\",\"output\":\"DP-1\",\"minimized\":false,\"focused\":false,\"fullscreen\":true}\
+        ]\n";
+        assert_eq!(
+            parse_zoolander_clients_rbr_output(sample).as_deref(),
+            Some("DP-1")
+        );
     }
 }

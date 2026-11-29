@@ -21,7 +21,7 @@ pub fn show_viewport_overlay(ctx: &egui::Context, snap: &HudSnapshot, cfg: &HudC
         .with_mouse_passthrough(cfg.click_through_locked);
 
     let snap_copy = *snap;
-    let cfg_copy = *cfg;
+    let cfg_copy = cfg.clone();
 
     ctx.show_viewport_immediate(ViewportId::from_hash_of("stagepulse_hud_viewport"), builder, |ui, _class| {
         if !cfg_copy.click_through_locked {

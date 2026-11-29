@@ -57,11 +57,22 @@ impl HudAnchor {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorOption {
+    /// Compositor output name persisted in config (e.g. `"DP-1"`).
+    pub name: String,
+    /// Human-readable dropdown label (e.g. `"DP-1 (2560×1440 @ 280 Hz · GBT MO27Q28GR)"`).
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HudConfig {
     pub enabled: bool,
     pub layout: HudLayout,
     pub anchor: HudAnchor,
+    /// Target Wayland output name (e.g. `"DP-1"`). Empty = Auto (follow RBR / primary).
+    pub target_monitor: String,
     pub margin_x: i32,
     pub margin_y: i32,
     pub scale: f32,
@@ -79,6 +90,7 @@ impl Default for HudConfig {
             enabled: false,
             layout: HudLayout::FourCornerChassis,
             anchor: HudAnchor::BottomCenter,
+            target_monitor: String::new(),
             margin_x: 0,
             margin_y: 18,
             scale: 1.0,

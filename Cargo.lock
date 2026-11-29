@@ -2792,6 +2792,7 @@ dependencies = [
  "platform-io",
  "raw-window-handle",
  "serde",
+ "serde_json",
  "sim-telemetry",
  "smithay-client-toolkit 0.20.0",
  "telemetry-ui",

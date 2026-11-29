@@ -29,6 +29,7 @@ triple_buffer.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 egui-wgpu.workspace = true
 raw-window-handle = "0.6"
+serde_json.workspace = true
 smithay-client-toolkit = "0.20"
 wayland-client = "0.31"
 wgpu.workspace = true

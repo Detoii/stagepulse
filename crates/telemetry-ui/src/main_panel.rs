@@ -1,6 +1,6 @@
 //! 4-tab StagePulse main control panel (pure `egui` + `egui_plot`).
 
-use crate::hud::{HudAnchor, HudConfig, HudLayout, HudSnapshot, draw_hud_in_ui, hud_logical_size};
+use crate::hud::{HudAnchor, HudConfig, HudLayout, HudSnapshot, MonitorOption, draw_hud_in_ui, hud_logical_size};
 use crate::theme::{METRICS, PALETTE, mono};
 use crate::widgets::{ButtonVariant, CalloutKind, UiExt};
 use egui::{RichText, Ui};
@@ -74,6 +74,8 @@ pub struct UiRuntimeView<'a> {
     pub auto_record_live: &'a mut bool,
     pub has_unsaved_changes: bool,
     pub overlay_backend_label: &'a str,
+    pub hud_monitors: &'a [MonitorOption],
+    pub hud_active_monitor: &'a str,
 }
 
 pub fn draw_main_panel(
@@ -302,7 +304,7 @@ fn draw_live_telemetry_tab(
     ui.space_group();
     ui.columns(2, |cols| {
         cols[0].card("Live Grip & Chassis HUD Preview", |ui| {
-            let mut preview_cfg = *hud_cfg;
+            let mut preview_cfg = hud_cfg.clone();
             preview_cfg.scale = 1.0;
             let base_width = hud_logical_size(&preview_cfg).x;
             preview_cfg.scale = (ui.available_width() / base_width).clamp(0.7, 1.25);
@@ -814,9 +816,43 @@ fn draw_diagnostics_tab(
         // Left: In-Game HUD Overlay Controls
         cols[0].card("In-Game Click-Through HUD Overlay", |ui| {
             ui.muted_label(&format!("Active Overlay Host: {}", view.overlay_backend_label));
+            if !view.hud_active_monitor.is_empty() {
+                ui.label(
+                    RichText::new(format!("Resolved Output: {}", view.hud_active_monitor))
+                        .small()
+                        .color(PALETTE.accent),
+                );
+            }
             ui.space_group();
             ui.toggle_switch(&mut hud_cfg.enabled, "Show In-Game HUD Overlay");
             ui.space_group();
+            if !view.hud_monitors.is_empty() || !hud_cfg.target_monitor.is_empty() {
+                let selected_label = if hud_cfg.target_monitor.is_empty() {
+                    "Auto (Follow RBR)".to_string()
+                } else {
+                    view.hud_monitors
+                        .iter()
+                        .find(|m| m.name == hud_cfg.target_monitor)
+                        .map(|m| m.label.clone())
+                        .unwrap_or_else(|| format!("{} (disconnected)", hud_cfg.target_monitor))
+                };
+                egui::ComboBox::from_label("Target Monitor")
+                    .selected_text(selected_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut hud_cfg.target_monitor,
+                            String::new(),
+                            "Auto (Follow RBR)",
+                        );
+                        for mon in view.hud_monitors {
+                            ui.selectable_value(
+                                &mut hud_cfg.target_monitor,
+                                mon.name.clone(),
+                                mon.label.as_str(),
+                            );
+                        }
+                    });
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.label("Layout:");
                 for l in [

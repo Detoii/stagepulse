@@ -110,6 +110,8 @@ pub struct UiRuntimeView<'a> {
     pub tray_cfg: &'a mut TrayConfig,
     pub tray_available: bool,
     pub full_fps_when_unfocused: &'a mut bool,
+    pub native_refresh_rate: &'a mut bool,
+    pub chart_x_max: Option<f64>,
 }
 
 pub fn draw_main_panel(
@@ -410,7 +412,11 @@ fn draw_live_telemetry_tab(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.checkbox(view.full_fps_when_unfocused, "Full FPS when unfocused")
                     .on_hover_text(
-                        "Keep animating at 60 Hz even when another window (like RBR) is focused on your primary monitor.",
+                        "Keep animating at full speed even when another window (like RBR) is focused on your primary monitor.",
+                    );
+                ui.checkbox(view.native_refresh_rate, "Native refresh rate")
+                    .on_hover_text(
+                        "Sync chart rendering to your monitor's native VSync refresh rate (e.g. 75 Hz, 144 Hz, 280 Hz) instead of capping at 60 FPS.",
                     );
             });
         });
@@ -425,12 +431,13 @@ fn draw_live_trace_plot(
     view: &UiRuntimeView<'_>,
     plot_h: f32,
 ) -> egui_plot::PlotResponse<()> {
-    let x_max = view
+    let data_x_max = view
         .slip_history
         .last()
         .map(|p| p[0])
-        .unwrap_or(6.0)
-        .max(6.0);
+        .unwrap_or(0.0);
+    let head_x = view.chart_x_max.unwrap_or(data_x_max).max(data_x_max);
+    let x_max = head_x.max(6.0);
     let x_min = (x_max - 6.0).max(0.0);
     Plot::new("live_trace_plot")
         .height(plot_h)
@@ -457,8 +464,14 @@ fn draw_live_trace_plot(
                     PALETTE.accent_secondary,
                 ),
             ] {
+                let mut series = pts.to_vec();
+                if let Some(last) = series.last()
+                    && head_x > last[0]
+                {
+                    series.push([head_x, last[1]]);
+                }
                 plot_ui.line(
-                    Line::new(label, PlotPoints::from(pts.to_vec()))
+                    Line::new(label, PlotPoints::from(series))
                         .color(color)
                         .width(1.75)
                         .allow_band(false),
@@ -1267,6 +1280,8 @@ mod tests {
             tray_cfg: &mut tray_cfg,
             tray_available: true,
             full_fps_when_unfocused: &mut full_fps,
+            native_refresh_rate: &mut false,
+            chart_x_max: None,
         };
 
         let mut bounds_opt = None;
@@ -1347,6 +1362,8 @@ mod tests {
             tray_cfg: &mut tray_cfg,
             tray_available: true,
             full_fps_when_unfocused: &mut full_fps,
+            native_refresh_rate: &mut false,
+            chart_x_max: None,
         };
 
         let out = ctx.run_ui(

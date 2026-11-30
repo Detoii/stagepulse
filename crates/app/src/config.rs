@@ -22,9 +22,12 @@ pub struct AppConfig {
     /// When true, automatically records each live RBR stage run into `recordings/*.simrec`
     /// and splits cleanly on stage change or >5s idle. Defaults to `false`.
     pub auto_record_live: bool,
-    /// When true, keep the main GUI animating at full speed (~60 Hz) even while unfocused
+    /// When true, keep the main GUI animating at full speed even while unfocused
     /// (useful when keeping StagePulse visible on a secondary monitor while driving). Defaults to `false`.
     pub full_fps_when_unfocused: bool,
+    /// When true, render the live telemetry chart at the monitor's native VSync refresh rate
+    /// (e.g. 75 Hz, 144 Hz, 280 Hz) instead of pacing to 60 FPS. Defaults to `false`.
+    pub native_refresh_rate: bool,
 }
 
 impl Default for AppConfig {
@@ -39,6 +42,7 @@ impl Default for AppConfig {
             udp_relay_csv: String::new(),
             auto_record_live: false,
             full_fps_when_unfocused: false,
+            native_refresh_rate: false,
         }
     }
 }
@@ -93,5 +97,6 @@ layout = "TuningExpanded"
         assert!(cfg.tray.minimize_to_tray);
         assert!(!cfg.tray.start_in_tray);
         assert!(!cfg.full_fps_when_unfocused);
+        assert!(!cfg.native_refresh_rate);
     }
 }

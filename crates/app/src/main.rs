@@ -13,7 +13,7 @@ mod tray;
 use config::AppConfig;
 use eframe::egui;
 use raw_window_handle::{HasDisplayHandle as _, RawDisplayHandle};
-use runtime::{RuntimeCommand, StagePulseRuntime, parse_relay_csv};
+use runtime::{RuntimeCommand, StagePulseRuntime, TraceSample, parse_relay_csv};
 use single_instance::{AcquireOutcome, SingleInstanceGuard};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -24,7 +24,10 @@ use tracing::{info, warn};
 use tray::{TrayCommand, TrayController};
 
 const HISTORY_WINDOW_S: f64 = 6.0;
-const HISTORY_MAX_LEN: usize = 2048;
+const HISTORY_MAX_LEN: usize = 4096;
+const MAX_DISPLAY_EXTRAPOLATION_S: f64 = 0.05;
+const BASE_60_FPS_PERIOD: Duration = Duration::from_nanos(16_666_667);
+const BASE_60_FPS_VSYNC_LEAD: Duration = Duration::from_millis(2);
 const TOAST_LIFETIME: Duration = Duration::from_secs(3);
 const TOAST_FADE: Duration = Duration::from_millis(400);
 
@@ -106,25 +109,104 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_repaint_honors_unfocused_full_speed_toggle() {
-        let fast = Duration::from_millis(16);
+    fn adaptive_repaint_honors_unfocused_full_speed_and_native_refresh_toggles() {
+        let mut pacer = FramePacer::default();
+        let t0 = Instant::now();
+        // Native refresh rate enabled -> immediate VSync-paced repaint (`Duration::ZERO`)
         assert_eq!(
-            adaptive_repaint_delay(true, false, false, false, false, false, None),
+            adaptive_repaint_delay(true, false, true, false, true, false, false, None, &mut pacer, t0),
+            Duration::ZERO
+        );
+        assert_eq!(
+            adaptive_repaint_delay(true, false, false, true, true, false, false, None, &mut pacer, t0),
+            Duration::ZERO
+        );
+
+        // Base 60 FPS mode (native_refresh_rate = false) uses phase-locked 60 Hz pacing
+        let d0 = adaptive_repaint_delay(
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            None,
+            &mut pacer,
+            t0,
+        );
+        assert!(d0 > Duration::ZERO && d0 <= BASE_60_FPS_PERIOD);
+
+        // Unfocused without full_fps_when_unfocused stays throttled even if native_refresh_rate is on
+        assert_eq!(
+            adaptive_repaint_delay(true, false, false, false, true, false, false, None, &mut pacer, t0),
+            Duration::from_millis(330)
+        );
+        // Minimized or hidden windows stay throttled even if toggles are on
+        assert_eq!(
+            adaptive_repaint_delay(true, true, false, true, true, false, false, None, &mut pacer, t0),
             Duration::from_millis(330)
         );
         assert_eq!(
-            adaptive_repaint_delay(true, false, false, true, false, false, None),
-            fast
-        );
-        // Minimized or hidden windows should stay throttled even if toggle is on
-        assert_eq!(
-            adaptive_repaint_delay(true, true, false, true, false, false, None),
-            Duration::from_millis(330)
-        );
-        assert_eq!(
-            adaptive_repaint_delay(false, false, false, true, false, false, None),
+            adaptive_repaint_delay(false, false, false, true, true, false, false, None, &mut pacer, t0),
             Duration::from_millis(500)
         );
+    }
+
+    #[test]
+    fn frame_pacer_maintains_60fps_on_75hz_pulldown_and_early_input_redraws() {
+        // Simulate a 75 Hz VSync display (13.333 ms per VSync) with base 60 FPS target.
+        let vsync_75 = Duration::from_nanos(13_333_333);
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::default();
+        let mut now = t0;
+        let mut vsync_idx = 0u64;
+        let mut frame_times_ms = Vec::new();
+
+        for _ in 0..20 {
+            let delay = pacer.next_60fps_delay(now);
+            let wake = now + delay;
+            // Next VSync at or after `wake`
+            while t0 + vsync_75 * (vsync_idx as u32) < wake {
+                vsync_idx += 1;
+            }
+            let next_vsync = t0 + vsync_75 * (vsync_idx as u32);
+            frame_times_ms.push((next_vsync - now).as_secs_f64() * 1000.0);
+            now = next_vsync;
+        }
+        // Average over 20 frames (5 cycles of 4 frames per 5 VSyncs) must be ~60 FPS (16.67 ms), NOT 37.5 FPS (26.67 ms)!
+        let avg_ms = frame_times_ms.iter().sum::<f64>() / frame_times_ms.len() as f64;
+        assert!(
+            (avg_ms - 16.667).abs() < 0.2,
+            "expected ~60 FPS (16.67 ms avg) on 75 Hz display, got {avg_ms:.2} ms ({frame_times_ms:?})"
+        );
+
+        // Early input-driven redraw before scheduled deadline must preserve the deadline.
+        let mut pacer2 = FramePacer::default();
+        let d_initial = pacer2.next_60fps_delay(t0);
+        let early = t0 + Duration::from_millis(5);
+        let d_remaining = pacer2.next_60fps_delay(early);
+        assert_eq!(d_initial - Duration::from_millis(5), d_remaining);
+    }
+
+    #[test]
+    fn continuous_chart_display_time_advances_when_display_exceeds_engine_rate() {
+        // Engine stuck at 10.000 s while 280 Hz display advances in 3.57 ms steps
+        let mut prev = 10.000;
+        for step in 1..=6 {
+            let ui_now = 10.000 + (step as f64) * 0.00357;
+            let t = compute_chart_display_time(10.000, ui_now, prev);
+            assert!(
+                t > prev,
+                "expected smooth forward step at 280 Hz step {step}: prev={prev}, t={t}"
+            );
+            prev = t;
+        }
+        // Clamped if engine actually stalls > MAX_DISPLAY_EXTRAPOLATION_S
+        let stalled = compute_chart_display_time(10.000, 10.500, prev);
+        assert!((stalled - (10.000 + MAX_DISPLAY_EXTRAPOLATION_S)).abs() < 1e-9);
+        // Never regresses if a frame arrives slightly after clamp
+        assert_eq!(compute_chart_display_time(10.000, 10.010, stalled), stalled);
     }
 }
 
@@ -141,6 +223,9 @@ struct HostState {
     slip_history: VecDeque<[f64; 2]>,
     vcm_left_history: VecDeque<[f64; 2]>,
     vcm_right_history: VecDeque<[f64; 2]>,
+    trace_scratch: Vec<TraceSample>,
+    last_trace_t: f64,
+    last_chart_x_max: f64,
     last_sent_haptics: haptics_dsp::HapticConfig,
     last_sent_ctrl: platform_io::ControllerConfig,
     tray: TrayController,
@@ -181,9 +266,12 @@ impl HostState {
             wl_overlay,
             viewport_hud: overlay_viewport::ViewportHudState::default(),
             active_tab: MainTab::LiveTelemetry,
-            slip_history: VecDeque::with_capacity(512),
-            vcm_left_history: VecDeque::with_capacity(512),
-            vcm_right_history: VecDeque::with_capacity(512),
+            slip_history: VecDeque::with_capacity(2048),
+            vcm_left_history: VecDeque::with_capacity(2048),
+            vcm_right_history: VecDeque::with_capacity(2048),
+            trace_scratch: Vec::with_capacity(64),
+            last_trace_t: -1.0,
+            last_chart_x_max: 0.0,
             last_sent_haptics,
             last_sent_ctrl,
             tray,
@@ -239,6 +327,7 @@ impl HostState {
 struct StagePulseApp {
     host: Rc<RefCell<HostState>>,
     status_toast: Option<StatusToast>,
+    frame_pacer: FramePacer,
     is_wayland: bool,
     was_minimized: bool,
     restore_grace_until: Option<Instant>,
@@ -267,6 +356,7 @@ impl StagePulseApp {
         Self {
             host,
             status_toast: None,
+            frame_pacer: FramePacer::default(),
             is_wayland,
             was_minimized: false,
             restore_grace_until: None,
@@ -384,19 +474,43 @@ impl eframe::App for StagePulseApp {
         let snap = host.runtime.ui_rx.read().clone();
 
         if host.window_visible {
-            // Append rolling trace history
-            let t = snap.hud.time_s;
-            let peak_signed_slip = snap
-                .hud
-                .telem
-                .slip_pct
-                .into_iter()
-                .max_by(|a, b| a.abs().total_cmp(&b.abs()))
-                .unwrap_or(0.0) as f64
-                / 100.0;
-            push_ring(&mut host.slip_history, [t, peak_signed_slip]);
-            push_ring(&mut host.vcm_left_history, [t, snap.hud.left_vcm as f64]);
-            push_ring(&mut host.vcm_right_history, [t, snap.hud.right_vcm as f64]);
+            // Drain all 240–250 Hz engine trace samples since the previous frame so
+            // 60 FPS, 75 FPS pulldown, and 280+ FPS displays all preserve the full waveform.
+            let mut scratch = std::mem::take(&mut host.trace_scratch);
+            host.runtime
+                .drain_trace_samples_since(host.last_trace_t, &mut scratch);
+            if scratch.is_empty() && host.slip_history.is_empty() && snap.hud.time_s > 0.0 {
+                let peak_signed_slip = snap
+                    .hud
+                    .telem
+                    .slip_pct
+                    .into_iter()
+                    .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+                    .unwrap_or(0.0) as f64
+                    / 100.0;
+                scratch.push(TraceSample {
+                    time_s: snap.hud.time_s,
+                    peak_signed_slip,
+                    left_vcm: snap.hud.left_vcm as f64,
+                    right_vcm: snap.hud.right_vcm as f64,
+                });
+            }
+            for sample in &scratch {
+                push_ring(&mut host.slip_history, [sample.time_s, sample.peak_signed_slip]);
+                push_ring(&mut host.vcm_left_history, [sample.time_s, sample.left_vcm]);
+                push_ring(&mut host.vcm_right_history, [sample.time_s, sample.right_vcm]);
+                host.last_trace_t = sample.time_s;
+            }
+            host.trace_scratch = scratch;
+
+            // Advance the chart's live X edge monotonically using the shared engine clock
+            // so refresh rates above the engine publish rate (e.g. 280 Hz > 250 Hz) scroll smoothly.
+            let engine_t = host.last_trace_t.max(snap.hud.time_s);
+            let ui_now_s = now
+                .saturating_duration_since(host.runtime.start_time)
+                .as_secs_f64();
+            let chart_x_max = compute_chart_display_time(engine_t, ui_now_s, host.last_chart_x_max);
+            host.last_chart_x_max = chart_x_max;
 
             let slip_vec: Vec<[f64; 2]> = host.slip_history.iter().copied().collect();
             let lv_vec: Vec<[f64; 2]> = host.vcm_left_history.iter().copied().collect();
@@ -468,6 +582,8 @@ impl eframe::App for StagePulseApp {
                     tray_cfg: &mut host.cfg.tray,
                     tray_available,
                     full_fps_when_unfocused: &mut host.cfg.full_fps_when_unfocused,
+                    native_refresh_rate: &mut host.cfg.native_refresh_rate,
+                    chart_x_max: Some(chart_x_max),
                 };
 
                 draw_main_panel(
@@ -634,19 +750,27 @@ impl eframe::App for StagePulseApp {
             }
         }
         let viewport_hud_active = !uses_wl_overlay && host.viewport_hud.hud_visible;
+        let frame_now = Instant::now();
         let mut delay = adaptive_repaint_delay(
             host.window_visible,
             minimized,
             focused,
             host.cfg.full_fps_when_unfocused,
+            host.cfg.native_refresh_rate,
             viewport_hud_active,
             !uses_wl_overlay && host.cfg.hud.enabled,
             toast_repaint,
+            &mut self.frame_pacer,
+            frame_now,
         );
         if self.focus_retry_until.is_some() {
             delay = delay.min(Duration::from_millis(16));
         }
-        ctx.request_repaint_after(delay);
+        if delay.is_zero() {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(delay);
+        }
     }
 
     fn on_exit(&mut self) {
@@ -658,19 +782,69 @@ impl eframe::App for StagePulseApp {
     }
 }
 
+#[derive(Debug, Default)]
+struct FramePacer {
+    next_deadline: Option<Instant>,
+}
+
+impl FramePacer {
+    fn reset(&mut self) {
+        self.next_deadline = None;
+    }
+
+    /// Phase-locked 60 FPS deadline pacer that keeps 60 Hz locked without missing VSyncs
+    /// and maintains clean 3:2 pulldown (~60 FPS average) on mismatched monitors like 75 Hz.
+    fn next_60fps_delay(&mut self, now: Instant) -> Duration {
+        let deadline = match self.next_deadline {
+            Some(prev) if now < prev => prev,
+            Some(prev) => {
+                let candidate = prev + BASE_60_FPS_PERIOD;
+                if candidate <= now
+                    || now.saturating_duration_since(prev) > BASE_60_FPS_PERIOD * 2
+                {
+                    now + BASE_60_FPS_PERIOD - BASE_60_FPS_VSYNC_LEAD
+                } else {
+                    candidate
+                }
+            }
+            None => now + BASE_60_FPS_PERIOD - BASE_60_FPS_VSYNC_LEAD,
+        };
+        self.next_deadline = Some(deadline);
+        deadline.saturating_duration_since(now)
+    }
+}
+
+#[inline]
+fn compute_chart_display_time(engine_t: f64, ui_now_s: f64, prev_display_t: f64) -> f64 {
+    let clamped_ui = ui_now_s
+        .max(engine_t)
+        .min(engine_t + MAX_DISPLAY_EXTRAPOLATION_S);
+    clamped_ui.max(prev_display_t)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn adaptive_repaint_delay(
     window_visible: bool,
     minimized: bool,
     focused: bool,
     full_fps_when_unfocused: bool,
+    native_refresh_rate: bool,
     viewport_hud_active: bool,
     viewport_hud_enabled: bool,
     toast_repaint: Option<Duration>,
+    frame_pacer: &mut FramePacer,
+    now: Instant,
 ) -> Duration {
     let active_window = window_visible && !minimized;
     if (active_window && (focused || full_fps_when_unfocused)) || viewport_hud_active {
-        Duration::from_millis(16)
+        if native_refresh_rate {
+            frame_pacer.reset();
+            Duration::ZERO
+        } else {
+            frame_pacer.next_60fps_delay(now)
+        }
     } else {
+        frame_pacer.reset();
         let idle = if viewport_hud_enabled {
             Duration::from_millis(250)
         } else if window_visible {

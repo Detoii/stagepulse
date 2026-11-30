@@ -12,12 +12,13 @@ use sim_telemetry::{
     RbrFfbBridge, RbrFfbSource, RbrMemSample, RbrNgpReceiver, ReplayControl, ReplayUiState,
     SimRecPlayer, SimRecWriter, SyntheticBenchSource, TelemetrySnapshot, list_simrec_files,
 };
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use telemetry_ui::HudSnapshot;
@@ -44,6 +45,17 @@ pub enum RuntimeCommand {
 const UI_HUD_PUBLISH_INTERVAL: Duration = Duration::from_micros(3500);
 const CTRL_TICK_INTERVAL: Duration = Duration::from_millis(14);
 const NON_RBR_LOOP_SLEEP: Duration = Duration::from_millis(4);
+const TRACE_RING_WINDOW_S: f64 = 6.5;
+const TRACE_RING_MAX_LEN: usize = 4096;
+
+/// Single 240–250 Hz chart trace point published by the engine thread.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TraceSample {
+    pub time_s: f64,
+    pub peak_signed_slip: f64,
+    pub left_vcm: f64,
+    pub right_vcm: f64,
+}
 
 #[derive(Clone)]
 pub struct UiSharedSnapshot {
@@ -89,6 +101,8 @@ pub struct StagePulseRuntime {
     pub ui_rx: triple_buffer::Output<UiSharedSnapshot>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub hud_rx: Option<triple_buffer::Output<HudSnapshot>>,
+    pub start_time: Instant,
+    trace_ring: Arc<Mutex<VecDeque<TraceSample>>>,
     shutdown_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -99,14 +113,25 @@ impl StagePulseRuntime {
         let (ui_tx, ui_rx) = triple_buffer::triple_buffer(&UiSharedSnapshot::default());
         let (hud_tx, hud_rx) = triple_buffer::triple_buffer(&HudSnapshot::default());
         let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let start_time = Instant::now();
+        let trace_ring = Arc::new(Mutex::new(VecDeque::with_capacity(2048)));
 
         let init_cfg = initial.clone();
         let stop_clone = Arc::clone(&shutdown_flag);
+        let trace_clone = Arc::clone(&trace_ring);
 
         let worker = thread::Builder::new()
             .name("stagepulse-engine".to_string())
             .spawn(move || {
-                run_engine_loop(init_cfg, cmd_rx, ui_tx, hud_tx, stop_clone);
+                run_engine_loop(
+                    init_cfg,
+                    cmd_rx,
+                    ui_tx,
+                    hud_tx,
+                    trace_clone,
+                    start_time,
+                    stop_clone,
+                );
             })
             .expect("spawn stagepulse-engine thread");
 
@@ -114,8 +139,19 @@ impl StagePulseRuntime {
             cmd_tx,
             ui_rx,
             hud_rx: Some(hud_rx),
+            start_time,
+            trace_ring,
             shutdown_flag,
             worker: Some(worker),
+        }
+    }
+
+    /// Copies all engine trace samples newer than `after_t` in chronological order.
+    pub fn drain_trace_samples_since(&self, after_t: f64, out: &mut Vec<TraceSample>) {
+        out.clear();
+        if let Ok(ring) = self.trace_ring.lock() {
+            let idx = ring.partition_point(|s| s.time_s <= after_t);
+            out.extend(ring.iter().skip(idx).copied());
         }
     }
 
@@ -145,6 +181,8 @@ fn run_engine_loop(
     cmd_rx: Receiver<RuntimeCommand>,
     mut ui_tx: triple_buffer::Input<UiSharedSnapshot>,
     mut hud_tx: triple_buffer::Input<HudSnapshot>,
+    trace_ring: Arc<Mutex<VecDeque<TraceSample>>>,
+    start_time: Instant,
     shutdown: Arc<AtomicBool>,
 ) {
     let mut haptic_cfg = init_cfg.haptics;
@@ -268,7 +306,6 @@ fn run_engine_loop(
     // Controller I/O runtime (Auto -> DSX v3 if active, else Native HID)
     let mut controller = ControllerRuntime::default();
 
-    let start_time = Instant::now();
     let mut last_tick = Instant::now();
     let mut last_audio_retry = Instant::now();
     let mut last_ctrl_tick = Instant::now() - Duration::from_secs(1);
@@ -546,6 +583,24 @@ fn run_engine_loop(
             );
             hud_tx.write(hud);
 
+            let peak_signed_slip = telem
+                .slip_pct
+                .into_iter()
+                .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+                .unwrap_or(0.0) as f64
+                / 100.0;
+            if let Ok(mut ring) = trace_ring.lock() {
+                push_trace_sample(
+                    &mut ring,
+                    TraceSample {
+                        time_s: elapsed_s,
+                        peak_signed_slip,
+                        left_vcm: left_vcm as f64,
+                        right_vcm: right_vcm as f64,
+                    },
+                );
+            }
+
             ui_tx.write(UiSharedSnapshot {
                 hud,
                 active_source,
@@ -583,6 +638,31 @@ fn run_engine_loop(
 #[inline]
 fn should_publish_ui_hud(last_ui_pub: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last_ui_pub) >= UI_HUD_PUBLISH_INTERVAL
+}
+
+fn push_trace_sample(ring: &mut VecDeque<TraceSample>, sample: TraceSample) {
+    if !sample.time_s.is_finite() {
+        return;
+    }
+    if let Some(last) = ring.back_mut() {
+        if sample.time_s < last.time_s {
+            ring.clear();
+        } else if (sample.time_s - last.time_s).abs() < 1e-9 {
+            *last = sample;
+            return;
+        }
+    }
+    ring.push_back(sample);
+    let cutoff = sample.time_s - TRACE_RING_WINDOW_S;
+    while ring.front().is_some_and(|first| {
+        first.time_s < cutoff
+            && (cutoff - first.time_s > 1.0 || ring.get(1).is_some_and(|second| second.time_s < cutoff))
+    }) {
+        ring.pop_front();
+    }
+    while ring.len() > TRACE_RING_MAX_LEN {
+        ring.pop_front();
+    }
 }
 
 #[cfg(test)]

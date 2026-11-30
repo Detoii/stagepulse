@@ -1,6 +1,6 @@
 # RBR / NGP Force Feedback Internals & Lateral Dynamics Analysis
 
-Technical findings from reverse-engineering the RBR 1.02 SSE + NGP 7 force-feedback pipeline (`RichardBurnsRally_SSE.exe`, `NGP.dll`) and analyzing lateral/yaw dynamics across all 22 local `.simrec` recordings.
+Technical findings from reverse-engineering the RBR 1.02 SSE + NGP 7 force-feedback pipeline (`RichardBurnsRally_SSE.exe`, `NGP.dll`) and analyzing lateral/yaw dynamics across 22 baseline `.simrec` recordings.
 
 ---
 
@@ -47,7 +47,7 @@ Verified directly from `RichardBurnsRally_SSE.exe` and `Plugins/NGP.dll`:
 
 ## 3. Verified UDP Lateral & Yaw Sign Conventions
 
-Empirically verified across all 22 local `.simrec` recordings (ratios checked via numerical differentiation of `car.yaw` and `velocities.yaw` to within `±0.07%`):
+Empirically verified across 22 baseline `.simrec` recordings (ratios checked via numerical differentiation of `car.yaw` and `velocities.yaw` to within `±0.07%`):
 
 | Field | Units | Sign Convention | Verified Check |
 |---|---|---|---|
@@ -60,7 +60,7 @@ Empirically verified across all 22 local `.simrec` recordings (ratios checked vi
 
 ---
 
-## 4. Empirical Findings Across All 22 Local Recordings
+## 4. Empirical Findings Across Baseline Recordings
 
 ### 4.1 Why StagePulse Previously Missed Front Understeer
 
@@ -96,7 +96,7 @@ Key design rules proven by the 22-recording sweep:
 
 ---
 
-## 5. Remaining Gaps Where True FFB Still Beats Pure UDP (Future Recorder Option)
+## 5. True FFB & Wheel-Speed Bridge (`StagePulsePlugin.dll` + Linux Memory Fallback)
 
 Pure UDP lateral separation captures full front washout and rear slide with zero extra input plumbing (Linux & Windows). The remaining physical signals that **only** true FFB (`car + 0xAEC` / DirectInput `DICONSTANTFORCE`) can provide are:
 
@@ -130,7 +130,7 @@ To capture both **zero-quantization 4-wheel angular velocity (`wheel + 0xEA0`)**
 
 ### Empirical Live Gains Measured on Paired `.simrec` + `.ffb.csv` Runs
 
-Benchmarked on user's Peugeot 306 Maxi Kit Car runs on **Kolmenjarvet Tarmac 1 (`stage341`)** and **Barak Snow (`stage437`, studded tires `280 kPa`)**:
+Benchmarked on Peugeot 306 Maxi Kit Car runs on **Kolmenjarvet Tarmac 1 (`stage341`)** and **Barak Snow (`stage437`, studded tires `280 kPa`)**:
 
 | Signal / Metric | Pure UDP (8-seg + Yaw) | With `StagePulsePlugin.dll` (`omega` + Raw FFB) | Gain |
 |---|---:|---:|---|

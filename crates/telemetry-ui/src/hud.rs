@@ -1,5 +1,5 @@
-//! Verbatim `egui` implementation of the approved StagePulse Grip & Chassis HUD overlay
-//! (`docs/hud_mockup.html`). Zero dependency on `eframe`, `winit`, or Wayland.
+//! Pure `egui` implementation of the StagePulse Grip & Chassis HUD overlay.
+//! Zero dependency on `eframe`, `winit`, or Wayland.
 
 use crate::theme::PALETTE;
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};

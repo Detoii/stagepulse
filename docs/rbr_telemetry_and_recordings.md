@@ -36,7 +36,20 @@ timestamp_ms,gyro_x,gyro_y,gyro_z,accel_x,accel_y,accel_z,accel_mag,l2_raw,r2_ra
 - `l2_raw`, `r2_raw`: Raw `0..255` analog trigger positions from HID report.
 - `left_vcm`, `right_vcm`: Peak synthesized VCM drive amplitude (`0.0..1.0`) from the PipeWire/WASAPI 4-ch DSP callback (`ch2` / `ch3`).
 
-### 1.3 Offline `--hil-replay` CSV Format (`crates/app/src/main.rs`)
+### 1.3 Live `.ffb.csv` Sidecar Format (`crates/sim-telemetry/src/games/rbr_mem.rs`, `crates/app/src/runtime.rs`)
+
+Created lazily whenever `StagePulsePlugin.dll` (`SPFB` on `:6777`) or the Linux `process_vm_readv` fallback supplies live RBR memory samples during a `.simrec` recording.
+
+Header (`FFB_CSV_HEADER`):
+```text
+timestamp_ms,total_steps,ffb_torque_nm,ffb_sens,ffb_norm,fl_omega,fl_contact,fl_fx,fl_fy,fl_mu,fl_grip,fl_fcomb,fl_tlong,fr_omega,fr_contact,fr_fx,fr_fy,fr_mu,fr_grip,fr_fcomb,fr_tlong,rl_omega,rl_contact,rl_fx,rl_fy,rl_mu,rl_grip,rl_fcomb,rl_tlong,rr_omega,rr_contact,rr_fx,rr_fy,rr_mu,rr_grip,rr_fcomb,rr_tlong,fl_surf,fr_surf,rl_surf,rr_surf
+```
+
+- `timestamp_ms`, `total_steps`: Shared recording clock (`u64` ms) and RBR physics step counter matching `.simrec`.
+- `ffb_torque_nm`, `ffb_sens`, `ffb_norm`: Raw steering-column torque (`car + 0xAEC`), `ForceFeedbackSensitivity`, and NGP-scaled normalized FFB (`[-1, +1]`).
+- `<corner>_omega`, `<corner>_contact`, `<corner>_surf`: Continuous wheel angular velocity (`rad/s`), wheel ground-contact flag, and exact RBR material `Type` (`0..=5`, or `255` when unknown/airborne). (Stock RBR `fx/fy/mu/grip/fcomb/tlong` fields are `0.0` under NGP 7.)
+
+### 1.4 Offline `--hil-replay` CSV Format (`crates/app/src/main.rs`)
 
 Header:
 ```text
@@ -130,7 +143,7 @@ Every item below was discovered and verified directly against real 720.5 Hz RSF 
 
 ## 4. Empirical Surface Classification & Impact Calibration
 
-Validated across **22 local recordings** (~4.5M+ frames, 100% classification accuracy on pure Tarmac/Gravel/Snow stages):
+Validated across **22 baseline recordings** (~4.5M+ frames, 100% classification accuracy on pure Tarmac/Gravel/Snow stages):
 
 ### 4.1 Auto Surface Classifier (`rbr_ngp.rs`)
 1. **Studded Snow (`SurfaceType::Snow`) — checked FIRST via tire pressure:**
@@ -157,7 +170,7 @@ Validated across **22 local recordings** (~4.5M+ frames, 100% classification acc
 
 ---
 
-## 5. Car, Drivetrain & Tire Fingerprints (22 Recorded Runs)
+## 5. Car, Drivetrain & Tire Fingerprints (22 Baseline Runs)
 
 Because `car.index` is always `6` in RSF, you can reliably infer **engine placement, driven axle (FWD / RWD / AWD), tire compound, and suspension class** directly from telemetry:
 

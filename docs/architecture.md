@@ -1,6 +1,6 @@
 # Architecture & Design Blueprint: StagePulse — Cross-Platform Sim DualSense Haptics & HUD (`egui` / Rust)
 
-This blueprint incorporates your Windows handoff package (`README.md`, `DSX_v38_Bugs_and_Patch.md`, `DualSense_Haptics_Findings_and_PCM_Draft.md`, `DemoServer.cs`) and locks in the architectural choices for:
+StagePulse uses a split control/audio architecture covering:
 1. **Dual Output Architecture** — **Native Direct** (Windows & Linux, zero external dependencies) **and** **DSX Compatible** (Steam DSX v3 `DSX.Mod.v1` + Legacy v2 UDP, preserving DSX virtual Xbox 360 emulation, DSX Bluetooth audio/haptics, and **DSX Mods** page compatibility).
 2. **Cross-Platform In-Game HUD Overlay** — Pure `egui` HUD widgets rendered natively via **`wlr-layer-shell`** on Linux Wayland (floating cleanly over XWayland/Proton RBR) and transparent click-through **`eframe` viewports** on Windows and X11.
 3. **Bluetooth Handling** — Full wireless HD haptics + 3.5 mm audio via DSX v3 when in DSX mode, and automatic **Native Bluetooth Fallback** (native adaptive triggers + LEDs via Report `0x31` + DSP-mapped legacy rumble) when running Native mode wirelessly.
@@ -16,11 +16,11 @@ The architecture isolates the app into **4 lock-free execution domains** plus a 
 ```mermaid
 flowchart LR
     subgraph Telemetry["1. Telemetry Domain (Dedicated Thread)"]
-        RBR["RBR NGP UDP :6776 (664 B)"]
-        BENCH["Synthetic Bench / .rbrrec Replay"]
+        RBR["RBR NGP UDP :6776 (664 B) + SPFB :6777"]
+        BENCH["Synthetic Bench / .simrec Replay"]
         RELAY["Optional UDP Relay Forwarder"]
         RBR -->|"Raw bytes"| RELAY
-        RBR --> PARSE["Parser + Derived Slip / Damper / RPM"]
+        RBR --> PARSE["Parser + Derived Slip / Damper / Lateral / RPM"]
         BENCH --> PARSE
     end
 
@@ -56,10 +56,10 @@ flowchart LR
 ### Strict Real-Time & Concurrency Rules
 | Domain | Rate / Priority | Synchronization Contract |
 | :--- | :--- | :--- |
-| **Telemetry Thread** | Blocking UDP `recv_from` (50 ms timeout) or 60–120 Hz synthetic/replay tick | Publishes `Copy` `TelemetrySnapshot` to `triple_buffer` slots. Auto-idles cleanly if `TotalSteps` freezes or no packet arrives for >150 ms. |
+| **Telemetry Thread** | Blocking / 720.5 Hz drained UDP `recv_from` + `SPFB :6777` poll, or 60–120 Hz synthetic/replay tick | Publishes `Copy` `TelemetrySnapshot` to `triple_buffer` slots. Auto-idles cleanly if `TotalSteps` freezes or no packet arrives for >150 ms. |
 | **Audio DSP Thread** | OS real-time audio callback (`128–256` frames @ `48 kHz`) | **Strictly wait-free.** Zero heap allocations, zero mutexes, zero syscalls. Reads `TelemetrySnapshot` + `HapticConfig` from `triple_buffer`. Exports L/R grip peak meters **and** smoothed L/R rumble envelopes via `AtomicU32` (used both by UI meters and by Native BT rumble fallback!). |
-| **Controller Output Thread** | `60–125 Hz` loop + automatic reconnect | Owns the active `ControllerBackend` (`NativeHid`, `DsxV3Pipe`, or `DsxLegacyUdp`). Sends trigger/LED/rumble updates on change or keepalive heartbeat. In Native mode, reads Input Report `0x01` for battery + onboard IMU calibration. |
-| **UI & Overlay Domain** | Adaptive repaint (`60 Hz` active; `2–4 Hz` when unfocused & HUD off) | Never calls HID/Audio/UDP directly. Edits `RuntimeConfig` and pushes snapshots via `triple_buffer`; sends one-shot actions (quick pulse, VCM sweep, device switch) via bounded `crossbeam_channel`. |
+| **Controller Output Thread** | `125 Hz` (`<= 8 ms`) keepalive / `<= 24 ms`-paced trigger loop + automatic reconnect | Owns the active `ControllerBackend` (`NativeHid`, `DsxV3Pipe`, or `DsxLegacyUdp`). Sends trigger/LED/rumble updates on change or zero-flag USB audio keepalive heartbeat. In Native mode, reads Input Report `0x01` for battery + onboard IMU calibration. |
+| **UI & Overlay Domain** | Adaptive repaint (`60 Hz` or native refresh rate active; optional full-FPS or throttled when unfocused) | Never calls HID/Audio/UDP directly. Edits `RuntimeConfig` and pushes snapshots via `triple_buffer`; sends one-shot actions (quick pulse, VCM sweep, device switch) via bounded `crossbeam_channel`. |
 
 ---
 
@@ -68,13 +68,15 @@ flowchart LR
 Separating **Control Output** (triggers, LEDs, device status, legacy rumble) from **Haptic Audio Output** (4-ch 48 kHz procedural PCM) allows our procedural wheel-speed haptics engine to work across **every** setup—including DSX v3 with Xbox 360 emulation and Bluetooth!
 
 ```rust
-pub enum BackendMode {
+pub enum BackendPreference {
+    /// Auto-select DSX v3 if `DSX.Mod.v1` or DSX proxy is active; otherwise Native Direct HID.
+    Auto,
     /// Direct hidapi + 4-ch procedural audio (Windows & Linux, zero external apps)
     NativeDirect,
-    /// Official Steam DSX v3 Mod System (DSX.Mod.v1 Named Pipe, Windows)
-    DsxV3Pipe,
+    /// Official Steam DSX v3 Mod System (DSX.Mod.v1 Named Pipe / Unix Socket)
+    DsxV3,
     /// Legacy DSX v2 / DualSenseY-v2 UDP JSON (:6969, Windows/Wine)
-    DsxLegacyUdp { host: String, port: u16 },
+    DsxLegacyUdp,
 }
 ```
 
@@ -136,7 +138,7 @@ flowchart TD
    - Because the Wayland `smithay-client-toolkit` host uses `wgpu` + `egui-wgpu` cleanly via `raw-window-handle` (`wl_surface`), choosing **`wgpu`** as the rendering backend for `eframe` too keeps **one** GPU/shader stack across the entire binary (Vulkan on Linux, DX12/Vulkan on Windows) rather than maintaining both `glow`/EGL and `wgpu`.
    - *(Note: Verify DX12/Vulkan software fallback or `glow` optional Cargo feature only if targeting very old GPUs without Vulkan/DX12.)*
 
-### Proposed In-Game HUD Widgets (Modular & Toggleable)
+### In-Game HUD Widgets (Modular & Toggleable)
 Every widget in the HUD can be independently toggled, scaled, and opacity-adjusted from the main app:
 - **4-Corner Car / Wheel Slip Diagram:** Visual FL / FR / RL / RR tires lighting up proportionally (cyan/green for wheelspin, red/orange for brake lockup) with live slip % numbers.
 - **Pedal & Trigger Force Bars:** Throttle, Brake, Clutch, Handbrake bars alongside live **L2 / R2 adaptive trigger resistance/vibration** indicators.
@@ -149,13 +151,13 @@ Every widget in the HUD can be independently toggled, scaled, and opacity-adjust
 ## 4. Native Bluetooth Fallback & Procedural DSP Details
 
 ### A. Procedural 4-Ch PCM Haptics (`haptics-dsp`)
-Retains and extends the calibrated DSP architecture from `DualSense_Haptics_Findings_and_PCM_Draft.md`:
-- **Measured VCM Resonance Calibration:** Rear axle `54–78 Hz` (+ 25% `f/2` sub-harmonic, anchored around the Edge's measured `70 Hz` peak = `15.1×` original WAV force), Front axle `100–138 Hz` (+ `12–22 Hz` AM tire-scrub chatter), `+3.5 Hz` right-side fallback detune to prevent standing-wave mono collapse.
-- **Equal-Force Axle Compensation:** Default `rear_gain = 0.65–0.70`, `front_gain = 1.00` to equalize perceived force across the `70 Hz` vs `115 Hz` mechanical resonance ratio (~2.3×).
+Calibrated directly against DualSense Edge HIL IMU measurements (see [docs/dualsense_hil_report.md](dualsense_hil_report.md)):
+- **Measured VCM Resonance Calibration:** Rear axle `50–70 Hz` (+ 25% `f/2` sub-harmonic, anchored around the Edge's HIL-measured `60–65 Hz` mechanical resonance peak), Front axle `92–130 Hz` (+ `12–22 Hz` AM tire-scrub chatter), `+3.5 Hz` right-side fallback detune to prevent standing-wave mono collapse.
+- **Equal-Force Axle Compensation:** Default `rear_gain = 0.60`, `front_gain = 1.00` to equalize perceived force across the `50–70 Hz` vs `92–130 Hz` mechanical sensitivity ratio (`1.79×`).
 - **Composable Physics Layers:**
-  1. *Layer 1 — Wheel-Speed Slip Synth* (per-wheel signed slip: lockup vs. spin).
-  2. *Layer 2 — Suspension Damper / Curb Impulse* (high-pass filtered per-wheel `Damper.PistonVelocity` for curbs, crests, and jump landings).
-  3. *Layer 3 — Surface Texture* (bandpass-filtered noise modulated by speed & NGP surface type for gravel/snow).
+  1. *Layer 1 — Wheel-Speed Slip & Lateral Separation Synth* (per-wheel signed longitudinal slip + front understeer / rear oversteer separation).
+  2. *Layer 2 — Suspension Damper, Curb & Chassis Impact* (`74 → 50 Hz` kick thump on heavy bottom-outs/landings, `120 Hz` discrete curb/rut knock, and directional `66 → 40 Hz` chassis crash slam).
+  3. *Layer 3 — Surface Texture* (bandpass-filtered noise + stochastic stone micro-grains modulated by speed & per-wheel surface type).
 - **Soft Limiter & Silent Speaker:** Per-grip `(front + rear).tanh() * 0.94` on `ch2`/`ch3`, strict `0.0` on `ch0`/`ch1`.
 
 ### B. Native Bluetooth Rumble Fallback Mapper
@@ -169,30 +171,32 @@ When running in **Native Direct** mode over Bluetooth (where USB 4-ch audio is u
 
 ---
 
-## 5. Recommended Cargo Workspace Layout
+## 5. Cargo Workspace Layout
 
-Splitting into pure-logic crates vs. OS/UI crates makes 80% of the codebase unit-testable headlessly (even before RBR is installed):
+Splitting into pure-logic crates vs. OS/UI crates keeps the core telemetry, DSP, and protocol logic unit-testable headlessly:
 
 ```text
 stagepulse/
 ├── Cargo.toml
 ├── crates/
-│   ├── sim-telemetry/      # NGP 664-byte UDP parser, derived slip/damper/RPM,
-│   │                       # UDP relay forwarder, .rbrrec recorder/replayer,
-│   │                       # SyntheticBenchSource (7 patterns + stepped-sine + corner pulses)
-│   ├── haptics-dsp/        # Zero-alloc 4-ch procedural PCM synth, surface & damper layers,
+│   ├── sim-telemetry/      # NGP 664-byte UDP parser, bicycle-model lateral separation,
+│   │                       # RbrFfbBridge (SPFB :6777 + process_vm_readv), UDP relay,
+│   │                       # .simrec recorder/replayer, SyntheticBenchSource
+│   ├── haptics-dsp/        # Zero-alloc 4-ch procedural PCM synth, surface/damper/crash layers,
 │   │                       # BT rumble fallback mapper, 40-180 Hz IMU sweep generator
 │   ├── dualsense-proto/    # Pure Rust HID protocol: USB 0x02, BT 0x31+CRC32,
 │   │                       # native trigger opcodes, Input 0x01/0x31 battery & IMU parser
-│   ├── dsx-bridge/         # DSX v3 (DSX.Mod.v1 Named Pipe) + Legacy DSX v2 UDP (:6969)
-│   │                       # client, handshake, trigger/LED/rumble mapping
-│   ├── platform-io/        # hidapi hotplug manager, AudioBackend (cpal WASAPI/PipeWire),
-│   │                       # Linux PipeWire Pro-Audio & udev diagnostics, Windows WASAPI checks
-│   ├── telemetry-ui/             # Pure egui views: Main Dashboard, Tuning, Test Bench & IMU Sweep,
-│   │                       # Diagnostics, AND shared pure-egui HUD widgets (draw_hud)
-│   └── app/         # Entrypoint binary: eframe main app, Windows/X11 HUD viewport,
-│                           # Linux Wayland wlr-layer-shell overlay host, TOML profile storage
-└── packaging/              # Linux udev rules (054c:0ce6 & 054c:0df2), .desktop, DSX Mod metadata
+│   ├── dsx-bridge/         # DSX v3 (DSX.Mod.v1 Named Pipe / Unix Socket) + Legacy DSX v2 UDP (:6969)
+│   │                       # client, handshake, trigger/LED/rumble/haptics mapping
+│   ├── platform-io/        # hidapi hotplug & Proton keepalive manager, AudioEngine
+│   │                       # (native pipewire-rs on Linux w/ low-FIFO bounce, cpal WASAPI on Windows)
+│   ├── telemetry-ui/       # Pure egui views: Main Dashboard, Tuning, Test Bench & IMU Sweep,
+│   │                       # Diagnostics, tray config, AND shared pure-egui HUD widgets (draw_hud)
+│   └── app/                # Entrypoint binary, runtime loop, HIL lab CLI (--hil-* / --self-check),
+│                           # single-instance lock, system tray, RBR window/monitor tracker,
+│                           # Wayland wlr-layer-shell & Windows/X11 HUD hosts, TOML config
+├── plugins/rbr-stagepulse/ # Passive 32-bit Windows RBR plugin (StagePulsePlugin.dll, SPFB v2 :6777)
+└── packaging/              # Linux udev rules (054c:0ce6 & 054c:0df2)
 ```
 
 ---
@@ -202,46 +206,25 @@ stagepulse/
 | Platform / Area | Gotcha | Architectural Safeguard |
 | :--- | :--- | :--- |
 | **Linux HID** | `/dev/hidraw*` permission denied without udev rules; DualSense Edge (`0x0DF2`) often omitted | Ship udev rule with `TAG+="uaccess"` for **both** `054c:0ce6` and `054c:0df2`; detect & show actionable hint in Diagnostics tab. |
-| **Linux PipeWire** | DualSense often defaults to 2-ch stereo or mono profile, hiding `ch2`/`ch3` VCMs | Audio Doctor detects `< 4` channels and surfaces exact `wpctl`/`pactl` profile switch (`pro-audio` / `analog-surround-40`) + ALSA `PCM` unmute check. |
-| **Linux Wine/Proton + `hid-playstation`** | In-game RBR DirectInput FFB or Steam Input sends `evdev` rumble, flipping `valid_flag0` to `0xFF` and muting USB audio haptics | Re-assert `valid_flag0 = 0xFC` on HID heartbeat while driving; document disabling RBR FFB & Steam Input in setup checklist. |
-| **Linux Wayland vs XWayland** | `winit` cannot create click-through overlays above XWayland games; GNOME lacks `wlr-layer-shell` | Dedicated `smithay-client-toolkit` `wlr-layer-shell` HUD host (`Layer::Overlay` + empty `wl_region`) for KDE/Hyprland/Sway/wlroots, with automatic X11/windowed fallback on GNOME. |
+| **Linux PipeWire** | DualSense often defaults to 2-ch stereo or mono profile, hiding `ch2`/`ch3` VCMs; default cold open prefills ~46 ms internal USB FIFO | Audio Doctor detects `< 4` channels and surfaces `wpctl`/`pactl` profile guidance; `AudioEngine::start()` uses `buffer.requested()` (`v0_3_49`) and a `4 ms` silent fast-bounce to settle into the low-FIFO regime. |
+| **Linux Wine/Proton + `hid-playstation`** | Proton `winedevice.exe` shares `/dev/hidraw` and periodically sends legacy DS4 rumble `(0, 0)`, muting USB audio haptics | `pump_usb_audio_keepalive()` sends zero-flag `0x02` (`valid_flag0 = 0x00, valid_flag1 = 0x00`) every `<= 8 ms` to keep USB audio haptics locked open without touching triggers/LEDs. |
+| **Linux Wayland vs XWayland** | `winit` cannot create click-through overlays above XWayland games; GNOME lacks `wlr-layer-shell` | Dedicated `smithay-client-toolkit` `wlr-layer-shell` HUD host (`Layer::Overlay` + empty `wl_region`) for KDE/Hyprland/Sway/wlroots with target monitor tracking, and automatic X11/windowed fallback on GNOME. |
 | **Windows WASAPI / DSX** | Spatial Sound / SysFx mangles `ch2`/`ch3`; RBR FFB over DSX Xbox 360 emulation can conflict with haptics | Enumerate and validate 4-ch `48 kHz` `f32` endpoint (physical USB or DSX virtual audio); allow explicit audio endpoint dropdown in UI; never latch `AudioDeviceNotFound` permanently. |
 | **RBR UDP Port `6776`** | Exclusive bind blocks SimHub / other dashboards | Built-in zero-copy UDP Relay Forwarder configurable to arbitrary target ports. |
 
 ---
 
-## 7. Pre-RBR Refinement & Implementation Roadmap
-
-Since RBR is still downloading/installing, we can make rapid, verifiable progress immediately without needing the game running:
-
-1. **Refine & Verify Protocol Specs:**
-   - Fetch/verify the exact `Paliverse/DSX` `Mod System (DSX v3)` (`DSX.Mod.v1`) named-pipe spec and DSX Mods page requirements so `dsx-bridge` is exact from day one.
-   - Verify exact DualSense USB `0x02` / BT `0x31` firmware trigger effect byte layouts against `hid-playstation` & `libScePad` conventions.
-2. **Phase 1 — Workspace Scaffold + Hardware/DSP Validation:**
-   - Build `dualsense-proto`, `haptics-dsp`, and `platform-io` with unit tests + live hardware bench test on your DualSense Edge (confirming `hidraw`, PipeWire 4-ch `ch2/ch3` isolation, adaptive triggers, RGB LEDs, and BT fallback).
-3. **Phase 2 — `egui` Main App + Bench & IMU Calibration + Wayland/Win/X11 Overlay:**
-   - Build the full `telemetry-ui` + `app` driven by `SyntheticBenchSource` (7 wheel patterns, 60 s stepped-sine, instant corner pulses, and the automated **40–180 Hz IMU Resonance Sweep**).
-   - Verify the **Wayland `wlr-layer-shell` click-through HUD overlay** live on your Linux desktop (and test over an XWayland window!).
-4. **Phase 3 — Live RBR NGP Integration (Once Download Finishes):**
-   - Inspect your installed `Plugins/PhysicsNG/sdk/rbr.telemetry.data.TelemetryData.h`, implement the exact 664-byte `sim-telemetry` parser + `.rbrrec` stage recorder/replayer + UDP relay, and tune live on stages.
-5. **Phase 4 — Windows Build & DSX v3 Testing:**
-   - Cross-compile / build Windows `.exe` (via CI or Windows box), validate `DSX.Mod.v1` named pipe + DSX v3 virtual audio BT haptics + Windows click-through HUD, and prepare packaging for the DSX Mods page.
-
----
-
-## 8. Verified Specifications & Local Environment Audit
-
-### A. Verified `DSX.Mod.v1` Cross-Platform Wire Protocol (from `Paliverse/DSX` + Live Linux Probe)
+## 7. `DSX.Mod.v1` Cross-Platform Wire Protocol Reference
 
 1. **Transports (Identical Framing on Both OSes):**
    - **Windows:** Named Pipe `\\.\pipe\DSX.Mod.v1` — official SDK authenticates server process via `WinVerifyTrust` against Paliverse publisher cert thumbprint `0691743431BBA4BA653CFC51DB5AD257134B7FE3` (`TokenImpersonationLevel.Identification`, fail-closed).
-   - **Linux (verified live on DSX Linux beta):** Unix Domain Socket `$XDG_RUNTIME_DIR/dsx-linux/DSX.Mod.v1.sock` (mode `0600` inside `0700` dir; verify peer UID via `SO_PEERCRED`).
+   - **Linux:** Unix Domain Socket `$XDG_RUNTIME_DIR/dsx-linux/DSX.Mod.v1.sock` (mode `0600` inside `0700` dir; verify peer UID via `SO_PEERCRED`).
    - **Legacy fallback:** UDP `127.0.0.1:6969` (unauthenticated, same JSON instruction schema).
 2. **Exact Framing & Limits:**
    - Request & response: **`u32` little-endian byte length** (`1..=65_507`) followed by exact **UTF-8 JSON**.
    - Sequential request/response per open connection (max 128 instructions/packet, max 64 params/instruction, JSON depth ≤ 16).
    - **Root Envelope:** `{"ModId": "stagepulse.app", "Instructions": [ ... ]}` (`ModId`: 1–64 chars `[A-Za-z0-9._-]`; shows cleanly in DSX's Mod System live feed).
-   - **Real-world deserialization quirk (verified live):** On DSX Linux beta, `Devices[i].DeviceType` and `ConnectionType` return **integers** (`0`) instead of strings—our Rust `serde` deserializer must accept **either string or integer**!
+   - **Deserialization note:** On DSX Linux beta, `Devices[i].DeviceType` and `ConnectionType` can return **integers** (`0`) instead of strings—the Rust `serde` deserializer accepts **either string or integer**.
 3. **Key `InstructionType` Commands & Rate Limits:**
    - `0` (`GetDSXStatus`): Keepalive + queries `Devices[]`, battery, capability flags (`IsSupportAT`, `IsSupportLightBar`, `IsSupportPlayerLED`, `IsSupportRumble`, `IsSupportHaptics`, `IsSupportSpeaker`).
    - `1` (`TriggerUpdate`): `[ctrl_idx, trigger(1=L, 2=R), mode, ...params]` — use DSX v3.1+ modes exclusively:
@@ -268,39 +251,39 @@ Since RBR is still downloading/installing, we can make rapid, verifiable progres
    - **Startup UX:** Detect `$XDG_RUNTIME_DIR/dsx-linux/DSX.Mod.v1.sock` + `/run/dsx-proxy/active` automatically and default to **DSX v3 Mode** when DSX is active, or **Native Direct Mode** when DSX is not running.
 
 
----
-
-# UI/HUD & Tactile Physics Design Specification (Items 3 & 4)
 
 ---
 
-## Part 1: In-Game HUD & Main Window UI Design (Item 3)
+# HUD & Tactile Physics Specification
+
+---
+
+## Part 1: In-Game HUD & Main Window UI Design
 
 ### Design Philosophy: Show Only What RBR Hides
-Based on your cockpit screenshots (clean motorsport minimalism: stage timer top-right, distance top-left, steering/pedals bottom-left, circular speedo/gear/RPM bottom-right), our overlay deliberately **omits** speed, RPM, gear, and pedal inputs. Instead, it surfaces the **invisible tire & chassis dynamics** driving your DualSense:
+StagePulse's overlay deliberately **omits** speed, RPM, gear, and pedal inputs (already shown in standard cockpit HUDs). Instead, it surfaces the **invisible tire & chassis dynamics** driving the DualSense:
 
 1. **4-Corner Bi-Directional Wheel Slip Pods (`FL`, `FR`, `RL`, `RR`):**
    - **Center-zero fill:** Grows **upward** in yellow/cyan for **wheelspin** (`+slip`), and **downward** in orange/red for **brake lockup** (`-slip`, pulsing red border above ~55–60% lockup).
    - **Toggleable numeric readout:** Either signed `% slip` or **wheel speed delta (`Δ km/h`)** relative to car ground speed (instantaneous lockup/spin magnitude).
 2. **Outer Suspension Travel & Impact Rails (4 px vertical bar beside each tire):**
-   - Solves "how to visualize suspension without clutter" the same way MoTeC/WRC dashes do:
-   - **Height = Spring deflection:** Full droop (airborne over a crest) drops to an empty dashed outline so you instantly see unloaded tires; bump-stop compression fills to the top.
+   - **Height = Spring deflection:** Full droop (airborne over a crest) drops to an empty dashed outline so unloaded tires are immediately visible; bump-stop compression fills to the top.
    - **Flash = Damper velocity spike:** Flashes warm amber/white for ~120 ms on curb hits, ruts, or jump landings.
 3. **Micro Surface Badge (`TARMAC` / `GRAVEL` / `SNOW` / `AIRBORNE`):**
-   - Single-word badge showing the active road texture profile (and visibly flipping to `AIRBORNE` when all 4 wheels droop!).
+   - Single-word badge showing the active road texture profile (and visibly flipping to `AIRBORNE` when all 4 wheels droop).
 4. **Optional Actuator Mirror Strip (`L2` | `L-VCM` | `R-VCM` | `R2`):**
-   - Toggleable 4-bar strip at the bottom of the HUD—invaluable while tuning sensitivity or recording gameplay clips, one click to hide once dialed in.
+   - Toggleable 4-bar strip at the bottom of the HUD for tuning sensitivity or gameplay capture.
 5. **Three Built-In Layout Presets (all shared pure `egui`):**
-   - **4-Corner Chassis (~188×145 px):** Default—slots cleanly into the dead space on the dashboard between your pedal bars and circular speedo.
+   - **4-Corner Chassis (~188×145 px):** Default—slots cleanly into the dashboard dead space between pedal bars and speedometer.
    - **Horizontal Slip Strip (~265×42 px):** Ultra-low-profile strip for top/bottom windshield edge.
    - **Tuning Expanded (~320×145 px):** Adds per-wheel `Δ km/h` speed bars + active `L2`/`R2` trigger mode readouts for stage tuning.
 
 ### Main Control Window Layout (`eframe`)
-Keep the tuning app clean, dark-themed, and organized into **4 tabs**:
+Organized into **4 tabs** (`MainTab` in `telemetry-ui`):
 1. **Live Telemetry:** Large 4-corner grip/suspension view + rolling `egui_plot` waveforms (4-wheel slip + damper spikes + L/R VCM output).
 2. **Tactile Tuning & Profiles:** Preset selector (*Tarmac*, *Gravel*, *Snow*, *DualSense Edge* / *Standard*), Adaptive Trigger Philosophy selector, 3-layer Haptics mixer (Slip / Suspension / Surface gains + sidechain ducking slider), and RPM Shift Lightbar thresholds.
-3. **Bench & IMU Calibration:** Your 7 wheel patterns + 60 s stepped-sine + quick corner pulse buttons from `DemoServer.cs`, plus the automated **40–180 Hz VCM Resonance Sweep** using the DualSense's onboard IMU.
-4. **Overlay & Diagnostics:** HUD preset/opacity/scale/anchor controls (live Wayland `wlr-layer-shell` margin sliders + Windows/X11 Lock/Unlock drag toggle), Backend selector (*Auto*, *Native Direct*, *DSX v3 `DSX.Mod.v1`*, *DSX Legacy UDP*), PipeWire/WASAPI 4-ch sink picker, UDP Relay (`6776 → ...`), and `.rbrrec` stage recorder/replayer.
+3. **Bench & IMU Calibration:** 7 wheel patterns + 60 s stepped-sine + quick corner pulse buttons, plus the automated **40–180 Hz VCM Resonance Sweep** using the DualSense's onboard IMU.
+4. **Overlay & Diagnostics:** HUD preset/opacity/scale/anchor/target-monitor controls (live Wayland `wlr-layer-shell` margin sliders + Windows/X11 Lock/Unlock drag toggle), Backend selector (*Auto*, *Native Direct*, *DSX v3*, *DSX Legacy UDP*), PipeWire/WASAPI 4-ch sink picker, UDP Relay (`6776 → ...`), `.simrec` stage recorder/replayer, and `StagePulsePlugin.dll` / FFB bridge status.
 
 ---
 
@@ -336,8 +319,8 @@ flowchart LR
         S["Surface Type + Ground Speed"]
     end
 
-    W --> L1["Layer 1: Slip Synth (Front 100-138Hz AM / Rear 54-78Hz+Sub)"]
-    D --> L2["Layer 2: Suspension Impacts (38-65Hz 25-60ms Thump + 140Hz Curb Tick)"]
+    W --> L1["Layer 1: Slip Synth (Front 92-130Hz AM / Rear 50-70Hz+Sub)"]
+    D --> L2["Layer 2: Suspension Impacts (74->50Hz Thump + 120Hz Curb Tick)"]
     S --> L3["Layer 3: Surface Texture (Gravel 115-175Hz Grains / Snow 75-110Hz)"]
 
     L1 -->|"Sidechain: ducks surface 60-80% during slip"| DUCK["Surface Ducker"]
@@ -353,8 +336,8 @@ flowchart LR
 
 | Layer | Spectral Band & Synthesis | Temporal Envelope | Per-Grip Budget | Why It Separates Cleanly |
 | :--- | :--- | :--- | :--- | :--- |
-| **Layer 1: Wheel Slip** *(Continuous Primary)* | **Rear:** `54–78 Hz` + 25% `f/2` sub-harmonic (calibrated to measured `70 Hz` Edge peak, default `rear_gain = 0.68`)<br>**Front:** `100–138 Hz` + `12–22 Hz` AM chatter (`front_gain = 1.00`)<br>`+3.5 Hz` right-side fallback detune | Smooth `8 ms` attack/release, perceptual `norm^0.75` curve | Up to `~0.70` continuous | Tonal + rhythmic AM modulation—instantly readable as grip loss. |
-| **Layer 2: Suspension & Impacts** *(Transient Percussion)* | **Heavy compressions / jump landings:** Damped `38–60 Hz` half-sine/decaying thump (`30–65 ms`) triggered by positive `Damper.PistonVelocity` spikes.<br>**Sharp tarmac curbs / ruts:** Short `135–155 Hz` transient tick (`10–18 ms`) layered with low thump. | Instant attack (`<2 ms`), fast exponential decay, zero steady drone | Up to `~0.85` peak burst | Short percussive impulses cut right through continuous slip for 30 ms and vanish—no muddying! |
+| **Layer 1: Wheel Slip** *(Continuous Primary)* | **Rear:** `50–70 Hz` + 25% `f/2` sub-harmonic (calibrated to HIL-measured `60–65 Hz` Edge peak, default `rear_gain = 0.60`)<br>**Front:** `92–130 Hz` + `12–22 Hz` AM chatter (`front_gain = 1.00`)<br>`+3.5 Hz` right-side fallback detune | Smooth `8 ms` attack/release, perceptual `norm^0.75` curve, `0.10` stiction breakaway floor | Up to `~0.70` continuous | Tonal + rhythmic AM modulation—instantly readable as grip loss. |
+| **Layer 2: Suspension, Curbs & Chassis Crashes** *(Transient Percussion)* | **Heavy compressions / jump landings:** Swept `74 → 50 Hz` kick thump through the `60–65 Hz` resonance peak.<br>**Sharp tarmac curbs / ruts:** Crisp `120 Hz` knock (`14 ms` decay, `8.1 ms` mechanical rise).<br>**Chassis crashes (`> 5.5 G`):** Coherent `66 → 40 Hz` body slam + `95 Hz` crunch. | Instant attack (`<2 ms`), fast exponential decay, zero steady drone; momentary `-80%` slip / `-92%` surface ducking | Up to `~1.02` peak burst | Short percussive impulses cut right through continuous slip and vanish—no muddying. |
 | **Layer 3: Road Surface Texture** *(Subtle Ambient Bed)* | **Tarmac:** Near-silent (`0–4%` subtle high-speed tire hum + occasional expansion-joint micro-clicks).<br>**Gravel:** Bandpass-filtered noise (`115–175 Hz`) + stochastic **"stone ping" micro-grains** (`130–180 Hz`, `8–15 ms` envelopes triggered at speed-proportional Poisson rate!).<br>**Snow:** Soft low-mid velvet rustle (`75–110 Hz`, very low amplitude). | Low-level steady granular bed (`0.06–0.18` max amplitude) | Capped at `0.18` | Granular/stochastic texture feels like loose stones rather than a tonal hum—and stays quiet. |
 
 ### 2. Two Signature Rally-Specific Mixing Rules

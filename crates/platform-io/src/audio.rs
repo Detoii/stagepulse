@@ -5,9 +5,98 @@
 
 use haptics_dsp::HapticConfig;
 use sim_telemetry::TelemetrySnapshot;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use thiserror::Error;
+use tracing::warn;
+
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Shared wait-free/lightweight liveness state between the audio callback thread and `AudioEngine`.
+#[derive(Default)]
+pub(crate) struct StreamWatchdog {
+    exited: AtomicBool,
+    streaming: AtomicBool,
+    process_count: AtomicU64,
+    fault_reason: Mutex<Option<String>>,
+}
+
+impl StreamWatchdog {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn record_process(&self) {
+        self.process_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn set_streaming(&self, active: bool) {
+        self.streaming.store(active, Ordering::Release);
+    }
+
+    fn set_fault(&self, reason: String) {
+        self.streaming.store(false, Ordering::Release);
+        if let Ok(mut slot) = self.fault_reason.lock()
+            && slot.is_none()
+        {
+            *slot = Some(reason);
+        }
+    }
+
+    fn mark_exited(&self) {
+        self.streaming.store(false, Ordering::Release);
+        self.exited.store(true, Ordering::Release);
+    }
+
+    fn take_fault(&self) -> Option<String> {
+        self.fault_reason.lock().ok().and_then(|mut s| s.take())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WatchdogVerdict {
+    Healthy { process_count: u64, progressed: bool },
+    Faulted(String),
+}
+
+fn evaluate_watchdog(
+    watchdog: &StreamWatchdog,
+    last_process_count: u64,
+    elapsed_since_progress: Duration,
+    stall_timeout: Duration,
+) -> WatchdogVerdict {
+    if watchdog.exited.load(Ordering::Acquire) {
+        let reason = watchdog
+            .take_fault()
+            .unwrap_or_else(|| "Audio haptic stream disconnected unexpectedly".to_string());
+        return WatchdogVerdict::Faulted(reason);
+    }
+
+    let count = watchdog.process_count.load(Ordering::Acquire);
+    if count != last_process_count {
+        return WatchdogVerdict::Healthy {
+            process_count: count,
+            progressed: true,
+        };
+    }
+
+    if elapsed_since_progress >= stall_timeout {
+        let reason = watchdog.take_fault().unwrap_or_else(|| {
+            if watchdog.streaming.load(Ordering::Acquire) {
+                "4-ch haptic audio stream stalled — reconnecting...".to_string()
+            } else {
+                "4-ch haptic audio stream suspended/paused — reconnecting...".to_string()
+            }
+        });
+        return WatchdogVerdict::Faulted(reason);
+    }
+
+    WatchdogVerdict::Healthy {
+        process_count: count,
+        progressed: false,
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -117,12 +206,19 @@ mod backend {
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::{self, JoinHandle};
-    use tracing::{info, warn};
+    use tracing::info;
 
     pub struct AudioStreamHandle {
         quit_tx: pw::channel::Sender<()>,
         stop_flag: Arc<AtomicBool>,
+        watchdog: Arc<StreamWatchdog>,
         handle: Option<JoinHandle<()>>,
+    }
+
+    impl AudioStreamHandle {
+        pub(crate) fn watchdog(&self) -> &Arc<StreamWatchdog> {
+            &self.watchdog
+        }
     }
 
     impl Drop for AudioStreamHandle {
@@ -525,15 +621,25 @@ mod backend {
         let (quit_tx, quit_rx) = pw::channel::channel::<()>();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_cb = Arc::clone(&stop_flag);
+        let watchdog = StreamWatchdog::new();
+        let watchdog_cb = Arc::clone(&watchdog);
 
         let handle = thread::Builder::new()
             .name("stagepulse-pw-audio".to_string())
             .spawn(move || {
-                if let Err(e) =
-                    run_pw_thread(&target_node, quit_rx, stop_cb, telem_rx, cfg_rx, meters)
-                {
+                if let Err(e) = run_pw_thread(
+                    &target_node,
+                    quit_rx,
+                    stop_cb,
+                    Arc::clone(&watchdog_cb),
+                    telem_rx,
+                    cfg_rx,
+                    meters,
+                ) {
                     warn!("PipeWire haptic stream stopped: {e}");
+                    watchdog_cb.set_fault(e);
                 }
+                watchdog_cb.mark_exited();
             })
             .map_err(|e| AudioError::StreamError(e.to_string()))?;
 
@@ -543,6 +649,7 @@ mod backend {
             AudioStreamHandle {
                 quit_tx,
                 stop_flag,
+                watchdog,
                 handle: Some(handle),
             },
             AudioHealth {
@@ -563,6 +670,7 @@ mod backend {
         telem_rx: triple_buffer::Output<TelemetrySnapshot>,
         cfg_rx: triple_buffer::Output<HapticConfig>,
         meters: Arc<AudioMetersAtomic>,
+        watchdog: Arc<StreamWatchdog>,
         scratch: Vec<f32>,
     }
 
@@ -570,6 +678,7 @@ mod backend {
         target_node: &str,
         quit_rx: pw::channel::Receiver<()>,
         stop_flag: Arc<AtomicBool>,
+        watchdog: Arc<StreamWatchdog>,
         telem_rx: triple_buffer::Output<TelemetrySnapshot>,
         cfg_rx: triple_buffer::Output<HapticConfig>,
         meters: Arc<AudioMetersAtomic>,
@@ -593,6 +702,11 @@ mod backend {
                 *pw::keys::MEDIA_ROLE => "Game",
                 *pw::keys::AUDIO_CHANNELS => "4",
                 "target.object" => target_node,
+                // Never let WirePlumber silently fall back to 2-ch desktop speakers or remix
+                // 4-ch DualSense haptics when the DualSense ALSA node resets (e.g. Proton/udev).
+                "node.dont-fallback" => "true",
+                "node.dont-move" => "true",
+                *pw::keys::STREAM_DONT_REMIX => "true",
                 *pw::keys::NODE_LATENCY => "128/48000",
                 "channelmix.disable" => "true",
             },
@@ -604,13 +718,69 @@ mod backend {
             telem_rx,
             cfg_rx,
             meters,
+            watchdog,
             scratch: vec![0.0f32; 4 * 2048],
         };
 
+        let ml_state = mainloop.clone();
+        let stop_state = Arc::clone(&stop_flag);
+        let ml_param = mainloop.clone();
+        let stop_param = Arc::clone(&stop_flag);
+        let stop_proc = Arc::clone(&stop_flag);
+
         let _listener = stream
             .add_local_listener_with_user_data(user_data)
+            .state_changed(move |_stream, ud, old, new| match new {
+                pw::stream::StreamState::Streaming => {
+                    ud.watchdog.set_streaming(true);
+                }
+                pw::stream::StreamState::Paused | pw::stream::StreamState::Connecting => {
+                    ud.watchdog.set_streaming(false);
+                }
+                pw::stream::StreamState::Unconnected => {
+                    ud.watchdog.set_streaming(false);
+                    if old != pw::stream::StreamState::Unconnected
+                        && !stop_state.load(Ordering::Relaxed)
+                    {
+                        ud.watchdog
+                            .set_fault("PipeWire haptic stream disconnected".to_string());
+                        stop_state.store(true, Ordering::Relaxed);
+                        ml_state.quit();
+                    }
+                }
+                pw::stream::StreamState::Error(msg) => {
+                    let reason = if msg.is_empty() {
+                        "PipeWire haptic stream error".to_string()
+                    } else {
+                        format!("PipeWire haptic stream error: {msg}")
+                    };
+                    warn!("{reason}");
+                    ud.watchdog.set_fault(reason);
+                    stop_state.store(true, Ordering::Relaxed);
+                    ml_state.quit();
+                }
+            })
+            .param_changed(move |_stream, ud, id, param| {
+                if id != libspa_sys::SPA_PARAM_Format {
+                    return;
+                }
+                let Some(pod) = param else {
+                    return;
+                };
+                let mut info = spa::param::audio::AudioInfoRaw::new();
+                if info.parse(pod).is_ok() && info.channels() != 0 && info.channels() != 4 {
+                    let reason = format!(
+                        "PipeWire negotiated {} channels instead of 4 — refusing non-DualSense fallback",
+                        info.channels()
+                    );
+                    warn!("{reason}");
+                    ud.watchdog.set_fault(reason);
+                    stop_param.store(true, Ordering::Relaxed);
+                    ml_param.quit();
+                }
+            })
             .process(move |stream, ud| {
-                if stop_flag.load(Ordering::Relaxed) {
+                if stop_proc.load(Ordering::Relaxed) {
                     return;
                 }
                 let Some(mut buffer) = stream.dequeue_buffer() else {
@@ -642,6 +812,9 @@ mod backend {
                     let m = ud.synth.process(&mut ud.scratch[..samples], &telem, &cfg);
                     ud.meters
                         .store(m.left_peak, m.right_peak, m.surface_duck_factor);
+                    if frames > 0 {
+                        ud.watchdog.record_process();
+                    }
 
                     for (i, &val) in ud.scratch[..samples].iter().enumerate() {
                         let off = i * 4;
@@ -705,10 +878,42 @@ mod backend {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{SampleFormat, Stream, StreamConfig};
     use haptics_dsp::DualSenseHapticSynth;
-    use tracing::{info, warn};
+    use tracing::info;
 
     pub struct AudioStreamHandle {
         _stream: Stream,
+        watchdog: Arc<StreamWatchdog>,
+    }
+
+    impl AudioStreamHandle {
+        pub(crate) fn watchdog(&self) -> &Arc<StreamWatchdog> {
+            &self.watchdog
+        }
+    }
+
+    fn process_cpal_frames(
+        synth: &mut DualSenseHapticSynth,
+        telem_rx: &mut triple_buffer::Output<TelemetrySnapshot>,
+        cfg_rx: &mut triple_buffer::Output<HapticConfig>,
+        meters: &AudioMetersAtomic,
+        watchdog: &StreamWatchdog,
+        out_4ch: &mut [f32],
+    ) {
+        let mut telem = *telem_rx.read();
+        let latched = meters.take_latched_impacts();
+        for i in 0..4 {
+            telem.impact_intensity[i] = telem.impact_intensity[i].max(latched[i]);
+        }
+        let latched_crash = meters.take_latched_chassis_crash();
+        for i in 0..2 {
+            telem.chassis_crash[i] = telem.chassis_crash[i].max(latched_crash[i]);
+        }
+        let cfg = *cfg_rx.read();
+        let m = synth.process(out_4ch, &telem, &cfg);
+        meters.store(m.left_peak, m.right_peak, m.surface_duck_factor);
+        if !out_4ch.is_empty() {
+            watchdog.record_process();
+        }
     }
 
     pub fn detect_dsx_audio_loopback() -> bool {
@@ -821,25 +1026,29 @@ mod backend {
         let channels = config.channels;
         let mut synth = DualSenseHapticSynth::new(sample_rate as f32);
         let mut scratch: Vec<f32> = Vec::with_capacity(4 * 1024);
+        let watchdog = StreamWatchdog::new();
+        let wd_cb = Arc::clone(&watchdog);
+        let wd_err = Arc::clone(&watchdog);
 
-        let err_fn = |err| warn!("WASAPI output stream error: {err}");
+        let err_fn = move |err| {
+            let msg = format!("WASAPI output stream error: {err}");
+            warn!("{msg}");
+            wd_err.set_fault(msg);
+            wd_err.mark_exited();
+        };
         let stream = match sample_format {
             SampleFormat::F32 => device
                 .build_output_stream(
                     config,
                     move |data: &mut [f32], _| {
-                        let mut telem = *telem_rx.read();
-                        let latched = meters.take_latched_impacts();
-                        for i in 0..4 {
-                            telem.impact_intensity[i] = telem.impact_intensity[i].max(latched[i]);
-                        }
-                        let latched_crash = meters.take_latched_chassis_crash();
-                        for i in 0..2 {
-                            telem.chassis_crash[i] = telem.chassis_crash[i].max(latched_crash[i]);
-                        }
-                        let cfg = *cfg_rx.read();
-                        let m = synth.process(data, &telem, &cfg);
-                        meters.store(m.left_peak, m.right_peak, m.surface_duck_factor);
+                        process_cpal_frames(
+                            &mut synth,
+                            &mut telem_rx,
+                            &mut cfg_rx,
+                            &meters,
+                            &wd_cb,
+                            data,
+                        );
                     },
                     err_fn,
                     None,
@@ -853,18 +1062,14 @@ mod backend {
                             scratch.resize(data.len(), 0.0);
                         }
                         let slice = &mut scratch[..data.len()];
-                        let mut telem = *telem_rx.read();
-                        let latched = meters.take_latched_impacts();
-                        for i in 0..4 {
-                            telem.impact_intensity[i] = telem.impact_intensity[i].max(latched[i]);
-                        }
-                        let latched_crash = meters.take_latched_chassis_crash();
-                        for i in 0..2 {
-                            telem.chassis_crash[i] = telem.chassis_crash[i].max(latched_crash[i]);
-                        }
-                        let cfg = *cfg_rx.read();
-                        let m = synth.process(slice, &telem, &cfg);
-                        meters.store(m.left_peak, m.right_peak, m.surface_duck_factor);
+                        process_cpal_frames(
+                            &mut synth,
+                            &mut telem_rx,
+                            &mut cfg_rx,
+                            &meters,
+                            &wd_cb,
+                            slice,
+                        );
                         for (dst, &src) in data.iter_mut().zip(slice.iter()) {
                             *dst = (src.clamp(-1.0, 1.0) * (i16::MAX as f32)) as i16;
                         }
@@ -883,10 +1088,14 @@ mod backend {
         stream
             .play()
             .map_err(|e| AudioError::StreamError(e.to_string()))?;
+        watchdog.set_streaming(true);
         info!("Started WASAPI 4-ch stream on '{dev_name}' ({sample_rate} Hz, {sample_format:?})");
 
         Ok((
-            AudioStreamHandle { _stream: stream },
+            AudioStreamHandle {
+                _stream: stream,
+                watchdog,
+            },
             AudioHealth {
                 connected: true,
                 node_name: dev_name.clone(),
@@ -930,6 +1139,8 @@ pub struct AudioEngine {
     stream: Option<backend::AudioStreamHandle>,
     pub health: AudioHealth,
     pub meters: Arc<AudioMetersAtomic>,
+    last_process_count: u64,
+    last_progress_at: Instant,
 }
 
 impl AudioEngine {
@@ -938,6 +1149,8 @@ impl AudioEngine {
             stream: None,
             health: AudioHealth::default(),
             meters,
+            last_process_count: 0,
+            last_progress_at: Instant::now(),
         }
     }
 
@@ -961,9 +1174,48 @@ impl AudioEngine {
         self.health.dsx_audio_loopback_active = backend::detect_dsx_audio_loopback();
     }
 
+    /// Checks whether the active audio stream is still alive and advancing `.process()` callbacks.
+    /// If the stream exited, errored, or stalled (e.g. PipeWire/WirePlumber suspended or corked it
+    /// after a USB/udev device reload), stops the dead stream, resets meters, and returns `false`
+    /// so the runtime reconnect loop can recover automatically.
+    pub fn check_health(&mut self) -> bool {
+        if !self.health.connected {
+            return false;
+        }
+        let Some(handle) = self.stream.as_ref() else {
+            self.health.connected = false;
+            return false;
+        };
+        match evaluate_watchdog(
+            handle.watchdog(),
+            self.last_process_count,
+            self.last_progress_at.elapsed(),
+            STREAM_STALL_TIMEOUT,
+        ) {
+            WatchdogVerdict::Healthy {
+                process_count,
+                progressed,
+            } => {
+                if progressed {
+                    self.last_process_count = process_count;
+                    self.last_progress_at = Instant::now();
+                }
+                true
+            }
+            WatchdogVerdict::Faulted(reason) => {
+                warn!("4-ch haptic stream unhealthy ({reason}); resetting for reconnect");
+                self.stop();
+                self.health.diagnostic_hint = Some(reason);
+                false
+            }
+        }
+    }
+
     pub fn stop(&mut self) {
         self.stream = None;
         self.health.connected = false;
+        self.last_process_count = 0;
+        self.last_progress_at = Instant::now();
         self.meters.store(0.0, 0.0, 1.0);
     }
 
@@ -1008,6 +1260,8 @@ impl AudioEngine {
             bounce_sleep_ms,
         ) {
             Ok((handle, health)) => {
+                self.last_process_count = handle.watchdog().process_count.load(Ordering::Acquire);
+                self.last_progress_at = Instant::now();
                 self.stream = Some(handle);
                 self.health = health;
                 Ok(())
@@ -1022,5 +1276,62 @@ impl AudioEngine {
                 Err(err)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_stays_healthy_while_process_count_advances() {
+        let wd = StreamWatchdog::new();
+        wd.set_streaming(true);
+        wd.record_process();
+        assert_eq!(
+            evaluate_watchdog(&wd, 0, Duration::from_secs(5), STREAM_STALL_TIMEOUT),
+            WatchdogVerdict::Healthy {
+                process_count: 1,
+                progressed: true,
+            }
+        );
+        assert_eq!(
+            evaluate_watchdog(&wd, 1, Duration::from_millis(500), STREAM_STALL_TIMEOUT),
+            WatchdogVerdict::Healthy {
+                process_count: 1,
+                progressed: false,
+            }
+        );
+    }
+
+    #[test]
+    fn watchdog_flags_suspended_or_stalled_stream_after_timeout() {
+        let wd = StreamWatchdog::new();
+        // Stream stuck in Connecting/Paused at startup (streaming == false, process_count == 0)
+        match evaluate_watchdog(&wd, 0, STREAM_STALL_TIMEOUT, STREAM_STALL_TIMEOUT) {
+            WatchdogVerdict::Faulted(msg) => {
+                assert!(msg.contains("suspended/paused"), "unexpected msg: {msg}");
+            }
+            other => panic!("expected Faulted, got {other:?}"),
+        }
+
+        // Stream ran for a while then got suspended/corked mid-session
+        wd.set_streaming(true);
+        wd.record_process();
+        wd.set_streaming(false);
+        match evaluate_watchdog(&wd, 1, STREAM_STALL_TIMEOUT, STREAM_STALL_TIMEOUT) {
+            WatchdogVerdict::Faulted(msg) => {
+                assert!(msg.contains("suspended/paused"), "unexpected msg: {msg}");
+            }
+            other => panic!("expected Faulted, got {other:?}"),
+        }
+
+        // Stream exited with explicit PipeWire error
+        wd.set_fault("defined target not found".to_string());
+        wd.mark_exited();
+        assert_eq!(
+            evaluate_watchdog(&wd, 1, Duration::ZERO, STREAM_STALL_TIMEOUT),
+            WatchdogVerdict::Faulted("defined target not found".to_string())
+        );
     }
 }

@@ -45,6 +45,8 @@ pub enum RuntimeCommand {
 const UI_HUD_PUBLISH_INTERVAL: Duration = Duration::from_micros(3500);
 const CTRL_TICK_INTERVAL: Duration = Duration::from_millis(14);
 const NON_RBR_LOOP_SLEEP: Duration = Duration::from_millis(4);
+const AUDIO_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const AUDIO_RETRY_INTERVAL: Duration = Duration::from_secs(3);
 const TRACE_RING_WINDOW_S: f64 = 6.5;
 const TRACE_RING_MAX_LEN: usize = 4096;
 
@@ -198,15 +200,11 @@ fn run_engine_loop(
     // Audio DSP wait-free channels + engine
     let meters = Arc::new(AudioMetersAtomic::default());
     let mut audio_engine = AudioEngine::new(Arc::clone(&meters));
+    let mut preferred_audio: Option<String> =
+        (!init_cfg.preferred_audio_device.is_empty()).then(|| init_cfg.preferred_audio_device.clone());
     let (mut dsp_telem_tx, dsp_telem_rx) = triple_buffer::triple_buffer(&TelemetrySnapshot::default());
     let (mut dsp_cfg_tx, dsp_cfg_rx) = triple_buffer::triple_buffer(&haptic_cfg);
-
-    let pref_audio = if init_cfg.preferred_audio_device.is_empty() {
-        None
-    } else {
-        Some(init_cfg.preferred_audio_device.as_str())
-    };
-    let _ = audio_engine.start(pref_audio, dsp_telem_rx, dsp_cfg_rx);
+    let _ = audio_engine.start(preferred_audio.as_deref(), dsp_telem_rx, dsp_cfg_rx);
     let mut audio_devices = Arc::new(AudioEngine::enumerate_devices());
 
     // RBR NGP UDP receiver + StagePulsePlugin.dll (:6777) / Linux memory fallback bridge
@@ -307,6 +305,7 @@ fn run_engine_loop(
     let mut controller = ControllerRuntime::default();
 
     let mut last_tick = Instant::now();
+    let mut last_audio_health_check = Instant::now();
     let mut last_audio_retry = Instant::now();
     let mut last_ctrl_tick = Instant::now() - Duration::from_secs(1);
     let mut last_ui_pub = Instant::now() - Duration::from_secs(1);
@@ -354,12 +353,15 @@ fn run_engine_loop(
                     ctrl_cfg = cfg;
                 }
                 RuntimeCommand::ReconnectAudio(pref) => {
-                    let (t_tx, t_rx) = triple_buffer::triple_buffer(&TelemetrySnapshot::default());
-                    let (c_tx, c_rx) = triple_buffer::triple_buffer(&haptic_cfg);
-                    dsp_telem_tx = t_tx;
-                    dsp_cfg_tx = c_tx;
-                    let _ = audio_engine.start(pref.as_deref(), t_rx, c_rx);
-                    audio_devices = Arc::new(AudioEngine::enumerate_devices());
+                    preferred_audio = pref.filter(|s| !s.is_empty());
+                    reconnect_audio_stream(
+                        &mut audio_engine,
+                        preferred_audio.as_deref(),
+                        &haptic_cfg,
+                        &mut dsp_telem_tx,
+                        &mut dsp_cfg_tx,
+                        &mut audio_devices,
+                    );
                 }
                 RuntimeCommand::RefreshAudioDevices => {
                     audio_devices = Arc::new(AudioEngine::enumerate_devices());
@@ -413,17 +415,32 @@ fn run_engine_loop(
             break;
         }
 
-        // Periodic hotplug retry for 4-ch audio & DSX loopback health poll every 4 s
-        if last_audio_retry.elapsed() >= Duration::from_secs(4) {
+        // Fast 500 ms audio stream watchdog so PipeWire/WirePlumber suspensions or target drops
+        // (e.g. udev/ALSA reload on game launch) are detected immediately instead of stalling flat.
+        if last_audio_health_check.elapsed() >= AUDIO_HEALTH_POLL_INTERVAL {
+            let check_now = Instant::now();
+            last_audio_health_check = check_now;
+            if audio_engine.health.connected && !audio_engine.check_health() {
+                // Schedule first reconnect attempt in ~1 s (gives WirePlumber time to finish
+                // recreating the DualSense ALSA sink after udev reload).
+                last_audio_retry = check_now
+                    .checked_sub(AUDIO_RETRY_INTERVAL - Duration::from_secs(1))
+                    .unwrap_or(check_now);
+            }
+        }
+
+        // Periodic hotplug retry for 4-ch audio & DSX loopback health poll every 3 s
+        if last_audio_retry.elapsed() >= AUDIO_RETRY_INTERVAL {
             last_audio_retry = Instant::now();
             if !audio_engine.health.connected {
-                let (t_tx, t_rx) = triple_buffer::triple_buffer(&TelemetrySnapshot::default());
-                let (c_tx, c_rx) = triple_buffer::triple_buffer(&haptic_cfg);
-                if audio_engine.start(None, t_rx, c_rx).is_ok() {
-                    dsp_telem_tx = t_tx;
-                    dsp_cfg_tx = c_tx;
-                    audio_devices = Arc::new(AudioEngine::enumerate_devices());
-                }
+                reconnect_audio_stream(
+                    &mut audio_engine,
+                    preferred_audio.as_deref(),
+                    &haptic_cfg,
+                    &mut dsp_telem_tx,
+                    &mut dsp_cfg_tx,
+                    &mut audio_devices,
+                );
             } else {
                 audio_engine.refresh_loopback_status();
             }
@@ -632,6 +649,24 @@ fn run_engine_loop(
     controller.disconnect_cleanly();
     if let Some(mut rec) = recorder.take() {
         rec.flush();
+    }
+}
+
+#[inline]
+fn reconnect_audio_stream(
+    audio_engine: &mut AudioEngine,
+    preferred_audio: Option<&str>,
+    haptic_cfg: &HapticConfig,
+    dsp_telem_tx: &mut triple_buffer::Input<TelemetrySnapshot>,
+    dsp_cfg_tx: &mut triple_buffer::Input<haptics_dsp::HapticConfig>,
+    audio_devices: &mut Arc<Vec<AudioDeviceInfo>>,
+) {
+    let (t_tx, t_rx) = triple_buffer::triple_buffer(&TelemetrySnapshot::default());
+    let (c_tx, c_rx) = triple_buffer::triple_buffer(haptic_cfg);
+    if audio_engine.start(preferred_audio, t_rx, c_rx).is_ok() {
+        *dsp_telem_tx = t_tx;
+        *dsp_cfg_tx = c_tx;
+        *audio_devices = Arc::new(AudioEngine::enumerate_devices());
     }
 }
 

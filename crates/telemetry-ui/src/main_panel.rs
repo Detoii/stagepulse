@@ -445,27 +445,25 @@ fn draw_live_trace_plot(
         .show(ui, |plot_ui| {
             plot_ui.set_plot_bounds_x(x_min..=x_max);
             plot_ui.set_plot_bounds_y(-1.05..=1.05);
-            plot_ui.line(
-                Line::new(
-                    "Peak Signed Slip (norm)",
-                    PlotPoints::from(view.slip_history.to_vec()),
-                )
-                .color(PALETTE.warn),
-            );
-            plot_ui.line(
-                Line::new(
-                    "Left VCM (ch2)",
-                    PlotPoints::from(view.vcm_left_history.to_vec()),
-                )
-                .color(PALETTE.accent),
-            );
-            plot_ui.line(
-                Line::new(
+            // Disable `egui_plot` band aggregation so dense (>60 Hz / sub-pixel) traces keep a
+            // uniform perpendicular stroke width instead of thinning on steep slopes or forming
+            // filled vertical-band wedges.
+            for (label, pts, color) in [
+                ("Peak Signed Slip (norm)", view.slip_history, PALETTE.warn),
+                ("Left VCM (ch2)", view.vcm_left_history, PALETTE.accent),
+                (
                     "Right VCM (ch3)",
-                    PlotPoints::from(view.vcm_right_history.to_vec()),
-                )
-                .color(PALETTE.accent_secondary),
-            );
+                    view.vcm_right_history,
+                    PALETTE.accent_secondary,
+                ),
+            ] {
+                plot_ui.line(
+                    Line::new(label, PlotPoints::from(pts.to_vec()))
+                        .color(color)
+                        .width(1.75)
+                        .allow_band(false),
+                );
+            }
         })
 }
 
@@ -1290,5 +1288,100 @@ mod tests {
         assert!((bounds.max()[0] - 100.0).abs() < 1e-6, "x_max={}", bounds.max()[0]);
         assert!((bounds.min()[1] - (-1.05)).abs() < 1e-6, "y_min={}", bounds.min()[1]);
         assert!((bounds.max()[1] - 1.05).abs() < 1e-6, "y_max={}", bounds.max()[1]);
+    }
+
+    #[test]
+    fn live_trace_plot_renders_uniform_paths_without_band_shapes_for_dense_points() {
+        let hud_snap = HudSnapshot::default();
+        let bench = BenchState::default();
+        let replay = ReplayUiState::default();
+        let controller = ControllerStatus::default();
+        let audio = AudioHealth::default();
+        let ctx = egui::Context::default();
+        let mut selected_audio = String::new();
+        let mut udp_port = 6776;
+        let mut udp_relay_csv = String::new();
+        let mut auto_record = false;
+        let mut tray_cfg = TrayConfig::default();
+        let mut full_fps = true;
+        // 1,200 points over 6s (~200 Hz, <1 px apart horizontally at 640 px width)
+        let mut slip_history = Vec::with_capacity(1200);
+        let mut vcm_left = Vec::with_capacity(1200);
+        let mut vcm_right = Vec::with_capacity(1200);
+        for i in 0..1200 {
+            let t = 10.0 + (i as f64) * 0.005;
+            let osc = ((i as f64) * 0.6).sin() * 0.5;
+            slip_history.push([t, (t * 0.3).sin() * 0.8]);
+            vcm_left.push([t, osc.abs()]);
+            vcm_right.push([t, (-osc).abs()]);
+        }
+
+        let view = UiRuntimeView {
+            hud_snap: &hud_snap,
+            active_source: GameId::RbrNgp,
+            bench_state: &bench,
+            replay_state: &replay,
+            replay_files: &[],
+            controller: &controller,
+            audio_health: &audio,
+            audio_devices: &[],
+            selected_audio_device: &mut selected_audio,
+            slip_history: &slip_history,
+            vcm_left_history: &vcm_left,
+            vcm_right_history: &vcm_right,
+            sweep_active: false,
+            sweep_progress: 0.0,
+            sweep_results: &[],
+            sweep_suggestion: None,
+            udp_port: &mut udp_port,
+            udp_relay_csv: &mut udp_relay_csv,
+            recording_active: false,
+            auto_record_live: &mut auto_record,
+            rbr_ffb_source: RbrFfbSource::Disconnected,
+            has_unsaved_changes: false,
+            overlay_backend_label: "test",
+            hud_monitors: &[],
+            hud_active_monitor: "",
+            hud_rbr_detected: false,
+            hud_visible: false,
+            tray_cfg: &mut tray_cfg,
+            tray_available: true,
+            full_fps_when_unfocused: &mut full_fps,
+        };
+
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 320.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = draw_live_trace_plot(ui, &view, 240.0);
+            },
+        );
+
+        fn has_band(shape: &egui::Shape) -> bool {
+            match shape {
+                egui::Shape::Band(_) => true,
+                egui::Shape::Vec(v) => v.iter().any(has_band),
+                _ => false,
+            }
+        }
+        fn count_paths(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Path(_) => 1,
+                egui::Shape::Vec(v) => v.iter().map(count_paths).sum(),
+                _ => 0,
+            }
+        }
+
+        assert!(
+            !out.shapes.iter().any(|s| has_band(&s.shape)),
+            "dense live trace should never collapse into BandShape ribbons"
+        );
+        let path_count: usize = out.shapes.iter().map(|s| count_paths(&s.shape)).sum();
+        assert!(path_count >= 3, "expected >=3 Path shapes for the 3 trace lines, got {path_count}");
     }
 }

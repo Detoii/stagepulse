@@ -1036,10 +1036,13 @@ pub fn parse_rbr_ngp_packet(
     state.update(buf)
 }
 
+const UDP_READ_TIMEOUT: Duration = Duration::from_millis(4);
+const MAX_BATCH_DRAIN: usize = 256;
+
 /// Non-blocking / timeout UDP receiver for 720.5 Hz RBR NGP packets with built-in UDP Relay.
 ///
 /// Drains all queued datagrams per poll so 720 Hz tire-segment transitions are processed
-/// without kernel socket backlog while controller/UI threads pace cleanly at ~60 Hz.
+/// without kernel socket backlog while controller/UI threads pace cleanly.
 pub struct RbrNgpReceiver {
     socket: UdpSocket,
     relay_targets: Vec<SocketAddr>,
@@ -1052,7 +1055,7 @@ pub struct RbrNgpReceiver {
 impl RbrNgpReceiver {
     pub fn bind(port: u16, relay_targets: Vec<SocketAddr>) -> std::io::Result<Self> {
         let socket = UdpSocket::bind(("0.0.0.0", port))?;
-        socket.set_read_timeout(Some(Duration::from_millis(12)))?;
+        socket.set_read_timeout(Some(UDP_READ_TIMEOUT))?;
         Ok(Self {
             socket,
             relay_targets,
@@ -1068,6 +1071,10 @@ impl RbrNgpReceiver {
 
     pub fn set_relay_targets(&mut self, targets: Vec<SocketAddr>) {
         self.relay_targets = targets;
+    }
+
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.socket.local_addr()
     }
 
     pub fn set_stage_surface(&mut self, surface: Option<SurfaceType>) {
@@ -1090,7 +1097,7 @@ impl RbrNgpReceiver {
         let mut batch_peak_impact = [0.0f32; 4];
         let mut batch_peak_crash = [0.0f32; 2];
 
-        // First read uses short timeout (~12 ms) so idle CPU stays low
+        // First read uses short timeout (4 ms) so idle CPU stays low while keeping USB keepalive <= 8 ms and UI snapshots smooth
         match self.socket.recv_from(&mut self.rx_buf) {
             Ok((n, _)) => {
                 self.ingest_datagram(
@@ -1102,7 +1109,7 @@ impl RbrNgpReceiver {
                 );
                 // Drain any remaining buffered 720 Hz packets without blocking
                 let _ = self.socket.set_nonblocking(true);
-                for _ in 0..64 {
+                for _ in 0..MAX_BATCH_DRAIN {
                     match self.socket.recv_from(&mut self.rx_buf) {
                         Ok((m, _)) => self.ingest_datagram(
                             m,
@@ -1115,7 +1122,7 @@ impl RbrNgpReceiver {
                     }
                 }
                 let _ = self.socket.set_nonblocking(false);
-                let _ = self.socket.set_read_timeout(Some(Duration::from_millis(12)));
+                let _ = self.socket.set_read_timeout(Some(UDP_READ_TIMEOUT));
                 // Preserve peak impact & crash across drained packets so 1-tick spikes never vanish
                 for i in 0..4 {
                     self.last_snapshot.impact_intensity[i] =

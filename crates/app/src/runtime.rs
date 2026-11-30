@@ -41,19 +41,23 @@ pub enum RuntimeCommand {
     Shutdown,
 }
 
+const UI_HUD_PUBLISH_INTERVAL: Duration = Duration::from_micros(3500);
+const CTRL_TICK_INTERVAL: Duration = Duration::from_millis(14);
+const NON_RBR_LOOP_SLEEP: Duration = Duration::from_millis(4);
+
 #[derive(Clone)]
 pub struct UiSharedSnapshot {
     pub hud: HudSnapshot,
     pub active_source: GameId,
     pub bench_state: BenchState,
     pub replay_state: ReplayUiState,
-    pub replay_files: Vec<PathBuf>,
+    pub replay_files: Arc<Vec<PathBuf>>,
     pub controller: ControllerStatus,
     pub audio_health: AudioHealth,
-    pub audio_devices: Vec<AudioDeviceInfo>,
+    pub audio_devices: Arc<Vec<AudioDeviceInfo>>,
     pub sweep_active: bool,
     pub sweep_progress: f32,
-    pub sweep_results: Vec<SweepPoint>,
+    pub sweep_results: Arc<Vec<SweepPoint>>,
     pub sweep_suggestion: Option<((f32, f32), (f32, f32), f32)>,
     pub recording_active: bool,
     pub rbr_ffb_source: RbrFfbSource,
@@ -66,13 +70,13 @@ impl Default for UiSharedSnapshot {
             active_source: GameId::SyntheticBench,
             bench_state: BenchState::default(),
             replay_state: ReplayUiState::default(),
-            replay_files: Vec::new(),
+            replay_files: Arc::new(Vec::new()),
             controller: ControllerStatus::default(),
             audio_health: AudioHealth::default(),
-            audio_devices: Vec::new(),
+            audio_devices: Arc::new(Vec::new()),
             sweep_active: false,
             sweep_progress: 0.0,
-            sweep_results: Vec::new(),
+            sweep_results: Arc::new(Vec::new()),
             sweep_suggestion: None,
             recording_active: false,
             rbr_ffb_source: RbrFfbSource::Disconnected,
@@ -149,8 +153,9 @@ fn run_engine_loop(
     let mut auto_record_live = init_cfg.auto_record_live;
     let mut bench = SyntheticBenchSource::default();
     let mut replay = SimRecPlayer::default();
-    let mut replay_files = list_simrec_files();
+    let mut replay_files = Arc::new(list_simrec_files());
     let mut sweep = VcmSweepGenerator::default();
+    let mut sweep_results = Arc::new(sweep.results.clone());
 
     // Audio DSP wait-free channels + engine
     let meters = Arc::new(AudioMetersAtomic::default());
@@ -164,7 +169,7 @@ fn run_engine_loop(
         Some(init_cfg.preferred_audio_device.as_str())
     };
     let _ = audio_engine.start(pref_audio, dsp_telem_rx, dsp_cfg_rx);
-    let mut audio_devices = AudioEngine::enumerate_devices();
+    let mut audio_devices = Arc::new(AudioEngine::enumerate_devices());
 
     // RBR NGP UDP receiver + StagePulsePlugin.dll (:6777) / Linux memory fallback bridge
     let relays = parse_relay_csv(&init_cfg.udp_relay_csv);
@@ -266,13 +271,14 @@ fn run_engine_loop(
     let start_time = Instant::now();
     let mut last_tick = Instant::now();
     let mut last_audio_retry = Instant::now();
-    let mut last_ctrl_ui_tick = Instant::now() - Duration::from_secs(1);
+    let mut last_ctrl_tick = Instant::now() - Duration::from_secs(1);
+    let mut last_ui_pub = Instant::now() - Duration::from_secs(1);
 
     info!("StagePulse engine thread started");
 
     while !shutdown.load(Ordering::Relaxed) {
         let now = Instant::now();
-        let dt_s = (now - last_tick).as_secs_f64().clamp(0.001, 0.05);
+        let dt_s = (now - last_tick).as_secs_f64().min(0.05);
         last_tick = now;
 
         // 1. Drain UI commands
@@ -302,7 +308,7 @@ fn run_engine_loop(
                     }
                 }
                 RuntimeCommand::RefreshRecordings => {
-                    replay_files = list_simrec_files();
+                    replay_files = Arc::new(list_simrec_files());
                 }
                 RuntimeCommand::UpdateHapticConfig(cfg) => {
                     haptic_cfg = cfg;
@@ -316,14 +322,15 @@ fn run_engine_loop(
                     dsp_telem_tx = t_tx;
                     dsp_cfg_tx = c_tx;
                     let _ = audio_engine.start(pref.as_deref(), t_rx, c_rx);
-                    audio_devices = AudioEngine::enumerate_devices();
+                    audio_devices = Arc::new(AudioEngine::enumerate_devices());
                 }
                 RuntimeCommand::RefreshAudioDevices => {
-                    audio_devices = AudioEngine::enumerate_devices();
+                    audio_devices = Arc::new(AudioEngine::enumerate_devices());
                     audio_engine.refresh_loopback_status();
                 }
                 RuntimeCommand::StartSweep => {
                     sweep.start();
+                    sweep_results = Arc::new(sweep.results.clone());
                 }
                 RuntimeCommand::CancelSweep => {
                     sweep.cancel();
@@ -335,7 +342,7 @@ fn run_engine_loop(
                 RuntimeCommand::ToggleRecording => {
                     if let Some(mut rec) = recorder.take() {
                         rec.flush();
-                        replay_files = list_simrec_files();
+                        replay_files = Arc::new(list_simrec_files());
                         info!("Stopped .simrec + .imu.csv recording");
                     } else {
                         let _ = std::fs::create_dir_all("recordings");
@@ -358,7 +365,7 @@ fn run_engine_loop(
                     if !enabled && recorder.as_ref().is_some_and(|r| r.is_auto) {
                         if let Some(mut rec) = recorder.take() {
                             rec.flush();
-                            replay_files = list_simrec_files();
+                            replay_files = Arc::new(list_simrec_files());
                             info!("Stopped auto .simrec + .imu.csv recording");
                         }
                     }
@@ -378,7 +385,7 @@ fn run_engine_loop(
                 if audio_engine.start(None, t_rx, c_rx).is_ok() {
                     dsp_telem_tx = t_tx;
                     dsp_cfg_tx = c_tx;
-                    audio_devices = AudioEngine::enumerate_devices();
+                    audio_devices = Arc::new(AudioEngine::enumerate_devices());
                 }
             } else {
                 audio_engine.refresh_loopback_status();
@@ -404,7 +411,7 @@ fn run_engine_loop(
                                 if need_new {
                                     if let Some(mut old) = recorder.take() {
                                         old.flush();
-                                        replay_files = list_simrec_files();
+                                        replay_files = Arc::new(list_simrec_files());
                                         info!("Auto-split .simrec + .imu.csv recording on stage/car change");
                                     }
                                     let _ = std::fs::create_dir_all("recordings");
@@ -449,7 +456,7 @@ fn run_engine_loop(
                     {
                         if let Some(mut rec) = recorder.take() {
                             rec.flush();
-                            replay_files = list_simrec_files();
+                            replay_files = Arc::new(list_simrec_files());
                             info!("Auto-saved .simrec + .imu.csv recording after 5s idle");
                         }
                     }
@@ -468,7 +475,11 @@ fn run_engine_loop(
         // 3. Advance IMU sweep if running
         let mut effective_haptic = haptic_cfg;
         if sweep.is_active() {
+            let prev_len = sweep.results.len();
             sweep.tick(dt_s as f32, controller.status.latest_imu_mag);
+            if sweep.results.len() != prev_len {
+                sweep_results = Arc::new(sweep.results.clone());
+            }
             effective_haptic.sweep_override_hz = sweep.current_freq_hz();
         } else {
             effective_haptic.sweep_override_hz = None;
@@ -497,10 +508,11 @@ fn run_engine_loop(
         //     without disturbing adaptive triggers or LEDs.
         controller.pump_usb_audio_keepalive(audio_engine.health.connected);
 
-        // 5. Pace Controller full state & UI/HUD snapshots cleanly to ~60-70 Hz (never flood
-        //    USB HID triggers or clone UI vectors at 720 Hz during live RBR telemetry!)
-        if last_ctrl_ui_tick.elapsed() >= Duration::from_millis(14) {
-            last_ctrl_ui_tick = Instant::now();
+        // 5. Pace Controller HID/DSX writes cleanly to ~60-70 Hz (never flood USB HID
+        //    triggers at 720 Hz during live RBR telemetry).
+        let pub_now = Instant::now();
+        if pub_now.duration_since(last_ctrl_tick) >= CTRL_TICK_INTERVAL {
+            last_ctrl_tick = pub_now;
             let elapsed_s = start_time.elapsed().as_secs_f64();
             let flash_on = ((elapsed_s * 12.0) as u64) % 2 == 0;
             controller.tick(
@@ -510,8 +522,13 @@ fn run_engine_loop(
                 audio_engine.health.connected,
                 flash_on,
             );
+        }
 
-            // 6. Publish UI & HUD snapshots
+        // 6. Publish UI & HUD snapshots at ~240-250 Hz (decoupled from controller HID tick
+        //    and 4 ms idle/batch intervals so 60-144 FPS redraws never reuse stale chart timestamps).
+        if should_publish_ui_hud(last_ui_pub, pub_now) {
+            last_ui_pub = pub_now;
+            let elapsed_s = pub_now.duration_since(start_time).as_secs_f64();
             let (left_vcm, right_vcm, _duck) = meters.load();
             let mut hud = HudSnapshot {
                 telem,
@@ -534,23 +551,24 @@ fn run_engine_loop(
                 active_source,
                 bench_state: bench.state.clone(),
                 replay_state: replay.state.clone(),
-                replay_files: replay_files.clone(),
+                replay_files: Arc::clone(&replay_files),
                 controller: controller.status.clone(),
                 audio_health: audio_engine.health.clone(),
-                audio_devices: audio_devices.clone(),
+                audio_devices: Arc::clone(&audio_devices),
                 sweep_active: sweep.is_active(),
                 sweep_progress: sweep.progress(),
-                sweep_results: sweep.results.clone(),
+                sweep_results: Arc::clone(&sweep_results),
                 sweep_suggestion: sweep.suggest_calibration(),
                 recording_active: recorder.is_some(),
                 rbr_ffb_source: rbr_ffb.source(),
             });
         }
 
-        // Target ~125 Hz engine tick in bench/replay mode (keeps 8 ms USB keepalive locked;
-        // live RBR UDP poll paces itself at ~720 Hz)
+        // Target ~250 Hz engine tick in bench/replay mode (keeps 8 ms USB keepalive and
+        // ~240-250 Hz UI chart snapshots locked; live RBR UDP poll paces itself at ~720 Hz
+        // with a 4 ms idle timeout).
         if active_source != GameId::RbrNgp {
-            thread::sleep(Duration::from_millis(8));
+            thread::sleep(NON_RBR_LOOP_SLEEP);
         }
     }
 
@@ -559,5 +577,160 @@ fn run_engine_loop(
     controller.disconnect_cleanly();
     if let Some(mut rec) = recorder.take() {
         rec.flush();
+    }
+}
+
+#[inline]
+fn should_publish_ui_hud(last_ui_pub: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_ui_pub) >= UI_HUD_PUBLISH_INTERVAL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sim_telemetry::NGP_PACKET_SIZE;
+    use std::net::UdpSocket;
+
+    fn collect_publish_timestamps_and_ui_samples(
+        rx: &mut RbrNgpReceiver,
+        duration: Duration,
+    ) -> (Vec<f64>, usize, usize) {
+        let (mut hud_tx, mut hud_rx) = triple_buffer::triple_buffer(&HudSnapshot::default());
+        let start = Instant::now();
+        let mut last_ui_pub = start - Duration::from_secs(1);
+        let mut published_ts = Vec::new();
+        let mut packets_processed = 0usize;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_ui = Arc::clone(&stop);
+
+        // Simulate a steady ~62.5 FPS (16 ms) UI consumer reading the triple buffer.
+        let ui_handle = thread::spawn(move || {
+            let mut last_t = -1.0f64;
+            let mut stale_redraws = 0usize;
+            let mut total_redraws = 0usize;
+            // Give the publisher one tick to publish the initial timestamp.
+            thread::sleep(Duration::from_millis(8));
+            while !stop_ui.load(Ordering::Relaxed) {
+                let t = hud_rx.read().time_s;
+                if total_redraws > 0 && (t - last_t).abs() < 1e-9 {
+                    stale_redraws += 1;
+                }
+                last_t = t;
+                total_redraws += 1;
+                thread::sleep(Duration::from_millis(16));
+            }
+            (total_redraws, stale_redraws)
+        });
+
+        while start.elapsed() < duration {
+            let (snap, batch) = rx.poll_batch_with_mem(None);
+            packets_processed += batch.len();
+            let pub_now = Instant::now();
+            if should_publish_ui_hud(last_ui_pub, pub_now) {
+                last_ui_pub = pub_now;
+                let elapsed_s = pub_now.duration_since(start).as_secs_f64();
+                hud_tx.write(HudSnapshot {
+                    telem: snap,
+                    time_s: elapsed_s,
+                    ..Default::default()
+                });
+                published_ts.push(elapsed_s);
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let (total_redraws, stale_redraws) = ui_handle.join().unwrap();
+        assert!(total_redraws >= 10, "expected >=10 UI frames, got {total_redraws}");
+        (published_ts, packets_processed, stale_redraws)
+    }
+
+    #[test]
+    fn non_rbr_sleep_period_always_exceeds_publish_threshold() {
+        assert!(NON_RBR_LOOP_SLEEP > UI_HUD_PUBLISH_INTERVAL);
+        let t0 = Instant::now();
+        assert!(!should_publish_ui_hud(
+            t0,
+            t0 + Duration::from_millis(2)
+        ));
+        assert!(should_publish_ui_hud(t0, t0 + NON_RBR_LOOP_SLEEP));
+    }
+
+    #[test]
+    fn rbr_ngp_idle_publishes_smoothly_without_stale_62fps_redraws() {
+        let mut rx = RbrNgpReceiver::bind(0, Vec::new()).unwrap();
+        let (ts, packets, stale_redraws) =
+            collect_publish_timestamps_and_ui_samples(&mut rx, Duration::from_millis(260));
+
+        assert_eq!(packets, 0);
+        assert!(
+            ts.len() >= 35,
+            "expected >=135 Hz idle snapshot rate (~250 Hz target), got {} over 260ms",
+            ts.len()
+        );
+        let max_gap_ms = ts
+            .windows(2)
+            .map(|w| (w[1] - w[0]) * 1000.0)
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_gap_ms < 12.0,
+            "idle snapshot gap exceeded 12ms (max={max_gap_ms:.2}ms)"
+        );
+        assert_eq!(
+            stale_redraws, 0,
+            "62 FPS UI reused previous chart timestamp {stale_redraws} times while idle"
+        );
+    }
+
+    #[test]
+    fn rbr_ngp_batched_720hz_stream_publishes_smoothly_without_stale_62fps_redraws() {
+        let mut rx = RbrNgpReceiver::bind(0, Vec::new()).unwrap();
+        let rx_port = rx.local_addr().unwrap().port();
+        let rx_addr = std::net::SocketAddr::from(([127, 0, 0, 1], rx_port));
+
+        let tx_done = Arc::new(AtomicBool::new(false));
+        let tx_stop = Arc::clone(&tx_done);
+
+        // Send ~720 packets/sec in 10-packet batches every ~14 ms (reproducing batched .simrec UDP).
+        let sender = thread::spawn(move || {
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut pkt = [0u8; NGP_PACKET_SIZE];
+            let mut step = 1u32;
+            while !tx_stop.load(Ordering::Relaxed) {
+                for _ in 0..10 {
+                    pkt[0..4].copy_from_slice(&step.to_le_bytes());
+                    step += 1;
+                    let _ = sock.send_to(&pkt, rx_addr);
+                }
+                thread::sleep(Duration::from_millis(14));
+            }
+        });
+
+        let (ts, packets, stale_redraws) =
+            collect_publish_timestamps_and_ui_samples(&mut rx, Duration::from_millis(280));
+        tx_done.store(true, Ordering::Relaxed);
+        sender.join().unwrap();
+
+        assert!(
+            packets >= 120,
+            "expected batched 720 Hz UDP packets to be processed, got {packets}"
+        );
+        assert!(
+            ts.len() >= 38,
+            "expected >=135 Hz snapshot rate during batched telemetry, got {} over 280ms",
+            ts.len()
+        );
+        let max_gap_ms = ts
+            .windows(2)
+            .map(|w| (w[1] - w[0]) * 1000.0)
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_gap_ms < 12.0,
+            "batched telemetry snapshot gap exceeded 12ms (max={max_gap_ms:.2}ms)"
+        );
+        assert_eq!(
+            stale_redraws, 0,
+            "62 FPS UI reused previous chart timestamp {stale_redraws} times during batched telemetry"
+        );
     }
 }

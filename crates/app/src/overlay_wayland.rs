@@ -53,8 +53,8 @@ use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
     backend::ObjectId,
     event_created_child,
-    globals::registry_queue_init,
-    protocol::{wl_output, wl_surface},
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::{wl_output, wl_registry, wl_seat, wl_surface},
 };
 
 #[derive(Debug, Clone, Default)]
@@ -194,6 +194,139 @@ pub fn probe_overlay_diagnostics() -> Option<OverlayStatus> {
         rbr_window_present,
         hud_visible: false,
     })
+}
+
+/// Requests compositor activation/focus for an already-open StagePulse window
+/// via `zwlr_foreign_toplevel_manager_v1` (Sway, Hyprland, River, Wayfire, Labwc, Zoolander).
+/// Best-effort no-op on compositors without `zwlr_foreign_toplevel_manager_v1` (e.g. GNOME).
+pub fn focus_stagepulse_window() {
+    #[derive(Default)]
+    struct FocusToplevel {
+        handle: Option<ZwlrForeignToplevelHandleV1>,
+        app_id: String,
+        title: String,
+    }
+
+    #[derive(Default)]
+    struct FocusState {
+        toplevels: HashMap<ObjectId, FocusToplevel>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for FocusState {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_seat::WlSeat, ()> for FocusState {
+        fn event(
+            _: &mut Self,
+            _: &wl_seat::WlSeat,
+            _: wl_seat::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for FocusState {
+        fn event(
+            state: &mut Self,
+            _: &ZwlrForeignToplevelManagerV1,
+            event: zwlr_foreign_toplevel_manager_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } => {
+                    let id = toplevel.id();
+                    state.toplevels.insert(
+                        id,
+                        FocusToplevel {
+                            handle: Some(toplevel),
+                            app_id: String::new(),
+                            title: String::new(),
+                        },
+                    );
+                }
+                zwlr_foreign_toplevel_manager_v1::Event::Finished => {
+                    state.toplevels.clear();
+                }
+                _ => {}
+            }
+        }
+
+        event_created_child!(FocusState, ZwlrForeignToplevelManagerV1, [
+            zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (ZwlrForeignToplevelHandleV1, ()),
+        ]);
+    }
+
+    impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for FocusState {
+        fn event(
+            state: &mut Self,
+            proxy: &ZwlrForeignToplevelHandleV1,
+            event: zwlr_foreign_toplevel_handle_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            let id = proxy.id();
+            match event {
+                zwlr_foreign_toplevel_handle_v1::Event::Title { title } => {
+                    if let Some(entry) = state.toplevels.get_mut(&id) {
+                        entry.title = title;
+                    }
+                }
+                zwlr_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
+                    if let Some(entry) = state.toplevels.get_mut(&id) {
+                        entry.app_id = app_id;
+                    }
+                }
+                zwlr_foreign_toplevel_handle_v1::Event::Closed => {
+                    state.toplevels.remove(&id);
+                    proxy.destroy();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let Ok(conn) = Connection::connect_to_env() else {
+        return;
+    };
+    let Ok((globals, mut event_queue)) = registry_queue_init::<FocusState>(&conn) else {
+        return;
+    };
+    let qh = event_queue.handle();
+    let Ok(seat) = globals.bind::<wl_seat::WlSeat, _, _>(&qh, 1..=9, ()) else {
+        return;
+    };
+    let Ok(_mgr) = globals.bind::<ZwlrForeignToplevelManagerV1, _, _>(&qh, 1..=3, ()) else {
+        return;
+    };
+
+    let mut state = FocusState::default();
+    let _ = event_queue.roundtrip(&mut state);
+    let _ = event_queue.roundtrip(&mut state);
+
+    for tl in state.toplevels.values() {
+        let is_stagepulse = tl.app_id.eq_ignore_ascii_case("stagepulse")
+            || tl.title.starts_with("StagePulse");
+        if is_stagepulse
+            && let Some(handle) = &tl.handle
+        {
+            handle.activate(&seat);
+        }
+    }
+    let _ = event_queue.roundtrip(&mut state);
 }
 
 fn map_anchor(anchor: HudAnchor) -> Anchor {

@@ -7,18 +7,20 @@ mod overlay_viewport;
 mod overlay_wayland;
 mod rbr_window;
 mod runtime;
+mod single_instance;
 mod tray;
 
 use config::AppConfig;
 use eframe::egui;
 use raw_window_handle::{HasDisplayHandle as _, RawDisplayHandle};
 use runtime::{RuntimeCommand, StagePulseRuntime, parse_relay_csv};
+use single_instance::{AcquireOutcome, SingleInstanceGuard};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use telemetry_ui::{AppAction, MainTab, PALETTE, UiRuntimeView, draw_main_panel};
-use tracing::info;
+use tracing::{info, warn};
 use tray::{TrayCommand, TrayController};
 
 const HISTORY_WINDOW_S: f64 = 6.0;
@@ -142,13 +144,15 @@ struct HostState {
     last_sent_haptics: haptics_dsp::HapticConfig,
     last_sent_ctrl: platform_io::ControllerConfig,
     tray: TrayController,
+    single_instance: Option<SingleInstanceGuard>,
+    activation_rx: Option<crossbeam_channel::Receiver<()>>,
     window_visible: bool,
     quit_requested: bool,
     is_wayland_runtime: bool,
 }
 
 impl HostState {
-    fn new() -> Self {
+    fn new(single_instance: Option<SingleInstanceGuard>) -> Self {
         let cfg = AppConfig::load();
         let saved_cfg_toml = toml::to_string(&cfg).unwrap_or_default();
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
@@ -163,6 +167,7 @@ impl HostState {
         let last_sent_haptics = cfg.haptics;
         let last_sent_ctrl = cfg.controller.clone();
         let tray = TrayController::new(cfg.tray.enabled, true, cfg.hud.enabled);
+        let activation_rx = single_instance.as_ref().map(|g| g.receiver().clone());
 
         let start_hidden = cfg.tray.enabled
             && cfg.tray.start_in_tray
@@ -182,6 +187,8 @@ impl HostState {
             last_sent_haptics,
             last_sent_ctrl,
             tray,
+            single_instance,
+            activation_rx,
             window_visible: !start_hidden,
             quit_requested: false,
             is_wayland_runtime: is_wayland_env(),
@@ -218,6 +225,9 @@ impl HostState {
     }
 
     fn shutdown(&mut self) {
+        if let Some(mut inst) = self.single_instance.take() {
+            inst.shutdown();
+        }
         let _ = self.cfg.save();
         self.tray.shutdown();
         #[cfg(target_os = "linux")]
@@ -231,6 +241,8 @@ struct StagePulseApp {
     status_toast: Option<StatusToast>,
     is_wayland: bool,
     was_minimized: bool,
+    restore_grace_until: Option<Instant>,
+    focus_retry_until: Option<Instant>,
 }
 
 impl StagePulseApp {
@@ -244,6 +256,9 @@ impl StagePulseApp {
             let mut h = host.borrow_mut();
             h.is_wayland_runtime = is_wayland;
             h.tray.set_egui_ctx(Some(cc.egui_ctx.clone()));
+            if let Some(inst) = &h.single_instance {
+                inst.set_egui_ctx(Some(cc.egui_ctx.clone()));
+            }
             let tray_enabled = h.cfg.tray.enabled;
             let visible = h.window_visible;
             let hud_enabled = h.cfg.hud.enabled;
@@ -254,6 +269,8 @@ impl StagePulseApp {
             status_toast: None,
             is_wayland,
             was_minimized: false,
+            restore_grace_until: None,
+            focus_retry_until: None,
         }
     }
 
@@ -266,12 +283,22 @@ impl StagePulseApp {
         }
     }
 
-    fn show_window(ctx: &egui::Context, host: &mut HostState, was_minimized: &mut bool) {
+    fn show_window(&mut self, ctx: &egui::Context, host: &mut HostState) {
+        let now = Instant::now();
         host.window_visible = true;
-        *was_minimized = false;
+        self.was_minimized = false;
+        self.restore_grace_until = Some(now + Duration::from_millis(300));
+        self.focus_retry_until = Some(now + Duration::from_millis(250));
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if self.is_wayland {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+            #[cfg(target_os = "linux")]
+            std::thread::spawn(overlay_wayland::focus_stagepulse_window);
+        }
     }
 }
 
@@ -279,7 +306,8 @@ impl eframe::App for StagePulseApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let is_wayland = self.is_wayland;
-        let mut host_ref = self.host.borrow_mut();
+        let host_rc = Rc::clone(&self.host);
+        let mut host_ref = host_rc.borrow_mut();
         let host = &mut *host_ref;
 
         host.tray
@@ -292,7 +320,7 @@ impl eframe::App for StagePulseApp {
                     if host.window_visible {
                         Self::hide_window(&ctx, host, is_wayland);
                     } else {
-                        Self::show_window(&ctx, host, &mut self.was_minimized);
+                        self.show_window(&ctx, host);
                     }
                 }
                 TrayCommand::ToggleHud => {
@@ -305,8 +333,24 @@ impl eframe::App for StagePulseApp {
             }
         }
 
+        // Drain single-instance activation signals (always unhide from tray + focus)
+        let mut activate_requested = false;
+        if let Some(rx) = &host.activation_rx {
+            while rx.try_recv().is_ok() {
+                activate_requested = true;
+            }
+        }
+        if activate_requested {
+            self.show_window(&ctx, host);
+        }
+
         // Minimize-to-tray (Windows & X11 where winit reports minimized state)
-        if !is_wayland {
+        let now = Instant::now();
+        let in_restore_grace = self.restore_grace_until.is_some_and(|until| now < until);
+        if !in_restore_grace {
+            self.restore_grace_until = None;
+        }
+        if !is_wayland && !in_restore_grace {
             let minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
             if minimized
                 && !self.was_minimized
@@ -580,8 +624,17 @@ impl eframe::App for StagePulseApp {
         // (a visible toast keeps repainting so it fades out and clears on time).
         let minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
         let focused = ctx.input(|i| i.focused);
+        if focused {
+            self.focus_retry_until = None;
+        } else if let Some(until) = self.focus_retry_until {
+            if Instant::now() < until && host.window_visible {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            } else {
+                self.focus_retry_until = None;
+            }
+        }
         let viewport_hud_active = !uses_wl_overlay && host.viewport_hud.hud_visible;
-        let delay = adaptive_repaint_delay(
+        let mut delay = adaptive_repaint_delay(
             host.window_visible,
             minimized,
             focused,
@@ -590,11 +643,18 @@ impl eframe::App for StagePulseApp {
             !uses_wl_overlay && host.cfg.hud.enabled,
             toast_repaint,
         );
+        if self.focus_retry_until.is_some() {
+            delay = delay.min(Duration::from_millis(16));
+        }
         ctx.request_repaint_after(delay);
     }
 
     fn on_exit(&mut self) {
-        self.host.borrow().tray.set_egui_ctx(None);
+        let h = self.host.borrow();
+        h.tray.set_egui_ctx(None);
+        if let Some(inst) = &h.single_instance {
+            inst.set_egui_ctx(None);
+        }
     }
 }
 
@@ -999,7 +1059,19 @@ fn main() -> eframe::Result<()> {
         }
     }
 
-    let host = Rc::new(RefCell::new(HostState::new()));
+    let single_instance = match single_instance::acquire_or_activate() {
+        Ok(AcquireOutcome::Primary(guard)) => Some(guard),
+        Ok(AcquireOutcome::ActivatedExisting) => {
+            info!("StagePulse is already running; unhid and focused existing instance");
+            return Ok(());
+        }
+        Err(e) => {
+            warn!("Single-instance guard unavailable ({e}); continuing anyway");
+            None
+        }
+    };
+
+    let host = Rc::new(RefCell::new(HostState::new(single_instance)));
     let app_icon = std::sync::Arc::new(tray::window_icon_data());
 
     let mut run_result: eframe::Result<()> = Ok(());
@@ -1067,10 +1139,33 @@ fn is_wayland_env() -> bool {
 /// `StagePulseRuntime` and `WaylandLayerOverlay` active with zero UI CPU usage.
 /// Returns `true` if the process should quit, `false` when the window should reopen.
 fn wait_while_hidden_wayland(host: &Rc<RefCell<HostState>>) -> bool {
-    let rx = host.borrow().tray.receiver().clone();
+    let tray_rx = host.borrow().tray.receiver().clone();
+    let mut act_rx = host.borrow().activation_rx.clone();
     loop {
-        match rx.recv() {
-            Ok(TrayCommand::ToggleWindow) => {
+        let cmd = if let Some(rx) = &act_rx {
+            crossbeam_channel::select! {
+                recv(tray_rx) -> msg => msg.ok(),
+                recv(rx) -> msg => match msg {
+                    Ok(()) => {
+                        let mut h = host.borrow_mut();
+                        h.window_visible = true;
+                        let tray_enabled = h.cfg.tray.enabled;
+                        let hud_enabled = h.cfg.hud.enabled;
+                        h.tray.sync(tray_enabled, true, hud_enabled);
+                        return false;
+                    }
+                    Err(_) => {
+                        act_rx = None;
+                        continue;
+                    }
+                }
+            }
+        } else {
+            tray_rx.recv().ok()
+        };
+
+        match cmd {
+            Some(TrayCommand::ToggleWindow) => {
                 let mut h = host.borrow_mut();
                 h.window_visible = true;
                 let tray_enabled = h.cfg.tray.enabled;
@@ -1078,7 +1173,7 @@ fn wait_while_hidden_wayland(host: &Rc<RefCell<HostState>>) -> bool {
                 h.tray.sync(tray_enabled, true, hud_enabled);
                 return false;
             }
-            Ok(TrayCommand::ToggleHud) => {
+            Some(TrayCommand::ToggleHud) => {
                 let mut h = host.borrow_mut();
                 h.cfg.hud.enabled = !h.cfg.hud.enabled;
                 #[cfg(target_os = "linux")]
@@ -1090,7 +1185,7 @@ fn wait_while_hidden_wayland(host: &Rc<RefCell<HostState>>) -> bool {
                 let hud_enabled = h.cfg.hud.enabled;
                 h.tray.sync(tray_enabled, false, hud_enabled);
             }
-            Ok(TrayCommand::Quit) | Err(_) => {
+            Some(TrayCommand::Quit) | None => {
                 host.borrow_mut().quit_requested = true;
                 return true;
             }

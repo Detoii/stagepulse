@@ -41,7 +41,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use telemetry_ui::{
@@ -65,10 +65,83 @@ pub struct OverlayStatus {
     pub hud_visible: bool,
 }
 
+/// Serializes Vulkan device/swapchain initialization between `eframe::run_native` on the main
+/// thread and `stagepulse-wl-hud` on the overlay thread.
+///
+/// Workaround for an AB-BA lock-order deadlock in `libVkLayer_zoolander_wsi.so`: `vkCreateDevice`
+/// enters the layer while `libvulkan` holds `loader_lock`, whereas `vkCreateSwapchainKHR` acquires
+/// the layer's internal mutex before calling back into `libvulkan`. Ensuring overlay `wgpu`
+/// device/swapchain setup never overlaps `eframe::run_native` setup avoids the deadlock.
+#[derive(Default)]
+struct VulkanInitGateState {
+    main_init_active: bool,
+    overlay_init_active: bool,
+}
+
+struct VulkanInitGate {
+    state: Mutex<VulkanInitGateState>,
+    cvar: Condvar,
+}
+
+struct OverlayInitGuard<'a> {
+    gate: &'a VulkanInitGate,
+}
+
+impl Drop for OverlayInitGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.gate.state.lock() {
+            s.overlay_init_active = false;
+            self.gate.cvar.notify_all();
+        }
+    }
+}
+
+impl VulkanInitGate {
+    fn new(main_init_active: bool) -> Self {
+        Self {
+            state: Mutex::new(VulkanInitGateState {
+                main_init_active,
+                overlay_init_active: false,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn begin_main_init(&self) {
+        let Ok(mut s) = self.state.lock() else {
+            return;
+        };
+        s.main_init_active = true;
+        while s.overlay_init_active {
+            match self.cvar.wait(s) {
+                Ok(guard) => s = guard,
+                Err(poisoned) => s = poisoned.into_inner(),
+            }
+        }
+    }
+
+    fn end_main_init(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.main_init_active = false;
+            self.cvar.notify_all();
+        }
+    }
+
+    fn try_begin_overlay_init(&self) -> Option<OverlayInitGuard<'_>> {
+        let mut s = self.state.lock().ok()?;
+        if s.main_init_active {
+            return None;
+        }
+        s.overlay_init_active = true;
+        Some(OverlayInitGuard { gate: self })
+    }
+}
+
 pub struct WaylandLayerOverlay {
     cfg_tx: triple_buffer::Input<HudConfig>,
     status: Arc<Mutex<OverlayStatus>>,
     stop: Arc<AtomicBool>,
+    vulkan_init_gate: Arc<VulkanInitGate>,
     handle: Option<JoinHandle<()>>,
     pub available: bool,
 }
@@ -76,13 +149,18 @@ pub struct WaylandLayerOverlay {
 impl WaylandLayerOverlay {
     /// Probes Wayland for `zwlr_layer_shell_v1` and, if supported, spawns the dedicated
     /// click-through overlay thread. Returns `available = false` on X11 or GNOME Mutter.
+    ///
+    /// When `defer_wgpu_init` is `true`, the overlay thread defers `wgpu` device/swapchain
+    /// creation until `end_main_window_init()` is called (after `eframe` finishes startup).
     pub fn try_spawn(
         initial_cfg: HudConfig,
         hud_rx: triple_buffer::Output<HudSnapshot>,
+        defer_wgpu_init: bool,
     ) -> Self {
         let (cfg_tx, cfg_rx) = triple_buffer::triple_buffer(&initial_cfg);
         let status = Arc::new(Mutex::new(OverlayStatus::default()));
         let stop = Arc::new(AtomicBool::new(false));
+        let vulkan_init_gate = Arc::new(VulkanInitGate::new(defer_wgpu_init));
 
         // Quick probe on current thread so caller knows immediately whether layer-shell works
         let probe_ok = probe_layer_shell_available();
@@ -91,6 +169,7 @@ impl WaylandLayerOverlay {
                 cfg_tx,
                 status,
                 stop,
+                vulkan_init_gate,
                 handle: None,
                 available: false,
             };
@@ -98,10 +177,13 @@ impl WaylandLayerOverlay {
 
         let stop_clone = Arc::clone(&stop);
         let status_clone = Arc::clone(&status);
+        let gate_clone = Arc::clone(&vulkan_init_gate);
         let handle = thread::Builder::new()
             .name("stagepulse-wl-hud".to_string())
             .spawn(move || {
-                if let Err(e) = run_wayland_overlay(cfg_rx, hud_rx, status_clone, stop_clone) {
+                if let Err(e) =
+                    run_wayland_overlay(cfg_rx, hud_rx, status_clone, stop_clone, gate_clone)
+                {
                     warn!("Wayland layer-shell overlay exited: {e}");
                 }
             })
@@ -112,9 +194,22 @@ impl WaylandLayerOverlay {
             cfg_tx,
             status,
             stop,
+            vulkan_init_gate,
             handle,
             available,
         }
+    }
+
+    /// Call before entering `eframe::run_native` so overlay Vulkan init cannot overlap with
+    /// `eframe`'s `vkCreateDevice` / swapchain setup.
+    pub fn begin_main_window_init(&self) {
+        self.vulkan_init_gate.begin_main_init();
+    }
+
+    /// Call once `eframe` has finished creating its `wgpu` device/surface (or if `run_native`
+    /// returns early) so the overlay thread can initialize its `wgpu` surface.
+    pub fn end_main_window_init(&self) {
+        self.vulkan_init_gate.end_main_init();
     }
 
     pub fn update_config(&mut self, cfg: HudConfig) {
@@ -130,6 +225,7 @@ impl WaylandLayerOverlay {
 
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.vulkan_init_gate.end_main_init();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -956,6 +1052,7 @@ fn run_wayland_overlay(
     mut hud_rx: triple_buffer::Output<HudSnapshot>,
     shared_status: Arc<Mutex<OverlayStatus>>,
     stop: Arc<AtomicBool>,
+    vulkan_init_gate: Arc<VulkanInitGate>,
 ) -> Result<(), String> {
     let conn = Connection::connect_to_env().map_err(|e| e.to_string())?;
     let (globals, mut event_queue) =
@@ -1098,6 +1195,12 @@ fn run_wayland_overlay(
 
         // Create Layer::Overlay click-through surface on demand
         if active.is_none() {
+            // Defer Vulkan device/swapchain creation while `eframe::run_native` is initializing
+            // on the main thread (prevents AB-BA deadlock in `libVkLayer_zoolander_wsi.so`).
+            let Some(_vk_init_guard) = vulkan_init_gate.try_begin_overlay_init() else {
+                thread::sleep(Duration::from_millis(16));
+                continue;
+            };
             let wl_surf = compositor.create_surface(&qh);
             // Empty wl_region = 100% click-through (passes all pointer input to RBR/XWayland!)
             if let Ok(empty_region) = Region::new(&compositor) {
@@ -1254,9 +1357,11 @@ fn run_wayland_overlay(
             let target_w = state.width.max(1) * state.scale_factor;
             let target_h = state.height.max(1) * state.scale_factor;
             if act.surface_cfg.width != target_w || act.surface_cfg.height != target_h {
-                act.surface_cfg.width = target_w;
-                act.surface_cfg.height = target_h;
-                act.surface.configure(&act.device, &act.surface_cfg);
+                if let Some(_vk_init_guard) = vulkan_init_gate.try_begin_overlay_init() {
+                    act.surface_cfg.width = target_w;
+                    act.surface_cfg.height = target_h;
+                    act.surface.configure(&act.device, &act.surface_cfg);
+                }
             }
 
             let snap = *hud_rx.read();
@@ -1429,5 +1534,38 @@ mod tests {
                 game_window_present: false,
             })
         );
+    }
+
+    #[test]
+    fn vulkan_init_gate_serializes_main_and_overlay_setup() {
+        let gate = Arc::new(VulkanInitGate::new(true));
+        // Deferred on startup while main window is initializing
+        assert!(gate.try_begin_overlay_init().is_none());
+
+        gate.end_main_init();
+        let overlay_guard = gate
+            .try_begin_overlay_init()
+            .expect("overlay init allowed after main init completes");
+
+        // Reopening main window waits until in-flight overlay init drops its guard
+        let gate_bg = Arc::clone(&gate);
+        let main_entered = Arc::new(AtomicBool::new(false));
+        let main_entered_bg = Arc::clone(&main_entered);
+        let waiter = thread::spawn(move || {
+            gate_bg.begin_main_init();
+            main_entered_bg.store(true, Ordering::SeqCst);
+            gate_bg.end_main_init();
+        });
+
+        thread::sleep(Duration::from_millis(20));
+        assert!(
+            !main_entered.load(Ordering::SeqCst),
+            "main init must wait while overlay holds init guard"
+        );
+
+        drop(overlay_guard);
+        waiter.join().expect("waiter thread joins cleanly");
+        assert!(main_entered.load(Ordering::SeqCst));
+        assert!(gate.try_begin_overlay_init().is_some());
     }
 }

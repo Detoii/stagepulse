@@ -243,12 +243,6 @@ impl HostState {
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut runtime = StagePulseRuntime::spawn(&cfg);
 
-        #[cfg(target_os = "linux")]
-        let wl_overlay = overlay_wayland::WaylandLayerOverlay::try_spawn(
-            cfg.hud.clone(),
-            runtime.hud_rx.take().expect("hud triple_buffer"),
-        );
-
         let last_sent_haptics = cfg.haptics;
         let last_sent_ctrl = cfg.controller.clone();
         let tray = TrayController::new(cfg.tray.enabled, true, cfg.hud.enabled);
@@ -257,6 +251,13 @@ impl HostState {
         let start_hidden = cfg.tray.enabled
             && cfg.tray.start_in_tray
             && (tray.is_available() || cfg!(target_os = "windows"));
+
+        #[cfg(target_os = "linux")]
+        let wl_overlay = overlay_wayland::WaylandLayerOverlay::try_spawn(
+            cfg.hud.clone(),
+            runtime.hud_rx.take().expect("hud triple_buffer"),
+            !start_hidden,
+        );
 
         Self {
             cfg,
@@ -352,6 +353,8 @@ impl StagePulseApp {
             let visible = h.window_visible;
             let hud_enabled = h.cfg.hud.enabled;
             h.tray.sync(tray_enabled, visible, hud_enabled);
+            #[cfg(target_os = "linux")]
+            h.wl_overlay.end_main_window_init();
         }
         Self {
             host,
@@ -1277,12 +1280,18 @@ fn main() -> eframe::Result<()> {
             ..Default::default()
         };
 
+        #[cfg(target_os = "linux")]
+        host.borrow().wl_overlay.begin_main_window_init();
+
         let host_clone = Rc::clone(&host);
         run_result = eframe::run_native(
             "StagePulse",
             options,
             Box::new(move |cc| Ok(Box::new(StagePulseApp::new(cc, host_clone)))),
         );
+
+        #[cfg(target_os = "linux")]
+        host.borrow().wl_overlay.end_main_window_init();
 
         let (quit_after, is_wl_after, visible_after) = {
             let h = host.borrow();

@@ -333,6 +333,8 @@ struct StagePulseApp {
     was_minimized: bool,
     restore_grace_until: Option<Instant>,
     focus_retry_until: Option<Instant>,
+    startup_settle_frames: u8,
+    main_init_released: bool,
 }
 
 impl StagePulseApp {
@@ -353,8 +355,6 @@ impl StagePulseApp {
             let visible = h.window_visible;
             let hud_enabled = h.cfg.hud.enabled;
             h.tray.sync(tray_enabled, visible, hud_enabled);
-            #[cfg(target_os = "linux")]
-            h.wl_overlay.end_main_window_init();
         }
         Self {
             host,
@@ -364,6 +364,24 @@ impl StagePulseApp {
             was_minimized: false,
             restore_grace_until: None,
             focus_retry_until: None,
+            startup_settle_frames: 0,
+            main_init_released: false,
+        }
+    }
+
+    fn maybe_release_main_init(&mut self, host: &HostState) {
+        if self.main_init_released {
+            return;
+        }
+        // Wait until eframe finishes its initial Wayland configure/resize swapchain setup
+        // and first couple frames before allowing the overlay thread to initialize wgpu.
+        self.startup_settle_frames = self.startup_settle_frames.saturating_add(1);
+        if self.startup_settle_frames >= 3 {
+            self.main_init_released = true;
+            #[cfg(target_os = "linux")]
+            host.wl_overlay.end_main_window_init();
+            #[cfg(not(target_os = "linux"))]
+            let _ = host;
         }
     }
 
@@ -396,12 +414,20 @@ impl StagePulseApp {
 }
 
 impl eframe::App for StagePulseApp {
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let host_rc = Rc::clone(&self.host);
+        let host = host_rc.borrow();
+        self.maybe_release_main_init(&host);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let is_wayland = self.is_wayland;
         let host_rc = Rc::clone(&self.host);
         let mut host_ref = host_rc.borrow_mut();
         let host = &mut *host_ref;
+
+        self.maybe_release_main_init(host);
 
         host.tray
             .sync(host.cfg.tray.enabled, host.window_visible, host.cfg.hud.enabled);
@@ -766,7 +792,7 @@ impl eframe::App for StagePulseApp {
             &mut self.frame_pacer,
             frame_now,
         );
-        if self.focus_retry_until.is_some() {
+        if self.focus_retry_until.is_some() || !self.main_init_released {
             delay = delay.min(Duration::from_millis(16));
         }
         if delay.is_zero() {
@@ -778,6 +804,9 @@ impl eframe::App for StagePulseApp {
 
     fn on_exit(&mut self) {
         let h = self.host.borrow();
+        self.main_init_released = true;
+        #[cfg(target_os = "linux")]
+        h.wl_overlay.end_main_window_init();
         h.tray.set_egui_ctx(None);
         if let Some(inst) = &h.single_instance {
             inst.set_egui_ctx(None);
@@ -1177,6 +1206,20 @@ fn run_hil_replay(simrec_path: &str, start_s: f64, dur_s: f64, out_csv: &str) {
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("ZOOLANDER_WSI").is_some()
+        && std::env::var_os("ZOOLANDER_WSI_DISABLE").is_none()
+    {
+        // StagePulse is a native Wayland SDR app; `libVkLayer_zoolander_wsi.so` (the X11 HDR
+        // bypass layer) has an AB-BA lock-order inversion between `libvulkan`'s `loader_lock`
+        // and its internal mutex when two threads invoke Vulkan instance/device vs swapchain
+        // calls concurrently.
+        // SAFETY: Executed at the very start of `main()` before any worker threads exist.
+        unsafe {
+            std::env::set_var("ZOOLANDER_WSI_DISABLE", "1");
+        }
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

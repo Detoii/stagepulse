@@ -1032,14 +1032,19 @@ fn pump_wayland_events(
     let _ = event_queue.dispatch_pending(state);
 }
 
+struct OverlayGpu {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
 struct ActiveSurface {
     // Drop GPU resources BEFORE `layer` (which owns `wl_surface`) to avoid destroying
     // the underlying Wayland surface ahead of `vkDestroySurfaceKHR`.
     renderer: egui_wgpu::Renderer,
     surface: wgpu::Surface<'static>,
     surface_cfg: wgpu::SurfaceConfiguration,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
     egui_ctx: egui::Context,
     applied_cfg: HudConfig,
     target_output_id: Option<ObjectId>,
@@ -1074,6 +1079,8 @@ fn run_wayland_overlay(
     let _ = event_queue.roundtrip(&mut state);
 
     let has_foreign_toplevel = foreign_toplevel.is_some();
+    // Keep `gpu` declared before `active` so all surfaces/renderers drop before `device`/`instance`.
+    let mut gpu: Option<OverlayGpu> = None;
     let mut active: Option<ActiveSurface> = None;
     let mut hud_ctrl = HudOverlayController::default();
     let mut rbr_probe = RbrWindowProbe::default();
@@ -1241,8 +1248,10 @@ fn run_wayland_overlay(
                     .ok_or("null wl_surface")?,
             ));
 
-            let instance =
-                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let instance = gpu.as_ref().map_or_else(
+                || wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()),
+                |g| g.instance.clone(),
+            );
             let surface = unsafe {
                 instance
                     .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
@@ -1252,27 +1261,41 @@ fn run_wayland_overlay(
                     .map_err(|e| format!("wgpu surface: {e}"))?
             };
 
-            let adapter =
-                pollster_block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::LowPower,
-                    compatible_surface: Some(&surface),
-                    force_fallback_adapter: false,
-                    ..Default::default()
-                }))
-                .map_err(|e| format!("wgpu adapter: {e}"))?;
+            let gpu_ref = match gpu.as_ref() {
+                Some(existing) => existing,
+                None => {
+                    let adapter = pollster_block_on(instance.request_adapter(
+                        &wgpu::RequestAdapterOptions {
+                            power_preference: wgpu::PowerPreference::LowPower,
+                            compatible_surface: Some(&surface),
+                            force_fallback_adapter: false,
+                            ..Default::default()
+                        },
+                    ))
+                    .map_err(|e| format!("wgpu adapter: {e}"))?;
 
-            let (device, queue) = pollster_block_on(
-                adapter.request_device(&wgpu::DeviceDescriptor::default()),
-            )
-            .map_err(|e| format!("wgpu device: {e}"))?;
+                    let (device, queue) = pollster_block_on(
+                        adapter.request_device(&wgpu::DeviceDescriptor::default()),
+                    )
+                    .map_err(|e| format!("wgpu device: {e}"))?;
 
-            let caps = surface.get_capabilities(&adapter);
+                    gpu.insert(OverlayGpu {
+                        instance,
+                        adapter,
+                        device,
+                        queue,
+                    })
+                }
+            };
+
+            let caps = surface.get_capabilities(&gpu_ref.adapter);
             let format = caps
                 .formats
                 .iter()
                 .copied()
                 .find(|f| f.is_srgb())
-                .unwrap_or(caps.formats[0]);
+                .or_else(|| caps.formats.first().copied())
+                .ok_or("no supported wgpu surface formats")?;
             let alpha_mode = if caps
                 .alpha_modes
                 .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
@@ -1284,12 +1307,15 @@ fn run_wayland_overlay(
             {
                 wgpu::CompositeAlphaMode::PostMultiplied
             } else {
-                caps.alpha_modes[0]
+                caps.alpha_modes
+                    .first()
+                    .copied()
+                    .ok_or("no supported wgpu alpha modes")?
             };
 
             let mut surface_cfg = surface
                 .get_default_config(
-                    &adapter,
+                    &gpu_ref.adapter,
                     state.width.max(1) * state.scale_factor,
                     state.height.max(1) * state.scale_factor,
                 )
@@ -1297,10 +1323,10 @@ fn run_wayland_overlay(
             surface_cfg.format = format;
             surface_cfg.present_mode = wgpu::PresentMode::Fifo;
             surface_cfg.alpha_mode = alpha_mode;
-            surface.configure(&device, &surface_cfg);
+            surface.configure(&gpu_ref.device, &surface_cfg);
 
             let renderer = egui_wgpu::Renderer::new(
-                &device,
+                &gpu_ref.device,
                 format,
                 egui_wgpu::RendererOptions::default(),
             );
@@ -1323,8 +1349,6 @@ fn run_wayland_overlay(
                 renderer,
                 surface,
                 surface_cfg,
-                device,
-                queue,
                 egui_ctx,
                 applied_cfg: cfg.clone(),
                 target_output_id: target_id,
@@ -1338,7 +1362,7 @@ fn run_wayland_overlay(
             }
         }
 
-        if let Some(act) = active.as_mut() {
+        if let (Some(gpu_ref), Some(act)) = (gpu.as_ref(), active.as_mut()) {
             // Re-anchor / resize dynamically if user changed HUD sliders
             if act.applied_cfg.layout != cfg.layout
                 || act.applied_cfg.anchor != cfg.anchor
@@ -1360,7 +1384,7 @@ fn run_wayland_overlay(
                 if let Some(_vk_init_guard) = vulkan_init_gate.try_begin_overlay_init() {
                     act.surface_cfg.width = target_w;
                     act.surface_cfg.height = target_h;
-                    act.surface.configure(&act.device, &act.surface_cfg);
+                    act.surface.configure(&gpu_ref.device, &act.surface_cfg);
                 }
             }
 
@@ -1390,7 +1414,7 @@ fn run_wayland_overlay(
             for (id, deltas) in &full_output.textures_delta.set {
                 for delta in deltas {
                     act.renderer
-                        .update_texture(&act.device, &act.queue, *id, delta);
+                        .update_texture(&gpu_ref.device, &gpu_ref.queue, *id, delta);
                 }
             }
 
@@ -1401,15 +1425,15 @@ fn run_wayland_overlay(
                 let view = frame
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
-                let mut encoder = act
+                let mut encoder = gpu_ref
                     .device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("stagepulse-wl-hud"),
                     });
 
                 act.renderer.update_buffers(
-                    &act.device,
-                    &act.queue,
+                    &gpu_ref.device,
+                    &gpu_ref.queue,
                     &mut encoder,
                     &clipped,
                     &screen_desc,
@@ -1436,8 +1460,8 @@ fn run_wayland_overlay(
                         .render(&mut rpass.forget_lifetime(), &clipped, &screen_desc);
                 }
 
-                act.queue.submit(Some(encoder.finish()));
-                act.queue.present(frame);
+                gpu_ref.queue.submit(Some(encoder.finish()));
+                gpu_ref.queue.present(frame);
             }
 
             for id in &full_output.textures_delta.free {

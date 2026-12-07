@@ -340,7 +340,7 @@ static void* __attribute__((thiscall)) plugin_dtor(void* self_ptr, int flags) {
 
 static const char* __attribute__((thiscall)) plugin_get_name(void* self_ptr) {
     (void)self_ptr;
-    return "StagePulse Bridge";
+    return "StagePulse Plugin";
 }
 
 static void __attribute__((thiscall)) plugin_draw_results_ui(void* self_ptr) {

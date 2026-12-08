@@ -7,11 +7,11 @@ StagePulse builds natively on Windows (`x86_64-pc-windows-msvc`). On Windows it 
 | Dependency | Required | Purpose |
 |---|---|---|
 | Visual Studio 2022 Build Tools, "Desktop development with C++" workload (MSVC + Windows SDK) | Yes | Linker and C runtime for Rust's MSVC target |
-| Rust (via `rustup`), stable, **1.85+** (workspace uses `edition = "2024"`) | Yes | Compiler and cargo |
+| Rust (via `rustup`), stable, **1.95+** (required by the current locked egui dependencies) | Yes | Compiler and cargo |
 | Git | Yes | Source control |
 | DualSense / DualSense Edge over **USB** | For live testing | Haptics are streamed as 4-ch USB audio |
 | Richard Burns Rally (NGP / RallySimFans) | For live testing | Telemetry source (UDP `:6776`) |
-| Zig **or** MinGW-w64 (`i686-w64-mingw32-gcc`) | Optional | Rebuild the 32-bit `StagePulsePlugin.dll` |
+| Zig **or** MinGW-w64 (`i686-w64-mingw32-gcc`) | Optional | Rebuild the 32-bit `StagePulse Plugin.dll` |
 | Python 3.12+ (standard library only) | Optional | Analysis snippets in `docs/rbr_telemetry_and_recordings.md` |
 
 No `cmake`, `clang`, or extra system libraries are needed on Windows.
@@ -32,7 +32,7 @@ Open a **new** terminal afterwards so `PATH` updates, then:
 ```powershell
 rustup default stable
 rustup component add clippy
-rustc --version   # must be >= 1.85
+rustc --version   # must be >= 1.95
 ```
 
 > If `python` opens the Microsoft Store, disable the alias under Settings → Apps → Advanced app settings → App execution aliases, or delete the stubs in `%LOCALAPPDATA%\Microsoft\WindowsApps`.
@@ -44,15 +44,15 @@ git clone https://github.com/Detoii/StagePulse
 cd StagePulse
 
 $env:RUSTFLAGS = "-D warnings"
-cargo check --workspace --all-targets
+cargo check --locked --workspace --all-targets
 Remove-Item Env:RUSTFLAGS
-cargo test --release --workspace
-cargo build --release --bin stagepulse
+cargo test --locked --release --workspace
+cargo build --locked --release --bin stagepulse
 ```
 
 The binary is `target\release\stagepulse.exe`. Run it from the repo root so the relative `recordings\` directory resolves. Recordings (`*.simrec`, `*.imu.csv`, `*.ffb.csv`) are gitignored.
 
-Some tests validate the surface classifier against local `recordings\*.simrec`. These recordings are not in git and must be copied over from the Linux machine if you want those tests to run.
+Some additional regression checks validate against local, ignored `recordings\*.simrec` files and skip when those files are absent. Continue with the [first-run guide](getting_started.md) for controller/audio setup, RSF telemetry, and a bench test before driving.
 
 ## 3. Headless diagnostics & HIL
 
@@ -66,26 +66,27 @@ Close the GUI first so HID and audio are free.
 
 ## 4. RBR setup
 
-1. Enable the RBR NGP UDP telemetry output to `127.0.0.1:6776`.
-2. Optional FFB bridge: copy `plugins\rbr-stagepulse\dist\StagePulsePlugin.dll` into RBR's `Plugins\` folder. RBR is a 32-bit process, so this DLL **must be 32-bit**. The plugin serves `127.0.0.1:6777`.
-3. Do not edit `RichardBurnsRally.ini`.
+1. In RSF Launcher, enable **Advanced options**, open **Telemetry**, and enable **UDP Telemetry** with IP **127.0.0.1** and port **6776**. Follow the [first-run guide](getting_started.md#2-enable-rbr-telemetry) to check the StagePulse listen port and share telemetry with other apps.
+2. Optional FFB bridge: copy `plugins\rbr-stagepulse\dist\StagePulse Plugin.dll` into RBR's `Plugins\` folder. RBR is a 32-bit process, so this DLL **must be 32-bit**. The plugin serves `127.0.0.1:6777`.
+3. Use the launcher controls; do not manually edit `RichardBurnsRally.ini`.
 
 ### Rebuilding the plugin on Windows
 
 `plugins/rbr-stagepulse/build.sh` needs bash and either `zig` or `i686-w64-mingw32-gcc`. Without bash, run the equivalent command from `plugins\rbr-stagepulse`:
 
 ```powershell
-zig cc -target x86-windows-gnu -shared -O2 -s -Wall -Wextra -o dist\StagePulsePlugin.dll stagepulse_rbr_plugin.c -lws2_32 -lwinmm
+New-Item -ItemType Directory -Force dist | Out-Null
+zig cc -target x86-windows-gnu -shared -O2 -s -Wall -Wextra -o "dist\StagePulse Plugin.dll" stagepulse_rbr_plugin.c -lws2_32 -lwinmm
 ```
 
 ## 5. Troubleshooting
 
 - `link.exe not found` / `LNK1181`: the C++ build tools workload is missing. Re-run the VS Build Tools installer.
-- `edition 2024 is unstable` or similar: Rust is older than 1.85. Run `rustup update stable`.
+- Compiler/version errors: the current locked egui dependencies require Rust **1.95+**. Run `rustup update stable` and `rustup default stable`.
 - Haptics go silent in game: another app may hold the controller exclusively. Close DSX, Steam Input remapping, and DS4Windows — or, if running alongside DSX, see DSX backend setup below.
 - Using DSX on Windows:
   - **`DSX v3 (DSX.Mod.v1)` / `Auto`:** Verified with Steam **DSX 3.2 Beta (`3.2.0.13+`, Steam `beta` branch)** with **Mod system (`use_mod_pipe`)** enabled in DSX.
   - **`DSX Legacy UDP (:6969)`:** Required for older DSX `3.1.x` builds (which do not expose `\\.\pipe\DSX.Mod.v1`); enable **Incoming UDP (`use_incoming_udp`)** in DSX.
 - HUD overlay missing: it uses a transparent click-through viewport. Run RBR in borderless/windowed mode, not exclusive fullscreen.
 
-Linux build notes are in the CI workflow (`.github/workflows/ci.yml`) and `AGENTS.md`.
+For the complete setup and symptom checklist, see [First Run & Troubleshooting](getting_started.md). Linux users should use the [Linux build guide](building_linux.md).

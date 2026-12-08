@@ -4,19 +4,30 @@
 
 *Works with DSX* — runs natively (zero external apps on Windows & Linux) **or** alongside Steam DSX (`DSX.Mod.v1` Named Pipe on Windows DSX **3.2 Beta (`3.2.0.13+`, Steam `beta` branch)** with **Mod system** enabled, or DSX Linux Unix Socket; Legacy DSX UDP `:6969` for `3.1.x`) for virtual Xbox 360 emulation and wireless Bluetooth haptics + 3.5 mm audio.
 
+## Getting started
+
+Start with a DualSense or DualSense Edge connected over USB and an RBR installation with NGP (such as RallySimFans).
+
+1. Build StagePulse using the [Windows](docs/building_windows.md) or [Linux](docs/building_linux.md) guide. Source builds require **Rust 1.95 or newer** with the current locked dependencies.
+2. Follow the [first-run guide](docs/getting_started.md) to enable RSF telemetry, select the controller/audio backend, and check haptics before driving.
+
+The first-run guide also covers Bluetooth/DSX, sharing telemetry with SimHub, the optional RBR plugin, and troubleshooting.
+
 ## Flagship Sim & Extensibility
 - **Flagship adapter:** Richard Burns Rally (NGP / RallySimFans) UDP telemetry (`:6776`, plus built-in UDP relay forwarder for SimHub & dashboards)
 - **Built for multi-sim growth:** Normalized `sim-telemetry` architecture ready for DiRT Rally 2.0, EA SPORTS WRC, Assetto Corsa, BeamNG, and more
 
 ## Key Features
 - **3-Layer Orthogonal Procedural 4-Ch PCM Haptics (`48 kHz`):** Wheel-speed-coupled front/rear slip calibrated to the DualSense Edge's HIL-measured `60–65 Hz` VCM mechanical resonance peak, transient suspension/curb/chassis-crash impacts, granular gravel/snow surface textures, **slip & impact sidechain ducking**, and **airborne droop gating**—with silent speaker channels (`ch0 = ch1 = 0.0`) and zero clipping.
-- **Lateral Understeer/Oversteer Separation + Optional `StagePulsePlugin.dll` FFB Bridge:** Online self-calibrating bicycle model separates front understeer washout from rear oversteer on pure UDP, and optionally pairs with the passive 32-bit `StagePulsePlugin.dll` (`127.0.0.1:6777`, `SPFB` v2) for raw steering-column torque (`car + 0xAEC`), continuous wheel angular velocity, and exact per-wheel RBR surface IDs.
+- **Lateral Understeer/Oversteer Separation + Optional `StagePulse Plugin.dll` FFB Bridge:** Online self-calibrating bicycle model separates front understeer washout from rear oversteer on pure UDP, and optionally pairs with the passive 32-bit `StagePulse Plugin.dll` (`127.0.0.1:6777`, `SPFB` v2) for raw steering-column torque (`car + 0xAEC`), continuous wheel angular velocity, and exact per-wheel RBR surface IDs.
 - **4 Adaptive Trigger Philosophies:** *Motorsport Purist* (whisper-light brake slope + lockup chatter), *Dynamic Load-Aware*, *Front-Corner 2×2 Spatial Anchor*, and *Featherweight Pure Cue*.
 - **Click-Through Telemetry HUD Overlay:** Pure-`egui` grip, wheel-speed delta, and suspension travel/impact HUD—native **`wlr-layer-shell`** on Linux Wayland (with automatic RBR monitor tracking and auto-hide when RBR is closed) and transparent click-through viewports on Windows & X11, plus system tray support.
 - **Built-In Bench, IMU Calibration Lab & `.simrec` Replay:** 7 wheel patterns, 60 s stepped-sine, instant corner pulses, automated VCM resonance sweep using the controller's onboard IMU, and synchronized `.simrec` + `.imu.csv` + `.ffb.csv` stage recording/replay.
 
 ## Documentation
+- [First Run & Troubleshooting](docs/getting_started.md)
 - [Building & Running on Windows](docs/building_windows.md) — dependencies, build, HIL commands, RBR plugin setup
+- [Building & Running on Linux](docs/building_linux.md) — dependencies, HID permissions, PipeWire setup
 - [Architecture & Protocol Blueprint](docs/architecture.md)
 - [DualSense Edge HIL Characterization Report](docs/dualsense_hil_report.md)
 - [RBR NGP Telemetry, Recording Formats & Car/Surface Findings](docs/rbr_telemetry_and_recordings.md)

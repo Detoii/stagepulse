@@ -195,7 +195,7 @@ stagepulse/
 │   └── app/                # Entrypoint binary, runtime loop, HIL lab CLI (--hil-* / --self-check),
 │                           # single-instance lock, system tray, RBR window/monitor tracker,
 │                           # Wayland wlr-layer-shell & Windows/X11 HUD hosts, TOML config
-├── plugins/rbr-stagepulse/ # Passive 32-bit Windows RBR plugin (StagePulsePlugin.dll, SPFB v2 :6777)
+├── plugins/rbr-stagepulse/ # Passive 32-bit Windows RBR plugin (StagePulse Plugin.dll, SPFB v2 :6777)
 └── packaging/              # Linux udev rules (054c:0ce6 & 054c:0df2)
 ```
 
@@ -283,7 +283,7 @@ Organized into **4 tabs** (`MainTab` in `telemetry-ui`):
 1. **Live Telemetry:** Large 4-corner grip/suspension view + rolling `egui_plot` waveforms (4-wheel slip + damper spikes + L/R VCM output).
 2. **Tactile Tuning & Profiles:** Preset selector (*Tarmac*, *Gravel*, *Snow*, *DualSense Edge* / *Standard*), Adaptive Trigger Philosophy selector, 3-layer Haptics mixer (Slip / Suspension / Surface gains + sidechain ducking slider), and RPM Shift Lightbar thresholds.
 3. **Bench & IMU Calibration:** 7 wheel patterns + 60 s stepped-sine + quick corner pulse buttons, plus the automated **40–180 Hz VCM Resonance Sweep** using the DualSense's onboard IMU.
-4. **Overlay & Diagnostics:** HUD preset/opacity/scale/anchor/target-monitor controls (live Wayland `wlr-layer-shell` margin sliders + Windows/X11 Lock/Unlock drag toggle), Backend selector (*Auto*, *Native Direct*, *DSX v3*, *DSX Legacy UDP*), PipeWire/WASAPI 4-ch sink picker, UDP Relay (`6776 → ...`), `.simrec` stage recorder/replayer, and `StagePulsePlugin.dll` / FFB bridge status.
+4. **Overlay & Diagnostics:** HUD preset/opacity/scale/anchor/target-monitor controls (live Wayland `wlr-layer-shell` margin sliders + Windows/X11 Lock/Unlock drag toggle), Backend selector (*Auto*, *Native Direct*, *DSX v3*, *DSX Legacy UDP*), PipeWire/WASAPI 4-ch sink picker, UDP Relay (`6776 → ...`), `.simrec` stage recorder/replayer, and `StagePulse Plugin.dll` / FFB bridge status.
 
 ---
 

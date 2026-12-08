@@ -96,7 +96,7 @@ Key design rules proven by the 22-recording sweep:
 
 ---
 
-## 5. True FFB & Wheel-Speed Bridge (`StagePulsePlugin.dll` + Linux Memory Fallback)
+## 5. True FFB & Wheel-Speed Bridge (`StagePulse Plugin.dll` + Linux Memory Fallback)
 
 Pure UDP lateral separation captures full front washout and rear slide with zero extra input plumbing (Linux & Windows). The remaining physical signals that **only** true FFB (`car + 0xAEC` / DirectInput `DICONSTANTFORCE`) can provide are:
 
@@ -104,7 +104,7 @@ Pure UDP lateral separation captures full front washout and rear slide with zero
 2. **Gentle-angle black-ice drops (`|steer| = 0.08–0.18`):** Expected yaw rate is too small for a yaw-deficit threshold to separate cleanly from road camber/noise, whereas aligning torque drops proportionally.
 3. **Lateral front-hub scrub kicks (ruts, snowbank grab, FWD torque steer):** $(\mathbf{r} \times \mathbf{F}_{\text{tire}})$ transmits lateral impulses that vertical suspension dampers miss.
 
-### Live `StagePulsePlugin.dll` Bridge (`:6777`) + Linux Memory Fallback
+### Live `StagePulse Plugin.dll` Bridge (`:6777`) + Linux Memory Fallback
 
 To capture both **zero-quantization 4-wheel angular velocity (`wheel + 0xEA0`)** and **raw unclipped steering-column torque (`car + 0xAEC`)** in real time without touching `ptrace_scope`, StagePulse ships a passive, hook-free 32-bit Windows RBR plugin in [`plugins/rbr-stagepulse/`](../plugins/rbr-stagepulse/):
 
@@ -112,10 +112,10 @@ To capture both **zero-quantization 4-wheel angular velocity (`wheel + 0xEA0`)**
 - **Cross-compile on Linux (already built via `zig cc -target x86-windows-gnu`):**
   ```bash
   ./plugins/rbr-stagepulse/build.sh
-  # Output: plugins/rbr-stagepulse/dist/StagePulsePlugin.dll (~83 KB PE32 i386 DLL)
+  # Output: plugins/rbr-stagepulse/dist/StagePulse Plugin.dll (~83 KB PE32 i386 DLL)
   ```
 - **Install into RBR (user-controlled — StagePulse never modifies game directories automatically):**
-  Copy `plugins/rbr-stagepulse/dist/StagePulsePlugin.dll` into `<RBR>/Plugins/`. No `RichardBurnsRally.ini` edits are required (RBR automatically loads every `Plugins\*.dll` exporting `RBR_CreatePlugin`). Optional `Plugins\StagePulsePlugin.ini` supports `[StagePulse] Host=127.0.0.1` and `Port=6777`.
+  Copy `plugins/rbr-stagepulse/dist/StagePulse Plugin.dll` into `<RBR>/Plugins/`. No `RichardBurnsRally.ini` edits are required (RBR automatically loads every `Plugins\*.dll` exporting `RBR_CreatePlugin`). Optional `Plugins\StagePulsePlugin.ini` supports `[StagePulse] Host=127.0.0.1` and `Port=6777`.
 - **Wire protocol (`SPFB` v2, exact 48-byte packed UDP datagram on `127.0.0.1:6777`, backward-compatible with v1 44-byte):**
   `magic[4] = "SPFB"`, `version: u32 = 2`, `seq: u32`, `ffb_torque_nm: f32`, `ffb_sens: f32`, `ffb_norm: f32`, `wheel_omega: [f32; 4]`, `wheel_contact: [u8; 4]`, `wheel_surface: [u8; 4]`.
 - **Exact per-wheel ground surface ID (`wheel + 0x0C04..0x0C10` → `*(*0x01659B70 + 0x24) + 0x18` material table, `352`-byte stride, `*(entry + 12 + 0x148)`):**
@@ -124,7 +124,7 @@ To capture both **zero-quantization 4-wheel angular velocity (`wheel + 0xEA0`)**
 - **Lateral steering-rack / rut / snowbank kicks (`d(ffb_torque_nm)/dt`):**
   Fires front-corner impact pulses (`impact_intensity[0..2]`) on sharp lateral front-hub spikes (`> 18,000 Nm/s` and `> 20 Nm`, gated by `steer_rate < 2.2` to suppress stick flicks), panned left/right via verified torque sign (`dffb > 0` = left front tire struck → `FL 1.0 / FR 0.35`, `dffb < 0` = right front tire struck → `FR 1.0 / FL 0.35`). Captures glancing curb/rut/snowbank hits (`47k–360k Nm/s`) that vertical dampers miss.
 - **Automatic fallback chain (`RbrFfbBridge` in `crates/sim-telemetry/src/games/rbr_mem.rs`):**
-  1. `StagePulsePlugin.dll` UDP `:6777` (primary — works identically on Windows & Linux/Proton with default `ptrace_scope=1`).
+  1. `StagePulse Plugin.dll` UDP `:6777` (primary — works identically on Windows & Linux/Proton with default `ptrace_scope=1`).
   2. Linux `process_vm_readv` external reader (`RbrMemReader`) if no `:6777` packets are arriving and `ptrace_scope=0`.
   3. Pure-UDP 8-segment wheel speed + bicycle-model lateral separation if neither is active.
 
@@ -132,7 +132,7 @@ To capture both **zero-quantization 4-wheel angular velocity (`wheel + 0xEA0`)**
 
 Benchmarked on Peugeot 306 Maxi Kit Car runs on **Kolmenjarvet Tarmac 1 (`stage341`)** and **Barak Snow (`stage437`, studded tires `280 kPa`)**:
 
-| Signal / Metric | Pure UDP (8-seg + Yaw) | With `StagePulsePlugin.dll` (`omega` + Raw FFB) | Gain |
+| Signal / Metric | Pure UDP (8-seg + Yaw) | With `StagePulse Plugin.dll` (`omega` + Raw FFB) | Gain |
 |---|---:|---:|---|
 | Lockup onset latency (Tarmac / Snow) | `~66–68 ms` | **`~11–12 ms`** | **`54–56 ms` faster** |
 | Lockup release latency (Tarmac / Snow) | `~73–75 ms` | **`~12 ms`** | **`61–63 ms` faster** (up to `150 ms` on slow lockups) |

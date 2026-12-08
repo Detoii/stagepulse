@@ -38,7 +38,7 @@ timestamp_ms,gyro_x,gyro_y,gyro_z,accel_x,accel_y,accel_z,accel_mag,l2_raw,r2_ra
 
 ### 1.3 Live `.ffb.csv` Sidecar Format (`crates/sim-telemetry/src/games/rbr_mem.rs`, `crates/app/src/runtime.rs`)
 
-Created lazily whenever `StagePulsePlugin.dll` (`SPFB` on `:6777`) or the Linux `process_vm_readv` fallback supplies live RBR memory samples during a `.simrec` recording.
+Created lazily whenever `StagePulse Plugin.dll` (`SPFB` on `:6777`) or the Linux `process_vm_readv` fallback supplies live RBR memory samples during a `.simrec` recording.
 
 Header (`FFB_CSV_HEADER`):
 ```text

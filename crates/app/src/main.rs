@@ -631,6 +631,8 @@ impl eframe::App for StagePulseApp {
                     sweep_suggestion: snap.sweep_suggestion,
                     udp_port: &mut host.cfg.rbr_udp_port,
                     udp_relay_csv: &mut host.cfg.udp_relay_csv,
+                    rbr_udp_listen_port: snap.rbr_udp_listen_port,
+                    rbr_udp_error: snap.rbr_udp_error.as_deref(),
                     recording_active: snap.recording_active,
                     auto_record_live: &mut host.cfg.auto_record_live,
                     rbr_ffb_source: snap.rbr_ffb_source,
@@ -1412,7 +1414,7 @@ fn main() -> eframe::Result<()> {
             continue;
         }
 
-        let mut viewport = egui::ViewportBuilder::default()
+        let viewport = egui::ViewportBuilder::default()
             .with_app_id("stagepulse")
             .with_title("StagePulse — DualSense Haptics & Grip HUD (Works with DSX)")
             .with_icon(std::sync::Arc::clone(&app_icon))
@@ -1422,9 +1424,7 @@ fn main() -> eframe::Result<()> {
             .with_maximize_button(false)
             .with_visible(visible);
         #[cfg(target_os = "windows")]
-        {
-            viewport = viewport.with_decorations(false);
-        }
+        let viewport = viewport.with_decorations(false);
 
         let options = eframe::NativeOptions {
             viewport,

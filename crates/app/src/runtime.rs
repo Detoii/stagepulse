@@ -69,6 +69,8 @@ pub struct UiSharedSnapshot {
     pub controller: ControllerStatus,
     pub audio_health: AudioHealth,
     pub audio_devices: Arc<Vec<AudioDeviceInfo>>,
+    pub rbr_udp_listen_port: Option<u16>,
+    pub rbr_udp_error: Option<String>,
     pub sweep_active: bool,
     pub sweep_progress: f32,
     pub sweep_results: Arc<Vec<SweepPoint>>,
@@ -88,6 +90,8 @@ impl Default for UiSharedSnapshot {
             controller: ControllerStatus::default(),
             audio_health: AudioHealth::default(),
             audio_devices: Arc::new(Vec::new()),
+            rbr_udp_listen_port: None,
+            rbr_udp_error: None,
             sweep_active: false,
             sweep_progress: 0.0,
             sweep_results: Arc::new(Vec::new()),
@@ -178,6 +182,45 @@ pub fn parse_relay_csv(csv: &str) -> Vec<SocketAddr> {
         .collect()
 }
 
+/// Keeps the current receiver alive until a replacement has bound successfully.
+#[derive(Default)]
+struct RbrUdpInput {
+    receiver: Option<RbrNgpReceiver>,
+    listen_port: Option<u16>,
+    error: Option<String>,
+}
+
+impl RbrUdpInput {
+    fn configure(&mut self, port: u16, relays: Vec<SocketAddr>) {
+        let port = if port == 0 { DEFAULT_RBR_PORT } else { port };
+        if self.listen_port == Some(port)
+            && let Some(receiver) = self.receiver.as_mut()
+        {
+            receiver.set_relay_targets(relays);
+            self.error = None;
+            return;
+        }
+
+        match RbrNgpReceiver::bind(port, relays) {
+            Ok(receiver) => {
+                self.receiver = Some(receiver);
+                self.listen_port = Some(port);
+                self.error = None;
+                info!("Listening for RBR telemetry on UDP port {port}");
+            }
+            Err(e) => {
+                let recovery = match self.listen_port {
+                    Some(active) => format!(" Still listening on port {active}."),
+                    None => " Free the port, then click Apply UDP / Relay to retry.".to_string(),
+                };
+                let message = format!("Cannot listen on UDP port {port}: {e}.{recovery}");
+                warn!("{message}");
+                self.error = Some(message);
+            }
+        }
+    }
+}
+
 /// RAII guard raising Windows timer resolution to 1 ms (`timeBeginPeriod(1)`) so
 /// `NON_RBR_LOOP_SLEEP` (4 ms) and `RbrNgpReceiver`'s 4 ms `SO_RCVTIMEO` wake at
 /// ~250 Hz instead of quantizing to the default 15.6 ms (64 Hz) Windows tick.
@@ -253,7 +296,8 @@ fn run_engine_loop(
 
     // RBR NGP UDP receiver + StagePulsePlugin.dll (:6777) / Linux memory fallback bridge
     let relays = parse_relay_csv(&init_cfg.udp_relay_csv);
-    let mut rbr_udp = RbrNgpReceiver::bind(init_cfg.rbr_udp_port, relays.clone()).ok();
+    let mut rbr_udp = RbrUdpInput::default();
+    rbr_udp.configure(init_cfg.rbr_udp_port, relays);
     let mut rbr_ffb = RbrFfbBridge::new(DEFAULT_RBR_FFB_PORT);
     struct ActiveRecording {
         writer: SimRecWriter,
@@ -375,7 +419,7 @@ fn run_engine_loop(
                         bench.apply_control(BenchControl::SetSurface(s));
                     }
                     replay.set_surface(surface);
-                    if let Some(rx) = rbr_udp.as_mut() {
+                    if let Some(rx) = rbr_udp.receiver.as_mut() {
                         rx.set_stage_surface(surface);
                     }
                 }
@@ -419,8 +463,7 @@ fn run_engine_loop(
                     sweep.cancel();
                 }
                 RuntimeCommand::UpdateUdp { port, relays } => {
-                    let p = if port == 0 { DEFAULT_RBR_PORT } else { port };
-                    rbr_udp = RbrNgpReceiver::bind(p, relays).ok();
+                    rbr_udp.configure(port, relays);
                 }
                 RuntimeCommand::ToggleRecording => {
                     if let Some(mut rec) = recorder.take() {
@@ -493,7 +536,7 @@ fn run_engine_loop(
         // 2. Acquire latest telemetry frame (draining all buffered 720 Hz UDP packets!)
         let telem = match active_source {
             GameId::RbrNgp => {
-                if let Some(rx) = rbr_udp.as_mut() {
+                if let Some(rx) = rbr_udp.receiver.as_mut() {
                     let ffb_sample = rbr_ffb.poll();
                     let (snap, batch) = rx.poll_batch_with_mem(ffb_sample.as_ref());
                     if !batch.is_empty() {
@@ -671,6 +714,8 @@ fn run_engine_loop(
                 controller: controller.status.clone(),
                 audio_health: audio_engine.health.clone(),
                 audio_devices: Arc::clone(&audio_devices),
+                rbr_udp_listen_port: rbr_udp.listen_port,
+                rbr_udp_error: rbr_udp.error.clone(),
                 sweep_active: sweep.is_active(),
                 sweep_progress: sweep.progress(),
                 sweep_results: Arc::clone(&sweep_results),
@@ -680,10 +725,10 @@ fn run_engine_loop(
             });
         }
 
-        // Target ~250 Hz engine tick in bench/replay mode (keeps 8 ms USB keepalive and
+        // Target ~250 Hz engine tick in bench/replay mode or when UDP is unavailable (keeps 8 ms USB keepalive and
         // ~240-250 Hz UI chart snapshots locked; live RBR UDP poll paces itself at ~720 Hz
         // with a 4 ms idle timeout).
-        if active_source != GameId::RbrNgp {
+        if active_source != GameId::RbrNgp || rbr_udp.receiver.is_none() {
             thread::sleep(NON_RBR_LOOP_SLEEP);
         }
     }
@@ -749,6 +794,107 @@ mod tests {
     use super::*;
     use sim_telemetry::NGP_PACKET_SIZE;
     use std::net::UdpSocket;
+
+    fn udp_input_on_free_port() -> RbrUdpInput {
+        let receiver = RbrNgpReceiver::bind(0, Vec::new()).unwrap();
+        let listen_port = Some(receiver.local_addr().unwrap().port());
+        RbrUdpInput {
+            receiver: Some(receiver),
+            listen_port,
+            error: None,
+        }
+    }
+
+    fn send_and_poll(input: &mut RbrUdpInput) -> Vec<u8> {
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let packet = vec![0; NGP_PACKET_SIZE];
+        sender
+            .send_to(&packet, ("127.0.0.1", input.listen_port.unwrap()))
+            .unwrap();
+        let (_, batch) = input.receiver.as_mut().unwrap().poll_batch();
+        assert_eq!(batch, vec![packet.clone()]);
+        packet
+    }
+
+    #[test]
+    fn udp_reapply_same_port_keeps_telemetry_and_updates_relays() {
+        let mut input = udp_input_on_free_port();
+        let port = input.listen_port.unwrap();
+        let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+        relay
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+
+        send_and_poll(&mut input);
+        input.configure(port, vec![relay.local_addr().unwrap()]);
+        assert!(input.error.is_none());
+        assert_eq!(input.listen_port, Some(port));
+        let packet = send_and_poll(&mut input);
+        let mut buffer = [0; NGP_PACKET_SIZE];
+        let (n, _) = relay.recv_from(&mut buffer).unwrap();
+        assert_eq!(&buffer[..n], packet.as_slice());
+
+        // An empty relay list also applies without reopening the socket.
+        input.configure(port, Vec::new());
+        send_and_poll(&mut input);
+        relay.set_nonblocking(true).unwrap();
+        assert_eq!(
+            relay.recv_from(&mut buffer).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn udp_busy_replacement_preserves_receiver_and_existing_relays() {
+        let mut input = udp_input_on_free_port();
+        let original_port = input.listen_port.unwrap();
+        let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+        relay
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        input.configure(original_port, vec![relay.local_addr().unwrap()]);
+        let occupied = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+        input.configure(occupied.local_addr().unwrap().port(), Vec::new());
+        assert_eq!(input.listen_port, Some(original_port));
+        assert!(
+            input
+                .error
+                .as_ref()
+                .unwrap()
+                .contains(&format!("Still listening on port {original_port}"))
+        );
+        let packet = send_and_poll(&mut input);
+        let mut buffer = [0; NGP_PACKET_SIZE];
+        let (n, _) = relay.recv_from(&mut buffer).unwrap();
+        assert_eq!(&buffer[..n], packet.as_slice());
+
+        input.configure(original_port, Vec::new());
+        assert!(input.error.is_none());
+    }
+
+    #[test]
+    fn udp_initial_bind_failure_is_visible_and_can_be_retried() {
+        let occupied = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let mut input = RbrUdpInput::default();
+        input.configure(port, Vec::new());
+        assert!(input.receiver.is_none());
+        assert!(input.listen_port.is_none());
+        assert!(
+            input
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("Apply UDP / Relay to retry")
+        );
+
+        drop(occupied);
+        input.configure(port, Vec::new());
+        assert!(input.error.is_none());
+        assert_eq!(input.listen_port, Some(port));
+        send_and_poll(&mut input);
+    }
 
     fn collect_publish_timestamps_and_ui_samples(
         rx: &mut RbrNgpReceiver,

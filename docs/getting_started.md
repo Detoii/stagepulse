@@ -1,0 +1,110 @@
+# First Run & Troubleshooting
+
+StagePulse currently supports **Richard Burns Rally with NGP**, including RallySimFans. Start with a DualSense or DualSense Edge over **USB** for 4-channel procedural audio haptics. DSX is optional for this setup.
+
+## 1. Build and launch
+
+Follow the [Windows build guide](building_windows.md) or [Linux build guide](building_linux.md). Source builds require Rust **1.95+** with the current lockfile.
+
+Run from a writable checkout so session files consistently land in its `recordings/` directory:
+
+```powershell
+# Windows PowerShell, from the StagePulse checkout
+.\target\release\stagepulse.exe
+```
+
+```bash
+# Linux, from the StagePulse checkout
+./target/release/stagepulse
+```
+
+Leave your normal speakers/headphones as the desktop audio output. StagePulse selects the controller's haptic audio endpoint separately.
+
+## 2. Enable RBR telemetry
+
+Close RBR before changing launcher settings. In **RSF Launcher**, enable **Advanced options** if necessary, open **Telemetry**, and enable **UDP Telemetry** with:
+
+| Setting | Value |
+|---|---|
+| IP address | `127.0.0.1` |
+| UDP port | `6776` |
+
+These are the launcher settings documented by the [RBR UDP telemetry logger](https://github.com/mika-n/RBRUDPTelemetryLogger). Use the launcher controls; do not manually edit `RichardBurnsRally.ini`. Other NGP distributions need the equivalent UDP telemetry output enabled through their supported configuration interface. Unmodified RBR does not provide this NGP stream.
+
+In StagePulse, open **Overlay & Diagnostics** and find **RBR NGP UDP & Relay Forwarder**. Leave **Listen Port** at `6776`, leave relay targets empty initially, and click **Apply UDP / Relay**. The card should show **Listening on UDP port 6776**. This means the socket is ready; live telemetry starts when you enter a stage.
+
+Only one application should listen on this port. To also feed SimHub or a dashboard, keep RBR sending to StagePulse on `6776`, configure the other application to listen on a different port (for example `6778`), and set StagePulse's **Relay Targets (CSV)** to `127.0.0.1:6778`. Separate multiple targets with commas. Never relay back to StagePulse's own listen port.
+
+If applying a new port fails, StagePulse displays the error and continues listening on its previous port. If the initial port is occupied, free it or choose an unused port in both the launcher and StagePulse, then click **Apply UDP / Relay** again.
+
+## 3. Connect the controller and audio
+
+In **Overlay & Diagnostics**:
+
+1. Under **Controller Backend & DSX Integration**, select **Native Direct (HID + 4-ch PCM)** for the initial USB test. Close competing controller output/remapping apps for this test. StagePulse does not provide virtual Xbox controller emulation in Native Direct mode.
+2. Check that the controller status shows **Native USB** rather than **Disconnected**.
+3. Under **4-Channel Procedural Audio Output**, leave **Audio Device** on **Auto (DualSense / DSX 4-ch)**, or select the controller endpoint marked **[4ch 48k]**. Click **Apply / Reconnect Audio**.
+4. Check that **Active:** identifies the controller audio device at **48000 Hz, 4 ch**. If it does not, use the platform audio setup below.
+
+### Windows audio
+
+In Windows Sound settings, open the controller playback device (often named **Wireless Controller**). Use the classic playback-device **Configure** dialog to select **Quadraphonic** where available, and disable **Audio Enhancements** and **Spatial Sound** for that device. Return to StagePulse, click **Refresh Devices**, choose the controller endpoint, and reconnect audio.
+
+### Linux audio and permissions
+
+Install the supplied [udev rules](building_linux.md#controller-access) for both controller models, then reconnect the USB cable. Run StagePulse as your normal desktop user.
+
+Use your desktop's audio settings or `pavucontrol` to select the controller's **Pro Audio** or **Direct 4ch** profile, depending on what your system exposes. A stereo/mono profile hides the VCM channels. Return to StagePulse, refresh devices, and reconnect audio. PipeWire must be running in the same user session.
+
+## 4. Check haptics, then drive
+
+Open **Tactile Tuning** and start with a modest master gain. In **Bench & IMU Calibration**, try **FL Lock** and **RR Spin** under **Instant Wheel-Slip Pulses**. The controller should vibrate and the VCM meters should respond. Press **Stop** after testing. A responding meter alone confirms synthesis; feeling the pulse also confirms the audio route.
+
+Return to **Live Telemetry**, select **Richard Burns Rally (NGP)** as the source, then start an RBR stage. Speed, gear, wheel slip, and suspension readings should update while driving. The optional FFB bridge below is not required for this test.
+
+Enable **HUD Overlay** if desired. On Windows/X11, use borderless or windowed RBR. Linux compositors with `wlr-layer-shell` use the native overlay; GNOME uses the viewport fallback, whose fullscreen placement/click-through behavior depends on the desktop. If the HUD is hidden, check RBR detection and **Hide When No RBR** in the overlay settings.
+
+Click **Save Config** to persist your choices. Settings live in the OS user config directory; the save confirmation shows the exact path. Linux normally uses `~/.config/stagepulse/config.toml`. Recording is optional: enable **Auto-record live RBR runs** or use **Record .simrec Session** to save sessions under the launch directory's `recordings/` folder.
+
+Closing the window normally hides StagePulse to the tray. Use **Quit StagePulse** in the app or tray menu to stop it and release controller/audio resources.
+
+## 5. Bluetooth and DSX
+
+| Connection/backend | Expected haptics | Setup |
+|---|---|---|
+| Native Direct, USB | 4-channel procedural PCM | HID access and a 4-channel controller audio endpoint |
+| Native Direct, Bluetooth | Legacy rumble fallback plus native adaptive triggers/LEDs | Bluetooth HID access; no native 4-channel USB audio |
+| DSX v3 | Procedural PCM when a suitable audio endpoint is exposed; otherwise DSX haptic preset fallback | Windows DSX **3.2 Beta, 3.2.0.13+**, with **Mod system / use_mod_pipe** enabled; or a compatible DSX Linux socket |
+| DSX Legacy UDP | USB PCM when available; DSX fallback otherwise | Older Windows DSX **3.1.x**: enable **Incoming UDP / use_incoming_udp** (default port `6969`) |
+
+For DSX, select **Auto**, **DSX v3**, or **DSX Legacy UDP** as appropriate. Keep **Use DSX Type=10 Haptics when 4-ch USB audio is unavailable (BT)** enabled for preset fallback; DSX Bluetooth haptics depend on DSX/DSX+ capabilities. Check the controller status for the backend actually selected. Disable DSX **Audio-to-Haptics** loopback if desktop music/browser audio is mixing into the controller. DSX manages virtual-controller emulation and game bindings separately.
+
+## 6. Optional FFB/wheel bridge
+
+The passive **32-bit** `StagePulse Plugin.dll` adds raw FFB, continuous wheel angular velocity, and per-wheel surface IDs. Pure NGP UDP works without it.
+
+Build it using the [Windows commands](building_windows.md#rebuilding-the-plugin-on-windows) or, on Linux, run `bash plugins/rbr-stagepulse/build.sh` with Zig or `i686-w64-mingw32-gcc` installed. With RBR closed, copy **`plugins/rbr-stagepulse/dist/StagePulse Plugin.dll`** into the game's **`Plugins/`** folder. The plugin sends to `127.0.0.1:6777`; the StagePulse diagnostics card should identify the plugin bridge when a stage is running. On Linux, the memory-reading fallback may be available instead.
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| Controller **Disconnected** | USB data cable/Bluetooth pairing, Linux udev permissions, and the selected backend. For DSX, confirm its Mod system or Incoming UDP option. |
+| Meters move but USB haptics are silent | Controller endpoint exposes 4 channels; correct audio device selected; reconnect audio; close competing output apps or configure DSX. |
+| Telemetry stays still | Select the RBR source, enter a stage, check the launcher IP/port, and check the displayed listen port/error. If Windows Firewall prompts, allow the required game/telemetry and StagePulse traffic for your trusted setup. |
+| Another telemetry app stops working | Give that app its own port and relay to it from StagePulse. |
+| Haptics stop when starting RBR | Check Steam Input/DS4Windows/DSX ownership and audio-device status; try **Apply / Reconnect Audio**. |
+| HUD absent | Check **HUD Overlay**, RBR detection, monitor selection, and windowed/borderless mode on viewport backends. |
+| Recordings absent | Enable recording and launch from the same writable checkout each time. |
+
+For a text diagnostic report, quit StagePulse first and run `--self-check` from a terminal:
+
+```powershell
+.\target\release\stagepulse.exe --self-check
+```
+
+```bash
+./target/release/stagepulse --self-check
+```
+
+This reports controller/audio availability and DSX/overlay detection. HIL commands in the platform guides drive the controller and are intended for hardware characterization after the basic setup works.

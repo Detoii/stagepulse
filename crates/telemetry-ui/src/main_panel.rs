@@ -99,6 +99,8 @@ pub struct UiRuntimeView<'a> {
     pub sweep_suggestion: Option<((f32, f32), (f32, f32), f32)>,
     pub udp_port: &'a mut u16,
     pub udp_relay_csv: &'a mut String,
+    pub rbr_udp_listen_port: Option<u16>,
+    pub rbr_udp_error: Option<&'a str>,
     pub recording_active: bool,
     pub auto_record_live: &'a mut bool,
     pub rbr_ffb_source: RbrFfbSource,
@@ -1283,6 +1285,13 @@ fn draw_diagnostics_tab(
 
         right.space_group();
         right.card("RBR NGP UDP & Relay Forwarder", |ui| {
+            if let Some(error) = view.rbr_udp_error {
+                ui.callout(CalloutKind::Warning, error);
+            }
+            ui.muted_label(&match view.rbr_udp_listen_port {
+                Some(port) => format!("Listening on UDP port {port}"),
+                None => "UDP receiver unavailable".to_string(),
+            });
             ui.horizontal(|ui| {
                 ui.label("Listen Port:");
                 ui.add(egui::DragValue::new(view.udp_port).range(1024..=65535));
@@ -1321,7 +1330,7 @@ fn draw_diagnostics_tab(
                 actions.push(AppAction::SetAutoRecord(*view.auto_record_live));
             }
             ui.muted_label(&format!(
-                "FFB / Wheel-Omega Bridge: {} (drop StagePulsePlugin.dll in RBR/Plugins/ for zero-latency omega + raw FFB on :6777)",
+                "FFB / Wheel-Omega Bridge: {} (drop StagePulse Plugin.dll in RBR/Plugins/ for zero-latency omega + raw FFB on :6777)",
                 view.rbr_ffb_source.short_label()
             ));
         });
@@ -1382,6 +1391,8 @@ mod tests {
             sweep_suggestion: None,
             udp_port: &mut udp_port,
             udp_relay_csv: &mut udp_relay_csv,
+            rbr_udp_listen_port: Some(6776),
+            rbr_udp_error: None,
             recording_active: false,
             auto_record_live: &mut auto_record,
             rbr_ffb_source: RbrFfbSource::Disconnected,
@@ -1465,6 +1476,8 @@ mod tests {
             sweep_suggestion: None,
             udp_port: &mut udp_port,
             udp_relay_csv: &mut udp_relay_csv,
+            rbr_udp_listen_port: Some(6776),
+            rbr_udp_error: None,
             recording_active: false,
             auto_record_live: &mut auto_record,
             rbr_ffb_source: RbrFfbSource::Disconnected,

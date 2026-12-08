@@ -71,6 +71,8 @@ fn tab_cards_fit_at_minimum_and_default_size() {
                 sweep_suggestion: None,
                 udp_port: &mut 6776,
                 udp_relay_csv: &mut String::new(),
+                rbr_udp_listen_port: Some(6776),
+                rbr_udp_error: None,
                 recording_active: true,
                 auto_record_live: &mut true,
                 rbr_ffb_source: RbrFfbSource::PluginUdp(6777),

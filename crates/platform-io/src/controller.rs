@@ -112,6 +112,14 @@ struct NativeHandle {
     bt_seq: u8,
 }
 
+/// Read-only HID handle used to capture battery/IMU input reports (`0x01`/`0x31`)
+/// when an external backend (DSX v3 / Legacy UDP) owns controller output.
+/// Never writes output reports so it cannot interfere with DSX.
+struct ImuTap {
+    device: HidDevice,
+    bus: BusType,
+}
+
 enum ConnectedBackend {
     None,
     Native(NativeHandle),
@@ -123,6 +131,7 @@ const MAX_UDP_TIMEOUTS_BEFORE_DISCONNECT: u8 = 10;
 
 pub struct ControllerRuntime {
     backend: ConnectedBackend,
+    imu_tap: Option<ImuTap>,
     current_pref: BackendPreference,
     last_connect_attempt: Instant,
     last_output_sent: Instant,
@@ -141,6 +150,7 @@ impl Default for ControllerRuntime {
         let now = Instant::now();
         Self {
             backend: ConnectedBackend::None,
+            imu_tap: None,
             current_pref: BackendPreference::Auto,
             last_connect_attempt: now - Duration::from_secs(10),
             last_output_sent: now - Duration::from_secs(10),
@@ -157,6 +167,17 @@ impl Default for ControllerRuntime {
 }
 
 impl ControllerRuntime {
+    /// Sends raw `DSX.Mod.v1` instructions over the active `DsxV3` connection (used by HIL verification).
+    pub fn send_dsx_instructions(
+        &mut self,
+        instrs: Vec<dsx_bridge::Instruction>,
+    ) -> Option<Result<dsx_bridge::ServerResponse, dsx_bridge::DsxError>> {
+        let ConnectedBackend::DsxV3(client) = &mut self.backend else {
+            return None;
+        };
+        Some(client.send_instructions(instrs))
+    }
+
     pub fn disconnect_cleanly(&mut self) {
         match &mut self.backend {
             ConnectedBackend::Native(h) => {
@@ -183,6 +204,7 @@ impl ControllerRuntime {
             ConnectedBackend::None => {}
         }
         self.backend = ConnectedBackend::None;
+        self.imu_tap = None;
         self.status.backend = ActiveBackend::Disconnected;
         self.status.is_bluetooth = false;
         self.last_dsx_haptic_active = false;
@@ -190,26 +212,29 @@ impl ControllerRuntime {
         self.consecutive_udp_timeouts = 0;
     }
 
-    /// Non-blocking drain of all queued native HID Input Reports (up to 16 per call, ~250 Hz USB)
-    /// so high-rate IMU telemetry can be logged in sync with `.simrec` recordings.
+    /// Non-blocking drain of all queued HID Input Reports (`0x01`/`0x31`) so high-rate IMU
+    /// telemetry can be logged in sync with `.simrec` recordings (works in Native mode and in
+    /// DSX modes when a DualSense HID node is readable via USB passthrough or virtual `uhid`).
     pub fn poll_imu_batch(&mut self, out: &mut Vec<InputFeedback>) {
-        let ConnectedBackend::Native(h) = &self.backend else {
-            return;
-        };
-        let mut buf = [0u8; 80];
-        for _ in 0..256 {
-            match h.device.read(&mut buf) {
-                Ok(n) if n > 0 => {
-                    if let Some(fb) = parse_input_report(&buf[..n], h.bus) {
-                        self.status.battery_pct = fb.battery_pct;
-                        self.status.charging = fb.charging;
-                        self.status.latest_imu_mag = Some(fb.accel_magnitude());
-                        out.push(fb);
-                    }
-                }
-                _ => break,
+        let (device, bus) = match &self.backend {
+            ConnectedBackend::Native(h) => (&h.device, h.bus),
+            ConnectedBackend::DsxV3(_) | ConnectedBackend::DsxLegacyUdp(_) => {
+                let Some(tap) = &self.imu_tap else {
+                    return;
+                };
+                (&tap.device, tap.bus)
             }
-        }
+            ConnectedBackend::None => return,
+        };
+        let is_native = matches!(self.backend, ConnectedBackend::Native(_));
+        drain_hid_reports(device, bus, |fb| {
+            if is_native || self.status.battery_pct == 0 {
+                self.status.battery_pct = fb.battery_pct;
+            }
+            self.status.charging = fb.charging;
+            self.status.latest_imu_mag = Some(fb.accel_magnitude());
+            out.push(fb);
+        });
     }
 
     /// Fast (`<= 8 ms`) lightweight USB HID `0x02` keepalive (`valid_flag0 = 0x00, valid_flag1 = 0x00`).
@@ -294,7 +319,7 @@ impl ControllerRuntime {
         match &mut self.backend {
             ConnectedBackend::Native(h) => {
                 // Non-blocking read of Input Report 0x01 / 0x31 for battery & IMU sweep
-                if let Some(fb) = read_native_feedback(h) {
+                if let Some(fb) = read_latest_feedback(&h.device, h.bus) {
                     self.status.battery_pct = fb.battery_pct;
                     self.status.charging = fb.charging;
                     self.status.latest_imu_mag = Some(fb.accel_magnitude());
@@ -332,6 +357,16 @@ impl ControllerRuntime {
             }
 
             ConnectedBackend::DsxV3(client) => {
+                if let Some(tap) = &self.imu_tap
+                    && let Some(fb) = read_latest_feedback(&tap.device, tap.bus)
+                {
+                    if self.status.battery_pct == 0 {
+                        self.status.battery_pct = fb.battery_pct;
+                    }
+                    self.status.charging = fb.charging;
+                    self.status.latest_imu_mag = Some(fb.accel_magnitude());
+                }
+
                 let need_keepalive = client.needs_keepalive();
                 let send_triggers_leds = changed || heartbeat_due || need_keepalive;
                 let can_send_haptic = client.can_send_haptic_or_rumble();
@@ -370,6 +405,16 @@ impl ControllerRuntime {
             }
 
             ConnectedBackend::DsxLegacyUdp(client) => {
+                if let Some(tap) = &self.imu_tap
+                    && let Some(fb) = read_latest_feedback(&tap.device, tap.bus)
+                {
+                    if self.status.battery_pct == 0 {
+                        self.status.battery_pct = fb.battery_pct;
+                    }
+                    self.status.charging = fb.charging;
+                    self.status.latest_imu_mag = Some(fb.accel_magnitude());
+                }
+
                 let need_keepalive = client.needs_keepalive();
                 let send_triggers_leds = changed || heartbeat_due || need_keepalive;
                 let can_send_haptic = client.can_send_haptic_or_rumble();
@@ -482,6 +527,7 @@ impl ControllerRuntime {
 
     fn mark_disconnected(&mut self, diagnostics: Vec<String>) {
         self.backend = ConnectedBackend::None;
+        self.imu_tap = None;
         self.status.backend = ActiveBackend::Disconnected;
         self.status.is_bluetooth = false;
         self.status.diagnostics = diagnostics;
@@ -541,6 +587,10 @@ impl ControllerRuntime {
                 Ok(resp) => {
                     info!("Connected to DSX.Mod.v1 ({})", resp.status);
                     self.apply_dsx_response(&resp, "DSX", "DSX v3", true);
+                    self.imu_tap = open_imu_tap();
+                    if self.imu_tap.is_some() {
+                        info!("Attached read-only HID IMU tap alongside DSX v3");
+                    }
                     self.status.backend = ActiveBackend::DsxV3;
                     self.backend = ConnectedBackend::DsxV3(client);
                     self.last_dsx_haptic_active = false;
@@ -580,6 +630,7 @@ impl ControllerRuntime {
                         .unwrap_or(0);
                     self.status.backend = ActiveBackend::DsxLegacyUdp;
                     self.backend = ConnectedBackend::DsxLegacyUdp(client);
+                    self.imu_tap = open_imu_tap();
                     self.consecutive_udp_timeouts = 0;
                     self.last_dsx_haptic_active = false;
                     return Ok(());
@@ -593,40 +644,25 @@ impl ControllerRuntime {
     }
 
     fn try_connect_native(&mut self) -> bool {
-        let Ok(api) = HidApi::new() else {
+        let Some((device, model, bus)) = open_dualsense_hid() else {
             return false;
         };
-        for info in api.device_list() {
-            if info.vendor_id() != SONY_VID {
-                continue;
-            }
-            let Some(model) = ControllerModel::from_pid(info.product_id()) else {
-                continue;
-            };
-            let bus = match info.bus_type() {
-                HidBusType::Bluetooth => BusType::Bluetooth,
-                _ => BusType::Usb,
-            };
-            if let Ok(device) = info.open_device(&api) {
-                let _ = device.set_blocking_mode(false);
-                info!("Connected native {} via {:?}", model.display_name(), bus);
-                self.status.model_name = model.display_name().to_string();
-                self.status.is_bluetooth = bus == BusType::Bluetooth;
-                self.status.backend = if bus == BusType::Usb {
-                    ActiveBackend::NativeUsb
-                } else {
-                    ActiveBackend::NativeBluetoothFallback
-                };
-                self.backend = ConnectedBackend::Native(NativeHandle {
-                    device,
-                    _model: model,
-                    bus,
-                    bt_seq: 0,
-                });
-                return true;
-            }
-        }
-        false
+        info!("Connected native {} via {:?}", model.display_name(), bus);
+        self.imu_tap = None;
+        self.status.model_name = model.display_name().to_string();
+        self.status.is_bluetooth = bus == BusType::Bluetooth;
+        self.status.backend = if bus == BusType::Usb {
+            ActiveBackend::NativeUsb
+        } else {
+            ActiveBackend::NativeBluetoothFallback
+        };
+        self.backend = ConnectedBackend::Native(NativeHandle {
+            device,
+            _model: model,
+            bus,
+            bt_seq: 0,
+        });
+        true
     }
 }
 
@@ -688,6 +724,31 @@ fn build_dsx_instructions(
     instrs
 }
 
+fn open_dualsense_hid() -> Option<(HidDevice, ControllerModel, BusType)> {
+    let api = HidApi::new().ok()?;
+    for info in api.device_list() {
+        if info.vendor_id() != SONY_VID {
+            continue;
+        }
+        let Some(model) = ControllerModel::from_pid(info.product_id()) else {
+            continue;
+        };
+        let bus = match info.bus_type() {
+            HidBusType::Bluetooth => BusType::Bluetooth,
+            _ => BusType::Usb,
+        };
+        if let Ok(device) = info.open_device(&api) {
+            let _ = device.set_blocking_mode(false);
+            return Some((device, model, bus));
+        }
+    }
+    None
+}
+
+fn open_imu_tap() -> Option<ImuTap> {
+    open_dualsense_hid().map(|(device, _model, bus)| ImuTap { device, bus })
+}
+
 fn write_native_report(h: &mut NativeHandle, state: &OutputState) -> Result<(), hidapi::HidError> {
     match h.bus {
         BusType::Usb => {
@@ -703,20 +764,24 @@ fn write_native_report(h: &mut NativeHandle, state: &OutputState) -> Result<(), 
     Ok(())
 }
 
-fn read_native_feedback(h: &NativeHandle) -> Option<InputFeedback> {
+/// Drains all queued HID input reports so IMU & battery never lag behind the kernel hidraw ring.
+fn drain_hid_reports(device: &HidDevice, bus: BusType, mut on_fb: impl FnMut(InputFeedback)) {
     let mut buf = [0u8; 80];
-    let mut latest = None;
-    // Drain all queued HID input reports so IMU & battery never lag behind kernel hidraw ring
     for _ in 0..256 {
-        match h.device.read(&mut buf) {
+        match device.read(&mut buf) {
             Ok(n) if n > 0 => {
-                if let Some(fb) = parse_input_report(&buf[..n], h.bus) {
-                    latest = Some(fb);
+                if let Some(fb) = parse_input_report(&buf[..n], bus) {
+                    on_fb(fb);
                 }
             }
             _ => break,
         }
     }
+}
+
+fn read_latest_feedback(device: &HidDevice, bus: BusType) -> Option<InputFeedback> {
+    let mut latest = None;
+    drain_hid_reports(device, bus, |fb| latest = Some(fb));
     latest
 }
 

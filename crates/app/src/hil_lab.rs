@@ -8,8 +8,14 @@
 //! 4. `masking_doubletap.csv` — Busy-feed impact-over-slip contrast & double-tap temporal resolution
 
 use crate::config::AppConfig;
+use dsx_bridge::{
+    DsxHapticPreset, DsxLegacyUdpClient, DsxV3Client, HapticsWaveform, TriggerSide,
+    build_haptics_preset, build_haptics_stop, build_player_led, build_rgb, build_rumble,
+    build_trigger_effect,
+};
+use dualsense_proto::{PlayerLeds, RgbColor, TriggerEffect};
 use haptics_dsp::HapticConfig;
-use platform_io::{AudioEngine, AudioMetersAtomic, ControllerRuntime};
+use platform_io::{AudioEngine, AudioMetersAtomic, BackendPreference, ControllerRuntime};
 use sim_telemetry::{GameId, SurfaceType, TelemetrySnapshot};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -29,9 +35,12 @@ struct LabRig {
 }
 
 impl LabRig {
-    fn open() -> Self {
+    fn open(backend_override: Option<BackendPreference>) -> Self {
         let mut cfg = AppConfig::load();
         cfg.controller.triggers.enabled = false;
+        if let Some(pref) = backend_override {
+            cfg.controller.preference = pref;
+        }
 
         let meters = Arc::new(AudioMetersAtomic::default());
         let mut audio = AudioEngine::new(Arc::clone(&meters));
@@ -137,9 +146,9 @@ impl LabRig {
     }
 }
 
-pub fn run_characterization_suite(out_dir: &str) {
+pub fn run_characterization_suite(out_dir: &str, backend_override: Option<BackendPreference>) {
     fs::create_dir_all(out_dir).expect("create out_dir");
-    let mut rig = LabRig::open();
+    let mut rig = LabRig::open(backend_override);
 
     // -------------------------------------------------------------------------
     // EXPERIMENT 1: Independent Left (ch2) & Right (ch3) Frequency Transfer Function
@@ -1130,4 +1139,327 @@ pub fn run_fifo_reopen_probe(opens: usize, out_csv: &str) {
     }
     println!("  Max within-open residual spread across 3 probes: {max_within_spread:.2} ms");
     println!("  Wrote CSV -> {out_csv}");
+}
+
+fn measure_imu_window_delta(
+    rig: &mut LabRig,
+    base_accel: (f64, f64, f64),
+    dur_ms: u64,
+    bw: &mut BufWriter<File>,
+    trial_label: &str,
+    cmd_on: u8,
+) -> (usize, f64, f64) {
+    let ep = Instant::now();
+    let mut count = 0usize;
+    let mut peak_delta = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    rig.capture_window(dur_ms, ep, |t_us, fb, lv, rv| {
+        let dx = fb.accel[0] as f64 - base_accel.0;
+        let dy = fb.accel[1] as f64 - base_accel.1;
+        let dz = fb.accel[2] as f64 - base_accel.2;
+        let delta = (dx * dx + dy * dy + dz * dz).sqrt();
+        peak_delta = peak_delta.max(delta);
+        sum_sq += delta * delta;
+        count += 1;
+        let _ = writeln!(
+            bw,
+            "{trial_label},{cmd_on},{t_us},{},{},{},{delta:.2},{},{lv:.4},{rv:.4}",
+            fb.accel[0], fb.accel[1], fb.accel[2], fb.gyro[2]
+        );
+    });
+    let rms = if count > 0 {
+        (sum_sq / count as f64).sqrt()
+    } else {
+        0.0
+    };
+    (count, peak_delta, rms)
+}
+
+fn sample_resting_accel(rig: &mut LabRig, ms: u64) -> (f64, f64, f64) {
+    let mut sx = 0.0f64;
+    let mut sy = 0.0f64;
+    let mut sz = 0.0f64;
+    let mut n = 0usize;
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(ms) {
+        rig.imu_buf.clear();
+        rig.controller.poll_imu_batch(&mut rig.imu_buf);
+        for fb in &rig.imu_buf {
+            sx += fb.accel[0] as f64;
+            sy += fb.accel[1] as f64;
+            sz += fb.accel[2] as f64;
+            n += 1;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    if n > 0 {
+        (sx / n as f64, sy / n as f64, sz / n as f64)
+    } else {
+        (0.0, 0.0, 0.0)
+    }
+}
+
+/// Comprehensive DSX v3 verification + IMU-backed haptic comparison suite.
+///
+/// Verifies:
+/// 1. `DSX.Mod.v1` handshake, device capabilities, and `DSX_Persistent` loopback status.
+/// 2. Trigger modes (`20..=26`), RGB lightbar, Player LEDs, and `ResetToUserSettings`.
+/// 3. `Type=10` Haptics presets (`Sine 60Hz`, `Sine 110Hz`, `PinkNoise 140Hz`) & `Type=9` Rumble
+///    measured via read-only `hidraw` IMU (when passthrough/virtual HID is readable).
+/// 4. `ControllerRuntime` `DsxV3` + `ImuTap` + 4-ch PipeWire PCM concurrent `CLICK120` probe.
+/// 5. `DsxLegacyUdp` (`:6969`) probe.
+pub fn run_dsx_verification_suite(out_csv: &str) {
+    if let Some(parent) = Path::new(out_csv).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    println!("=== DSX v3 End-to-End Verification Suite ===");
+    println!(
+        "DSX proxy active     : {}",
+        dsx_bridge::detect_dsx_proxy_active()
+    );
+    println!(
+        "DSX endpoint present : {}",
+        dsx_bridge::detect_dsx_endpoint_available()
+    );
+    println!(
+        "DSX audio loopback   : {}",
+        AudioEngine::detect_dsx_audio_loopback()
+    );
+
+    // 1. Direct DSX.Mod.v1 protocol verification (triggers, LEDs, Type=10, Type=9, reset)
+    let mut client = DsxV3Client::connect_default().expect("connect to DSX.Mod.v1");
+    let status = client.get_status().expect("GetDSXStatus");
+    println!(
+        "[1/5] GetDSXStatus OK: status='{}', connected={}, battery={}%, devices={}, diags={}",
+        status.status,
+        status.is_controller_connected,
+        status.battery_level,
+        status.devices.len(),
+        status.diagnostics.len()
+    );
+    for d in &status.devices {
+        println!(
+            "      Device #{}: mac={} type={} conn={} bat={}% AT={} LB={} PLED={} Rumble={} Haptics={} Speaker={}",
+            d.index,
+            d.mac_address,
+            d.device_type,
+            d.connection_type,
+            d.battery_level,
+            d.is_support_at,
+            d.is_support_lightbar,
+            d.is_support_player_led,
+            d.is_support_rumble,
+            d.is_support_haptics,
+            d.is_support_speaker
+        );
+    }
+
+    let trigger_cases: &[(&str, TriggerEffect)] = &[
+        ("Off", TriggerEffect::Off),
+        ("Feedback", TriggerEffect::Feedback { start: 2, strength: 3 }),
+        (
+            "SlopeFeedback",
+            TriggerEffect::SlopeFeedback {
+                start: 1,
+                end: 8,
+                start_strength: 1,
+                end_strength: 4,
+            },
+        ),
+        (
+            "Weapon",
+            TriggerEffect::Weapon {
+                start: 2,
+                end: 5,
+                strength: 3,
+            },
+        ),
+        (
+            "Vibration",
+            TriggerEffect::Vibration {
+                start: 1,
+                amplitude: 3,
+                frequency: 24,
+            },
+        ),
+        (
+            "MultiPosFeedback",
+            TriggerEffect::MultiPosFeedback {
+                zones: [0, 1, 2, 2, 3, 3, 2, 2, 1, 1],
+            },
+        ),
+        (
+            "MultiPosVibration",
+            TriggerEffect::MultiPosVibration {
+                frequency: 28,
+                zones: [0, 0, 2, 3, 4, 4, 3, 2, 1, 1],
+            },
+        ),
+    ];
+
+    let mut trigger_diag_count = 0usize;
+    for (name, eff) in trigger_cases {
+        let resp = client
+            .send_instructions(vec![
+                build_trigger_effect(-1, TriggerSide::Left, *eff),
+                build_trigger_effect(-1, TriggerSide::Right, *eff),
+                build_rgb(-1, RgbColor::new(0, 180, 255), 140),
+                build_player_led(-1, PlayerLeds::Three),
+            ])
+            .expect("send trigger/led instruction");
+        if !resp.diagnostics.is_empty() {
+            trigger_diag_count += resp.diagnostics.len();
+            for diag in &resp.diagnostics {
+                println!("      [WARN] {name}: {}", diag.user_hint());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let _ = client.reset_to_user_settings(-1);
+    println!(
+        "[2/5] Trigger modes (7 variants) + RGB + PlayerLED + ResetToUserSettings: diags={trigger_diag_count}"
+    );
+    drop(client);
+
+    // 2. Open LabRig explicitly forced to DsxV3 (uses read-only ImuTap + 4-ch audio)
+    let mut rig = LabRig::open(Some(BackendPreference::DsxV3));
+    rig.silence(250);
+    let base_accel = sample_resting_accel(&mut rig, 120);
+    println!(
+        "[3/5] ControllerRuntime DsxV3 + ImuTap baseline: accel=({:.1}, {:.1}, {:.1}), battery={}%",
+        base_accel.0, base_accel.1, base_accel.2, rig.controller.status.battery_pct
+    );
+
+    let mut bw = BufWriter::new(File::create(out_csv).expect("create dsx verify csv"));
+    writeln!(
+        bw,
+        "case,cmd_on,t_us,accel_x,accel_y,accel_z,delta_lsb,gyro_z,left_vcm,right_vcm"
+    )
+    .unwrap();
+
+    // Silence baseline window
+    let (n_floor, pk_floor, rms_floor) =
+        measure_imu_window_delta(&mut rig, base_accel, 200, &mut bw, "FLOOR", 0);
+    println!("      IMU Noise Floor: n={n_floor}, peak={pk_floor:.1} LSB, rms={rms_floor:.1} LSB");
+
+    // 3. Test DSX Type=10 Haptics presets & Type=9 Rumble directly over LabRig's active DSX.Mod.v1
+    // connection while 4-ch audio is silent (DSX.Mod.v1 services one persistent client at a time).
+    let mut dsx_haptic_diags = Vec::new();
+
+    for (label, instr) in [
+        (
+            "DSX_TYPE10_SINE60",
+            build_haptics_preset(
+                -1,
+                DsxHapticPreset {
+                    waveform: HapticsWaveform::Sine,
+                    frequency_hz: 60,
+                    intensity: 220,
+                    duration_ms: 250,
+                },
+            ),
+        ),
+        (
+            "DSX_TYPE10_SINE110",
+            build_haptics_preset(
+                -1,
+                DsxHapticPreset {
+                    waveform: HapticsWaveform::Sine,
+                    frequency_hz: 110,
+                    intensity: 220,
+                    duration_ms: 250,
+                },
+            ),
+        ),
+        (
+            "DSX_TYPE10_PINK140",
+            build_haptics_preset(
+                -1,
+                DsxHapticPreset {
+                    waveform: HapticsWaveform::PinkNoise,
+                    frequency_hz: 140,
+                    intensity: 180,
+                    duration_ms: 250,
+                },
+            ),
+        ),
+        ("DSX_TYPE9_RUMBLE", build_rumble(-1, 200, 160, 250)),
+    ] {
+        // Pre-trigger quiet
+        let _ = measure_imu_window_delta(&mut rig, base_accel, 50, &mut bw, label, 0);
+        let t_cmd = Instant::now();
+        let resp = rig
+            .controller
+            .send_dsx_instructions(vec![instr])
+            .expect("DsxV3 active")
+            .expect("send DSX haptic/rumble");
+        let ipc_ms = t_cmd.elapsed().as_secs_f64() * 1000.0;
+        for d in &resp.diagnostics {
+            dsx_haptic_diags.push(format!("{label}: {}", d.user_hint()));
+        }
+        let (n_on, pk_on, rms_on) =
+            measure_imu_window_delta(&mut rig, base_accel, 260, &mut bw, label, 1);
+        let _ = rig
+            .controller
+            .send_dsx_instructions(vec![build_haptics_stop(-1)]);
+        let _ = measure_imu_window_delta(&mut rig, base_accel, 120, &mut bw, label, 0);
+        println!(
+            "      {label:<20}: ipc={ipc_ms:.2} ms, n={n_on}, peak={pk_on:.1} LSB, rms={rms_on:.1} LSB, diags={}",
+            resp.diagnostics.len()
+        );
+    }
+
+    // 4. Test 4-ch PipeWire PCM CLICK120 (16 ms, 120 Hz) while DsxV3 runtime is active (no 8ms 0x00 keepalive)
+    println!("[4/5] DsxV3 + 4-ch PipeWire PCM 10x CLICK120 (16 ms @ 120 Hz) probe:");
+    let mut hits = 0usize;
+    let mut t_mechs = Vec::new();
+    let mut peaks = Vec::new();
+    for trial in 0..10u32 {
+        let lbl = format!("DSX_4CH_CLICK120_T{trial}");
+        rig.silence(120);
+        let _ = measure_imu_window_delta(&mut rig, base_accel, 30, &mut bw, &lbl, 0);
+        let t_cmd = Instant::now();
+        rig.set_tone(Some((120.0, 0.90, 0.90)));
+        let (_, pk1, _) = measure_imu_window_delta(&mut rig, base_accel, 16, &mut bw, &lbl, 1);
+        rig.set_tone(None);
+        let (_, pk2, _) = measure_imu_window_delta(&mut rig, base_accel, 110, &mut bw, &lbl, 0);
+        let pk = pk1.max(pk2);
+        peaks.push(pk);
+        if pk >= 350.0 {
+            hits += 1;
+        }
+        // Estimate onset by checking elapsed time when capture ran? Detailed onset is in step_latency.csv
+        let _ = t_cmd;
+        t_mechs.push(pk);
+    }
+    let mean_pk = peaks.iter().sum::<f64>() / peaks.len().max(1) as f64;
+    let min_pk = peaks.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_pk = peaks.iter().copied().fold(0.0f64, f64::max);
+    println!(
+        "      CLICK120 hits (>=350 LSB): {hits}/10 | peak mean={mean_pk:.0} LSB (min={min_pk:.0}, max={max_pk:.0})"
+    );
+
+    // 5. Legacy DSX UDP (:6969) smoke probe
+    let udp_status = match DsxLegacyUdpClient::new("127.0.0.1", 6969) {
+        Ok(mut udp) => match udp.get_status() {
+            Ok(Some(r)) => format!("responded (status='{}', connected={})", r.status, r.is_controller_connected),
+            Ok(None) => "no UDP reply within 60 ms (DSX v3 uses DSX.Mod.v1 socket, not :6969)".to_string(),
+            Err(e) => format!("send/recv error: {e}"),
+        },
+        Err(e) => format!("bind error: {e}"),
+    };
+    println!("[5/5] DSX Legacy UDP (:6969) probe: {udp_status}");
+    if !dsx_haptic_diags.is_empty() {
+        println!("      DSX diagnostics observed:");
+        for d in dsx_haptic_diags {
+            println!("        - {d}");
+        }
+    }
+
+    let _ = bw.flush();
+    rig.shutdown();
+    println!("Wrote DSX verification trace -> {out_csv}");
 }

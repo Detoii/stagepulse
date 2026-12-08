@@ -234,7 +234,7 @@ stagepulse/
      - `23` (`VIBRATION`): `[start(1..=9), amp(1..=8), freq(1..=40)]`
      - `24` (`SLOPE_FEEDBACK`): `[start(1..=8), end(2..=9), start_str(1..=8), end_str(1..=8)]`
      - `25` (`MULTIPLE_POSITION_FEEDBACK`): 10 region strengths (`0..=8`)
-     - `26` (`MULTIPLE_POSITION_VIBRATION`): `[freq(1..=40), ...10 region amps(0..=8)]`
+     - `26` (`MULTIPLE_POSITION_VIBRATION`): `[...10 region amps(0..=8), freq(1..=40)]`
    - `2` (`RGBUpdate`): `[ctrl_idx, r, g, b, brightness]` (`0..=255`).
    - `6` (`PlayerLEDNewRevision`): `[ctrl_idx, mode(0..=4 = One..Five, 5 = AllOff)]`.
    - `7` (`ResetToUserSettings`): `[ctrl_idx]` — **always send on app exit or stage stop** so DSX restores the user's profile immediately (otherwise DSX holds overrides for its 60 s lease).

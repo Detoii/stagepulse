@@ -1150,7 +1150,13 @@ fn run_self_check() {
 /// Headless Hardware-in-the-Loop replay benchmark: plays a `.simrec` slice through the live
 /// 4-ch DualSense VCMs with Adaptive Triggers forced OFF and logs synced 1 kHz DualSense IMU
 /// vibration data for objective before/after tuning on a stationary table-resting controller.
-fn run_hil_replay(simrec_path: &str, start_s: f64, dur_s: f64, out_csv: &str) {
+fn run_hil_replay(
+    simrec_path: &str,
+    start_s: f64,
+    dur_s: f64,
+    out_csv: &str,
+    backend_override: Option<platform_io::BackendPreference>,
+) {
     use std::fs::File;
     use std::io::{BufWriter, Write};
     use std::sync::Arc;
@@ -1158,6 +1164,9 @@ fn run_hil_replay(simrec_path: &str, start_s: f64, dur_s: f64, out_csv: &str) {
 
     let mut cfg = AppConfig::load();
     cfg.controller.triggers.enabled = false; // Zero trigger-motor pollution!
+    if let Some(pref) = backend_override {
+        cfg.controller.preference = pref;
+    }
 
     let mut player = sim_telemetry::SimRecPlayer::default();
     player
@@ -1271,6 +1280,18 @@ fn run_hil_replay(simrec_path: &str, start_s: f64, dur_s: f64, out_csv: &str) {
     println!("HIL Replay complete: logged {total_imu} IMU rows -> {out_csv}");
 }
 
+fn parse_cli_backend(args: &[String]) -> Option<platform_io::BackendPreference> {
+    let pos = args.iter().position(|a| a == "--backend")?;
+    let val = args.get(pos + 1)?.to_ascii_lowercase();
+    match val.as_str() {
+        "auto" => Some(platform_io::BackendPreference::Auto),
+        "native" | "native-direct" => Some(platform_io::BackendPreference::NativeDirect),
+        "dsx" | "dsx-v3" | "dsxv3" => Some(platform_io::BackendPreference::DsxV3),
+        "udp" | "dsx-udp" | "legacy-udp" => Some(platform_io::BackendPreference::DsxLegacyUdp),
+        other => panic!("Unknown --backend '{other}' (expected auto|native|dsx|udp)"),
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
@@ -1298,16 +1319,27 @@ fn main() -> eframe::Result<()> {
         )
         .init();
 
+    let cli_backend = parse_cli_backend(&args);
     if args.iter().any(|a| a == "--self-check") {
         run_self_check();
+        return Ok(());
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--hil-dsx-verify") {
+        let out_csv = args
+            .get(pos + 1)
+            .filter(|a| !a.starts_with("--"))
+            .map(String::as_str)
+            .unwrap_or("recordings/hil_dsx_verify.csv");
+        hil_lab::run_dsx_verification_suite(out_csv);
         return Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--hil-characterize") {
         let out_dir = args
             .get(pos + 1)
+            .filter(|a| !a.starts_with("--"))
             .map(String::as_str)
             .unwrap_or("recordings/hil_lab");
-        hil_lab::run_characterization_suite(out_dir);
+        hil_lab::run_characterization_suite(out_dir, cli_backend);
         return Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--hil-fifo-probe") {
@@ -1344,7 +1376,7 @@ fn main() -> eframe::Result<()> {
             let start_s: f64 = args[pos + 2].parse().expect("start_s");
             let dur_s: f64 = args[pos + 3].parse().expect("dur_s");
             let out_csv = &args[pos + 4];
-            run_hil_replay(simrec, start_s, dur_s, out_csv);
+            run_hil_replay(simrec, start_s, dur_s, out_csv, cli_backend);
             return Ok(());
         }
     }

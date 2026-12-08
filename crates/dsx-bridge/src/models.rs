@@ -344,10 +344,10 @@ pub fn build_trigger_effect(
         }
         TriggerEffect::MultiPosVibration { frequency, zones } => {
             params.push(Value::from(TriggerMode::MultiplePositionVibration as u8));
-            params.push(Value::from(frequency.clamp(1, 40)));
             for z in zones {
                 params.push(Value::from(z.min(8)));
             }
+            params.push(Value::from(frequency.clamp(1, 40)));
         }
     }
 
@@ -423,6 +423,38 @@ mod tests {
                 Value::from(23),
                 Value::from(1),
                 Value::from(6),
+                Value::from(28),
+            ]
+        );
+    }
+
+    #[test]
+    fn multipos_vibration_puts_ten_zones_before_frequency() {
+        let instr = build_trigger_effect(
+            -1,
+            TriggerSide::Left,
+            TriggerEffect::MultiPosVibration {
+                frequency: 28,
+                zones: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+            },
+        );
+        assert_eq!(instr.instruction_type, 1);
+        assert_eq!(
+            instr.parameters,
+            vec![
+                Value::from(-1),
+                Value::from(1),
+                Value::from(26),
+                Value::from(0),
+                Value::from(1),
+                Value::from(2),
+                Value::from(3),
+                Value::from(4),
+                Value::from(5),
+                Value::from(6),
+                Value::from(7),
+                Value::from(8),
+                Value::from(8),
                 Value::from(28),
             ]
         );

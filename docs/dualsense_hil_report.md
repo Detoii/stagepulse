@@ -244,5 +244,53 @@ Running the full Windows DSX 3.2 Beta (`Main_v3_Beta`, `\\.\pipe\DSX.Mod.v1`, Au
   - Native USB logged `14,075` IMU rows (`25000..39988 ms`, `0.0914 g` RMS, `0.2213 g` p95, `0.7199 g` peak); DSX 3.2 logged `14,611` rows (`25002..38079 ms`, `0.0926 g` RMS, `0.2236 g` p95, `0.6365 g` peak — synchronous `DSX.Mod.v1` pipe ticks slowed `dt`-clamped `SimRecPlayer` slightly).
   - Over the overlapping `25..38 s` window (Native `0.0962 g` RMS / `VCM_rms = 0.1218` vs. DSX `0.0924 g` RMS / `VCM_rms = 0.1175`), binned envelope correlations reached **`r = 0.9256`** (`20 ms`, `n = 650`), **`r = 0.9553`** (`50 ms`, `n = 260`), and **`r = 0.9722`** (`100 ms`, `n = 130`), tracking command parity (`VCM_cmd r = 0.9098 / 0.9503 / 0.9718`).
 
+---
+
+## 9. Linux Bluetooth Native `0x31` HIL Verification (`Dec 9, 2026`)
+
+Measured on Linux (`hid-playstation` `/dev/hidraw8`, no DSX running) against the same stationary **DualSense Edge** (`054c:0df2`, Bluetooth `BUS_BLUETOOTH`, `85%` battery, resting `accel ≈ (-57.7, 8395.4, 1457.8)`):
+
+- **Environment & Audio Fallback (`--self-check` & `AudioEngine`):**
+  - `./target/release/stagepulse --self-check` reported `DSX process running: no`, `DSX Linux proxy active: false`, `DSX Linux mod socket: None`, `DSX audio loopback: inactive`, `0` DualSense 4-ch PipeWire sinks, and `Wayland layer-shell: SUPPORTED`.
+  - `AudioEngine::start()` cleanly returned `Err(DeviceError("No 4-channel DualSense / DSX PipeWire sink detected (plug via USB-C; BT fallback still runs via HID/DSX)."))` with `connected = false` (no panic or stereo fallback). *(Note: `--hil-characterize`, `--hil-fifo-stability`, and `--hil-replay` require a 4-ch USB/DSX audio sink and are not applicable to Native BT.)*
+- **Connection & `0x31` Input Reports (`ControllerRuntime` & `dualsense-proto`):**
+  - Both `BackendPreference::Auto` and `BackendPreference::NativeDirect` connected cleanly as `ActiveBackend::NativeBluetoothFallback` (`model = "DualSense Edge"`, `is_bluetooth = true`, `battery_pct = 85%`, `charging = false`).
+  - `0x31` extended Bluetooth input reports (`78 B`, `offset = 2`) streamed at `200–790 Hz` depending on Bluetooth link activity (`779.0 Hz` during quiet floor capture), with a resting IMU noise floor of **`16.5 LSB` (`2.02 mG`) RMS** (`38.2 LSB` / `4.67 mG` peak).
+- **HID `0x31` + CRC32 (`0xA2` seed) Legacy Rumble Actuation & Latency:**
+  - `MOTOR_LEFT_200` (`L=200, R=0`): **`3,217.2 LSB` (`392.7 mG`) RMS**, **`6,075.3 LSB` (`741.6 mG`) peak**, `gyro_rms = 203.9` (run 1: `3,652.4 LSB` RMS / `6,254.9 LSB` peak).
+  - `MOTOR_RIGHT_200` (`L=0, R=200`): **`2,532.1 LSB` (`309.1 mG`) RMS**, **`4,133.7 LSB` (`504.6 mG`) peak**, `gyro_rms = 51.6` (run 1: `2,827.1 LSB` RMS / `4,353.3 LSB` peak).
+  - `BOTH_255` (`L=255, R=255`): **`4,094.0 LSB` (`499.8 mG`) RMS**, **`7,817.7 LSB` (`954.3 mG`) peak**, `gyro_rms = 236.8` (run 1: `4,781.6 LSB` RMS / `8,051.7 LSB` peak).
+  - Step onset (`>= 180 LSB`, 5 trials each): `STEP_LEFT_220` **`5/5`** (`mean = 81.53 ms`, range `66.4–100.0 ms`; `68.72 ms` in prior run), `STEP_RIGHT_220` **`5/5`** (`mean = 97.28 ms`, range `67.3–125.2 ms`).
+- **`compute_bt_rumble` Telemetry Mapping (`ControllerRuntime::tick`):**
+  - `IDLE` `(0, 0)` → `17.8 LSB` (`2.2 mG`) RMS; `GRAVEL_95KMH` `(L=0, R=12)` → **`1,374.7 LSB` (`167.8 mG`) RMS**; `FRONT_SLIP_65` `(L=0, R=156)` → **`2,327.1 LSB` (`284.1 mG`) RMS**; `REAR_SLIP_75` `(L=107, R=0)` → **`2,478.2 LSB` (`302.5 mG`) RMS**; `IMPACT_CRASH` `(L=202, R=93)` → **`3,305.6 LSB` (`403.5 mG`) RMS** (`6,231.2 LSB` / `760.6 mG` peak); `AIRBORNE_GATED` `(0, 0)` → **`18.9 LSB` (`2.3 mG`) RMS** (cleanly muted to noise floor).
+- **Adaptive Triggers, LEDs, `.simrec` BT Replay & Exit Cleanup:**
+  - All 7 `TriggerEffect` modes (`Off`, `Feedback`, `SlopeFeedback`, `Weapon`, `Vibration`, `MultiPosFeedback`, `MultiPosVibration`), `RgbColor` lightbar, and `PlayerLeds` (`One..Five`, `Off`) wrote cleanly over BT `0x31` with `0` HID errors (`Trigger Vibration`: `36.7 LSB` RMS / `64.3 LSB` peak; `MultiPosVibration`: `43.9 LSB` RMS / `66.5 LSB` peak vs. `18.4 LSB` `Off` floor).
+  - Replaying `8.0 s` of `recordings/rbr_stage341_car6_1795894303.simrec` (`14.3..22.3 s`, `MotorsportPurist` triggers + LEDs active) drove `553/553` active BT ticks (`max_cmd = (L=194, R=255)`) with `0` dropouts and `1,458` logged IMU samples (`2,625.5 LSB` / `320.5 mG` RMS, `6,577.9 LSB` / `803.0 mG` peak).
+  - Calling `ControllerRuntime::disconnect_cleanly()` silenced rumble and reset triggers/LEDs cleanly back to the quiet IMU floor (**`15.4 LSB` / `1.88 mG` RMS**, `30.3 LSB` peak).
+
+---
+
+## 10. DSX Linux Virtual DualSense over Bluetooth (`Dec 9, 2026`)
+
+Measured on Linux with **DSX Linux Beta** (`DSXLinux.Gui` / `dsx_linux` / `dsx-proxy`) bridging the **Bluetooth-connected DualSense Edge** (`054c:0df2`, MAC `44:46:48:cf:10:7d`, `70–80%` battery) into a **Virtual USB DualSense** (`/dev/hidraw9`, `054c:0df2`, `ImuTap` active at `280–693 Hz` via USB `0x01`) plus a virtual 4-channel PipeWire sink (`DualSense wireless controller (PS5)`, `48 kHz F32LE`, `DSX_Persistent` loopback active, no ALSA hardware card):
+
+- **Protocol & Actuator Verification (`--hil-dsx-verify` & Legacy UDP `:6969`):**
+  - `GetDSXStatus` returned `DSX Received Instructions` (`connected = true`, `Device #0: type=0, conn=1 [Bluetooth], AT=true, LB=true, PLED=true, Rumble=true, Haptics=true, Speaker=true`, `0` diagnostics); `DSX Legacy UDP (:6969)` also responded `OK`.
+  - All 7 Adaptive Trigger modes (`20..=26`), RGB lightbar, Player LEDs, and `ResetToUserSettings` executed with `0` diagnostics.
+  - Unlike USB passthrough (`§7.B`), DSX Virtual DualSense over BT physically actuated **`Type=10` Haptics presets** (`DSX_TYPE10_SINE60`: **`5,005.6 LSB` peak / `1,682.6 LSB` RMS**, `0` diags; `DSX_TYPE10_SINE110`: `4,080.6 LSB` peak / `1,109.0 LSB` RMS with DSX's `50 Hz` rate-limit diagnostic; `DSX_TYPE10_PINK140`: rate-limited at `33.3 LSB`) alongside **`Type=9` Rumble** (`6,974.7 LSB` peak / `3,129.4 LSB` RMS, `0` diags).
+  - Sending `Type=10` + `build_haptics_stop(-1)` did **not** mute subsequent 4-ch PipeWire PCM (`50 ms @ 120 Hz` post-stop probe hit **`4,566.9 LSB` peak**).
+- **4-Channel PipeWire PCM Bridging over Bluetooth (`--hil-characterize --backend dsx`, `--hil-replay`, & Wide-Window Probe):**
+  - **DSX Linux Virtual DualSense forwards 4-ch PipeWire PCM haptics over Bluetooth to the physical DualSense Edge VCMs:**
+    - `freq_sweep.csv` (`30–240 Hz`, `amp = 0.75`, quiet floor `14.75 LSB`): **LEFT** peaked at `65 Hz` (`0.368 g`, `50–70 Hz` mean `0.268 g` vs. `95–130 Hz` `0.191 g`, `1.40×`); **RIGHT** peaked at `70 Hz` (`0.600 g`, `0.496 g` vs. `0.346 g`, `1.43×`).
+    - `linearity.csv` (`65 Hz`): scaled smoothly from `1.3–1.7 mG` (`0.00–0.06`) to `15.3 mG` (`0.15`), `75.1 mG` (`0.55`), and `154.5 mG` (`0.94`); `120 Hz` scaled up to `68.8 mG` (`0.94`).
+    - Paired `.simrec` replay (`rbr_stage341_car6_1795894303.simrec`, `14.3..22.3 s`, `--backend dsx`): logged `5,540` IMU rows (`692.5 Hz`), **`1,166.0 LSB` (`0.1423 g`) RMS**, `2,442.1 LSB` (`0.2981 g`) `p95`, and **`7,709.3 LSB` (`0.9411 g`) peak** (`mean_vcm = (0.1655, 0.1597)`). `--backend auto` also cleanly selected `DsxV3` + `ImuTap` (`2,773` IMU rows over `4.0 s`).
+  - **Bluetooth 4-ch audio pipeline latency (`~187–196 ms`) & HIL harness window caveat:**
+    - Clean wide-window (`500 ms` settle, `380 ms` capture) probes measured **`STEP65_85ms`: `4/5` hits (`t_aud = 2.32 ms`, `t_mech = 187.16 ms`, span `162.1–209.5 ms`, `6,713 LSB` mean peak)** and **`CLICK120_16ms`: `5/5` hits (`t_aud = 1.90 ms`, `t_mech = 195.71 ms`, span `174.7–211.6 ms`, `2,786 LSB` mean peak)**.
+    - Because the standard `--hil-dsx-verify [4/5]` (`126 ms`), `--hil-fifo-stability` Part 1 (`15..125 ms`), and `--hil-characterize` inter-trial settles (`45–150 ms`) are tuned for wired USB (`33–64 ms`), pulses arrive after those short capture windows (`1/10` in `[4/5]` and `0/5` in `--hil-fifo-stability` Part 1) or bleed into the next step (`120 Hz amp=0.00` `97.3 mG` after `65 Hz 0.94`). Native BT `0x31` (`81.5–97.3 ms`, `§9`) offers roughly half the latency for crisp timing, whereas DSX Virtual DualSense over BT trades `~190 ms` latency for full 4-ch procedural VCM fidelity.
+- **Process detection fix ([pipe_client.rs](../crates/dsx-bridge/src/pipe_client.rs)):** Observed `/proc/<pid>/comm` values on Linux (`dsx_linux`, `DSXLinux.Gui`, `dsx-proxy`) were added to `is_dsx_process_name()` so `detect_dsx_process_running()` and `--self-check` report `DSX process running : yes` even when `DSX.Mod.v1.sock` is disabled.
+
+> [!WARNING]
+> **Use a wired USB-C connection whenever possible.** Over Bluetooth, Native `0x31` legacy rumble adds roughly `+48–63 ms` (`81.5–97.3 ms` vs. `33.9–34.4 ms` USB-C) and drops 4-ch PCM, while DSX Linux Virtual DualSense 4-ch PCM adds **`~150–160 ms`** (`187.2–195.7 ms` vs. `35.5–36.0 ms` USB-C). Reserve Bluetooth for casual/wireless sessions where haptic timing latency is not critical.
+
 > [!NOTE]
 > For release-acceptance status across all advertised controllers, OSes, transports, DSX versions, display stacks, and lifecycle scenarios (unplug/replug, suspend/resume, game restart, and exit cleanup), see [Tested Compatibility Matrix & Release Acceptance Record](compatibility_matrix.md).

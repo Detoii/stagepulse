@@ -106,6 +106,9 @@ Closing the window normally hides StagePulse to the tray. Use **Quit StagePulse*
 
 ## 5. Bluetooth and DSX
 
+> [!WARNING]
+> **Use a wired USB-C connection whenever possible.** HIL measurements on a DualSense Edge show `33.0–36.0 ms` end-to-end latency over USB-C (Native Direct or DSX v3 with loopback off), compared to **`~82–97 ms`** with Native Bluetooth `0x31` legacy rumble and **`~187–196 ms`** with DSX Linux Virtual DualSense 4-ch audio over Bluetooth.
+
 | Connection/backend | Expected haptics | Setup |
 |---|---|---|
 | Native Direct, USB | 4-channel procedural PCM | HID access and a 4-channel controller audio endpoint |

@@ -67,7 +67,14 @@ fn is_dsx_process_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "dsx.exe" | "dualsensex.exe" | "dsx" | "dsx-linux" | "dualsensex"
+        "dsx.exe"
+            | "dualsensex.exe"
+            | "dsx"
+            | "dsx-linux"
+            | "dsx_linux"
+            | "dsxlinux.gui"
+            | "dsx-proxy"
+            | "dualsensex"
     )
 }
 
@@ -617,6 +624,9 @@ mod tests {
         assert!(is_dsx_process_name("dsx.exe"));
         assert!(is_dsx_process_name("DualSenseX.exe"));
         assert!(is_dsx_process_name("dsx-linux\n"));
+        assert!(is_dsx_process_name("dsx_linux\n"));
+        assert!(is_dsx_process_name("DSXLinux.Gui\n"));
+        assert!(is_dsx_process_name("dsx-proxy\n"));
         assert!(!is_dsx_process_name("stagepulse.exe"));
         assert!(!is_dsx_process_name("notepad.exe"));
     }

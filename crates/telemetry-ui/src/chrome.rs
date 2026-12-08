@@ -4,9 +4,9 @@
 //! unit-testable, enabled on Windows where `ViewportBuilder::with_decorations(false)` is paired
 //! with Windows 11 DWM rounded corners and themed border color.
 
-use crate::theme::{METRICS, PALETTE};
+use crate::theme::{METRICS, PALETTE, semibold};
 use egui::{
-    Color32, Context, CornerRadius, CursorIcon, FontId, Id, LayerId, Order, Painter, PointerButton,
+    Color32, Context, CornerRadius, CursorIcon, Id, LayerId, Order, Painter, PointerButton,
     Pos2, Rect, ResizeDirection, Role, Sense, Stroke, StrokeKind, Ui, ViewportCommand, WidgetInfo,
     pos2, vec2,
 };
@@ -194,19 +194,33 @@ pub fn draw_unified_csd_row(
     };
     let wordmark_galley = clip_painter.layout_no_wrap(
         "StagePulse".to_owned(),
-        FontId::proportional(17.5),
+        semibold(17.0),
         brand_color,
     );
+    let wordmark_y = drag_rect.center().y - wordmark_galley.size().y * 0.5;
+    let wordmark_baseline_y = wordmark_y + galley_baseline_offset(&wordmark_galley);
     let wordmark_right = title_x + wordmark_galley.size().x;
-    clip_painter.galley(
-        pos2(title_x, drag_rect.center().y - wordmark_galley.size().y * 0.5),
-        wordmark_galley,
-        brand_color,
+    clip_painter.galley(pos2(title_x, wordmark_y), wordmark_galley, brand_color);
+
+    // Subtle baseline-aligned "Works with DSX" credit beside the wordmark
+    let sub_color = if focused {
+        PALETTE.text_muted
+    } else {
+        PALETTE.text_muted.gamma_multiply(0.75)
+    };
+    let sub_galley = clip_painter.layout_no_wrap(
+        "Works with DSX".to_owned(),
+        egui::FontId::proportional(11.5),
+        sub_color,
     );
+    let sub_x = wordmark_right + 9.0;
+    let sub_y = wordmark_baseline_y - galley_baseline_offset(&sub_galley);
+    let brand_right = sub_x + sub_galley.size().x;
+    clip_painter.galley(pos2(sub_x, sub_y), sub_galley, sub_color);
 
     // Subtle vertical divider separating status pills from Minimize / Close
     let divider_x = (min_rect.left() - 6.0).round() + 0.5;
-    if divider_x > wordmark_right + 16.0 {
+    if divider_x > brand_right + 16.0 {
         ui.painter().line_segment(
             [
                 pos2(divider_x, bar_rect.center().y - 9.0),
@@ -217,7 +231,7 @@ pub fn draw_unified_csd_row(
     }
 
     // Read-only hardware status pills tucked cleanly between the brand and the caption divider
-    let pills_left = (wordmark_right + 14.0).min(divider_x - 10.0);
+    let pills_left = (brand_right + 14.0).min(divider_x - 10.0);
     let pills_right = (divider_x - 10.0).max(pills_left);
     let pills_rect = Rect::from_min_max(
         pos2(pills_left, bar_rect.top()),
@@ -285,6 +299,16 @@ pub fn draw_unified_csd_row(
     }
 
     hide_to_tray
+}
+
+/// Returns the distance from the top of `galley` to the first row's typographic baseline so
+/// differently sized runs can be aligned on an identical baseline.
+fn galley_baseline_offset(galley: &egui::Galley) -> f32 {
+    galley
+        .rows
+        .first()
+        .and_then(|row| row.glyphs.first())
+        .map_or(galley.size().y * 0.8, |glyph| glyph.pos.y)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -465,5 +489,39 @@ mod tests {
         assert_eq!(resize_direction_for_pos(rect, pos2(1011.0, 19.0)), None);
         // Interior of title bar drag strip must NOT trigger resize
         assert_eq!(resize_direction_for_pos(rect, pos2(300.0, 19.0)), None);
+    }
+
+    #[test]
+    fn title_and_dsx_subtitle_share_exact_typographic_baseline() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080.0, 740.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = draw_unified_csd_row(ui, &WindowChrome::default(), |_, _| {});
+            },
+        );
+
+        let mut brand_baseline = None;
+        let mut dsx_baseline = None;
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(ts) = &clipped.shape {
+                let baseline = ts.pos.y + galley_baseline_offset(&ts.galley);
+                match ts.galley.text() {
+                    "StagePulse" => brand_baseline = Some(baseline),
+                    "Works with DSX" => dsx_baseline = Some(baseline),
+                    _ => {}
+                }
+            }
+        }
+        let b = brand_baseline.expect("StagePulse text shape");
+        let d = dsx_baseline.expect("Works with DSX text shape");
+        assert!(
+            (b - d).abs() < 0.01,
+            "expected identical baselines: StagePulse={b:.3}, Works with DSX={d:.3}"
+        );
     }
 }

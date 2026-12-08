@@ -281,6 +281,91 @@ mod tests {
         // Never regresses if a frame arrives slightly after clamp
         assert_eq!(compute_chart_display_time(10.000, 10.010, stalled), stalled);
     }
+
+    #[test]
+    fn deferred_hud_yield_tracker_adapts_across_monitor_refresh_rates() {
+        let mut tracker = DeferredHudYieldTracker::default();
+        let mut now = Instant::now();
+
+        // Simulate 280 Hz primary monitor (3.57 ms VSync) with HUD deadline 12 ms away.
+        let far_hud = Some(now + Duration::from_millis(12));
+        let d1 = tracker.adjust_delay(Duration::ZERO, now, false, far_hud);
+        assert_eq!(d1, Duration::from_millis(2));
+        tracker.on_frame_end(now, d1);
+
+        now += Duration::from_nanos(3_570_000);
+        tracker.on_frame_start(now, false);
+        assert_eq!(
+            tracker.est_present_duration,
+            Duration::from_nanos(3_570_000)
+        );
+
+        // Simulate a 1.8 s window drag across monitors: must NOT inflate est_present_duration,
+        // and overdue HUD must force a yield large enough to outlast a 60/75 Hz VSync wait.
+        now += Duration::from_millis(1800);
+        tracker.on_frame_start(now, true);
+        assert_eq!(
+            tracker.est_present_duration,
+            Duration::from_nanos(3_570_000)
+        );
+        let d_recover = tracker.adjust_delay(Duration::ZERO, now, true, None);
+        assert!(d_recover >= Duration::from_millis(28));
+        tracker.on_frame_end(now, d_recover);
+
+        // Now on a 75 Hz secondary monitor (13.33 ms VSync): once an un-throttled frame overruns
+        // 2 ms, est_present_duration learns ~13.33 ms and subsequent yields leave >= 4 ms after VSync.
+        now += d_recover;
+        tracker.on_frame_start(now, false);
+        let d_probe = tracker.adjust_delay(
+            Duration::ZERO,
+            now,
+            false,
+            Some(now + Duration::from_millis(16)),
+        );
+        assert_eq!(d_probe, Duration::from_millis(2));
+        tracker.on_frame_end(now, d_probe);
+
+        let vsync_75 = Duration::from_nanos(13_333_333);
+        now += vsync_75;
+        tracker.on_frame_start(now, false);
+        assert_eq!(tracker.est_present_duration, vsync_75);
+
+        let near_hud = Some(now + Duration::from_millis(14));
+        let d_yield_75 = tracker.adjust_delay(Duration::ZERO, now, false, near_hud);
+        assert!(
+            d_yield_75 >= vsync_75 + Duration::from_millis(4),
+            "expected yield past 75 Hz VSync ({vsync_75:?}), got {d_yield_75:?}"
+        );
+
+        // Even with base_delay = 14.67 ms (60 Hz FramePacer) on a 60 Hz monitor (16.67 ms VSync),
+        // overdue or near-due HUD must push delay past 16.67 ms.
+        let vsync_60 = Duration::from_nanos(16_666_667);
+        tracker.on_frame_end(now, Duration::from_millis(14));
+        now += vsync_60;
+        tracker.on_frame_start(now, false);
+        assert_eq!(tracker.est_present_duration, vsync_60);
+        let d_yield_60 = tracker.adjust_delay(
+            Duration::from_millis(14),
+            now,
+            false,
+            Some(now + Duration::from_millis(10)),
+        );
+        assert!(d_yield_60 >= vsync_60 + Duration::from_millis(4));
+
+        // Moving back to a faster monitor where requested delays are met decays the estimate.
+        for _ in 0..30 {
+            let d = tracker.adjust_delay(
+                Duration::ZERO,
+                now,
+                false,
+                Some(now + Duration::from_millis(5)),
+            );
+            tracker.on_frame_end(now, d);
+            now += d;
+            tracker.on_frame_start(now, false);
+        }
+        assert!(tracker.est_present_duration < vsync_60);
+    }
 }
 
 /// Persistent state owned outside `eframe::run_native` so the audio DSP, DualSense HID,
@@ -412,6 +497,8 @@ struct StagePulseApp {
     host: Rc<RefCell<HostState>>,
     status_toast: Option<StatusToast>,
     frame_pacer: FramePacer,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    hud_yield_tracker: DeferredHudYieldTracker,
     is_wayland: bool,
     was_minimized: bool,
     restore_grace_until: Option<Instant>,
@@ -477,6 +564,7 @@ impl StagePulseApp {
             host,
             status_toast: None,
             frame_pacer: FramePacer::default(),
+            hud_yield_tracker: DeferredHudYieldTracker::default(),
             is_wayland,
             was_minimized: false,
             restore_grace_until: None,
@@ -547,7 +635,7 @@ impl eframe::App for StagePulseApp {
         let host_rc = Rc::clone(&self.host);
         let host = host_rc.borrow();
         self.maybe_release_main_init(&host);
-        if !host.window_visible && !host.uses_wayland_layer_overlay() {
+        if !host.uses_wayland_layer_overlay() {
             host.viewport_hud.nudge_if_overdue(ctx, Instant::now());
         }
     }
@@ -1011,7 +1099,11 @@ impl eframe::App for StagePulseApp {
         }
         let frame_now = Instant::now();
         #[cfg(target_os = "windows")]
-        let yield_for_deferred_hud = !uses_wl_overlay && host.viewport_hud.hud_visible;
+        let yield_for_deferred_hud = !uses_wl_overlay
+            && host.viewport_hud.hud_visible
+            && host.window_visible
+            && !minimized
+            && !occluded;
         #[cfg(not(target_os = "windows"))]
         let yield_for_deferred_hud = false;
 
@@ -1036,24 +1128,26 @@ impl eframe::App for StagePulseApp {
             delay = delay.min(Duration::from_millis(16));
         }
 
-        if delay.is_zero() {
-            if yield_for_deferred_hud {
-                // Avoid posting Duration::ZERO (WM_USER) inside WM_PAINT while a deferred HUD
-                // viewport is active, which can starve the HUD window's synthesized WM_PAINT.
-                let yield_ms = if host
-                    .viewport_hud
-                    .is_hud_overdue(frame_now, Duration::from_millis(20))
-                {
-                    6
-                } else {
-                    2
-                };
-                ctx.request_repaint_after(Duration::from_millis(yield_ms));
-            } else {
-                ctx.request_repaint();
-            }
+        if yield_for_deferred_hud {
+            let hud_overdue = host
+                .viewport_hud
+                .is_hud_overdue(frame_now, Duration::from_millis(20));
+            let hud_deadline = host.viewport_hud.next_hud_deadline();
+            self.hud_yield_tracker
+                .on_frame_start(frame_now, hud_overdue);
+            let effective_delay =
+                self.hud_yield_tracker
+                    .adjust_delay(delay, frame_now, hud_overdue, hud_deadline);
+            ctx.request_repaint_after(effective_delay);
+            self.hud_yield_tracker
+                .on_frame_end(Instant::now(), effective_delay);
         } else {
-            ctx.request_repaint_after(delay);
+            self.hud_yield_tracker.reset();
+            if delay.is_zero() {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(delay);
+            }
         }
     }
 
@@ -1072,6 +1166,83 @@ impl eframe::App for StagePulseApp {
 #[derive(Debug, Default)]
 struct FramePacer {
     next_deadline: Option<Instant>,
+}
+
+/// Estimates the root window's `present()` / VSync duration so Windows repaint yields leave
+/// an actual idle gap after `present()` completes (preventing `PeekMessageW` from always
+/// picking the root window's `WM_PAINT` ahead of the deferred HUD viewport, even when the
+/// root window is moved onto a slower 60/75 Hz secondary monitor).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Default)]
+struct DeferredHudYieldTracker {
+    last_ui_end: Option<Instant>,
+    last_requested_delay: Duration,
+    est_present_duration: Duration,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl DeferredHudYieldTracker {
+    fn reset(&mut self) {
+        self.last_ui_end = None;
+        self.last_requested_delay = Duration::ZERO;
+        self.est_present_duration = Duration::ZERO;
+    }
+
+    fn on_frame_start(&mut self, now: Instant, hud_overdue: bool) {
+        let Some(prev_end) = self.last_ui_end else {
+            return;
+        };
+        let wall_dt = now.saturating_duration_since(prev_end);
+        // Ignore long pauses such as OS modal window drags across monitors.
+        if wall_dt > Duration::from_millis(100) {
+            return;
+        }
+        let capped_dt = wall_dt.min(Duration::from_millis(40));
+        if self.last_requested_delay <= Duration::from_millis(2)
+            || wall_dt > self.last_requested_delay + Duration::from_millis(1)
+        {
+            self.est_present_duration = self.est_present_duration.max(capped_dt);
+        } else if !hud_overdue {
+            self.est_present_duration = self.est_present_duration.mul_f32(0.99);
+        }
+    }
+
+    fn adjust_delay(
+        &self,
+        base_delay: Duration,
+        now: Instant,
+        hud_overdue: bool,
+        hud_next_deadline: Option<Instant>,
+    ) -> Duration {
+        if hud_overdue {
+            let min_yield = (self.est_present_duration + Duration::from_millis(12))
+                .max(Duration::from_millis(28));
+            return base_delay.max(min_yield);
+        }
+
+        if let Some(deadline) = hud_next_deadline {
+            let until_hud = deadline.saturating_duration_since(now);
+            let present_window = self.est_present_duration + Duration::from_millis(2);
+            if until_hud <= present_window {
+                let min_yield = (self.est_present_duration + Duration::from_millis(4))
+                    .max(until_hud + Duration::from_millis(4));
+                return base_delay.max(min_yield);
+            }
+        }
+
+        if base_delay.is_zero() {
+            // Avoid posting Duration::ZERO (WM_USER) inside WM_PAINT while a deferred HUD
+            // viewport is active, which can starve the HUD window's synthesized WM_PAINT.
+            Duration::from_millis(2)
+        } else {
+            base_delay
+        }
+    }
+
+    fn on_frame_end(&mut self, now: Instant, requested_delay: Duration) {
+        self.last_ui_end = Some(now);
+        self.last_requested_delay = requested_delay;
+    }
 }
 
 impl FramePacer {

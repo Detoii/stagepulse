@@ -138,6 +138,15 @@ impl ViewportHudState {
         }
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn next_hud_deadline(&self) -> Option<Instant> {
+        if !self.hud_visible {
+            return None;
+        }
+        let shared = self.shared.lock().expect("hud shared lock");
+        shared.pacer.next_deadline
+    }
+
     pub fn nudge_if_overdue(&self, ctx: &egui::Context, now: Instant) {
         if !self.hud_visible {
             return;

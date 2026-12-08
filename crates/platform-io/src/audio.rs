@@ -993,7 +993,7 @@ mod backend {
         use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
         use windows::Win32::System::Com::{
             CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-            STGM_READ,
+            CoUninitialize, STGM_READ,
         };
         use windows::Win32::System::Threading::{
             AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, SetEvent,
@@ -1091,9 +1091,32 @@ mod backend {
             }
         }
 
-        fn init_com_mta() {
-            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            let _ = hr.is_ok() || hr == RPC_E_CHANGED_MODE;
+        /// Each successful call, including S_FALSE, owns one COM initialization count.
+        /// The marker keeps cleanup on the initializing thread. Declare this before COM
+        /// interfaces so they are released before CoUninitialize runs.
+        struct ComApartment(std::marker::PhantomData<std::rc::Rc<()>>);
+
+        impl ComApartment {
+            fn init_mta() -> windows::core::Result<Self> {
+                unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+                Ok(Self(std::marker::PhantomData))
+            }
+
+            fn for_endpoint_lookup() -> windows::core::Result<Option<Self>> {
+                match Self::init_mta() {
+                    Ok(guard) => Ok(Some(guard)),
+                    // Lookup may run on a caller's existing STA. This failed call did
+                    // not increment its COM count, so it must not own an uninitialize.
+                    Err(err) if err.code() == RPC_E_CHANGED_MODE => Ok(None),
+                    Err(err) => Err(err),
+                }
+            }
+        }
+
+        impl Drop for ComApartment {
+            fn drop(&mut self) {
+                unsafe { CoUninitialize() };
+            }
         }
 
         fn make_extensible(
@@ -1220,15 +1243,19 @@ mod backend {
             None
         }
 
-        fn find_matching_device(preferred_name: Option<&str>) -> Option<(String, String)> {
-            init_com_mta();
+        fn find_matching_device(preferred_name: Option<&str>) -> Result<(String, String), String> {
+            let _com = ComApartment::for_endpoint_lookup()
+                .map_err(|e| format!("CoInitializeEx for endpoint lookup: {e}"))?;
             unsafe {
                 let enumerator: IMMDeviceEnumerator =
-                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                        .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
                 let collection = enumerator
                     .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
-                    .ok()?;
-                let count = collection.GetCount().ok()?;
+                    .map_err(|e| format!("EnumAudioEndpoints: {e}"))?;
+                let count = collection
+                    .GetCount()
+                    .map_err(|e| format!("GetCount audio endpoints: {e}"))?;
                 for idx in 0..count {
                     let Ok(dev) = collection.Item(idx) else {
                         continue;
@@ -1259,10 +1286,10 @@ mod backend {
                     };
                     let _guard = CoMemGuard(id_pwstr);
                     if let Ok(id_str) = id_pwstr.to_string() {
-                        return Some((id_str, name));
+                        return Ok((id_str, name));
                     }
                 }
-                None
+                Err("No 4-ch 48 kHz exclusive-capable DualSense endpoint found".to_string())
             }
         }
 
@@ -1387,7 +1414,17 @@ mod backend {
             let join = std::thread::Builder::new()
                 .name("stagepulse-wasapi-ex".to_string())
                 .spawn(move || {
-                    init_com_mta();
+                    let _com = match ComApartment::init_mta() {
+                        Ok(guard) => guard,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err((
+                                format!("CoInitializeEx MTA audio worker: {err}"),
+                                telem_rx,
+                                cfg_rx,
+                            )));
+                            return;
+                        }
+                    };
                     let stop_evt = HANDLE(stop_evt_raw as *mut _);
 
                     // Create and own all COM objects strictly inside this MTA worker thread.
@@ -1574,12 +1611,9 @@ mod backend {
                 triple_buffer::Output<HapticConfig>,
             ),
         > {
-            let Some((device_id, dev_name)) = find_matching_device(preferred_name) else {
-                return Err((
-                    "No 4-ch 48 kHz exclusive-capable DualSense endpoint found".to_string(),
-                    telem_rx,
-                    cfg_rx,
-                ));
+            let (device_id, dev_name) = match find_matching_device(preferred_name) {
+                Ok(device) => device,
+                Err(err) => return Err((err, telem_rx, cfg_rx)),
             };
 
             let bounced = if bounce_sleep_ms > 0 {
@@ -1612,6 +1646,75 @@ mod backend {
             let (stream, health) =
                 spawn_exclusive_stream(&device_id, &dev_name, telem_rx, cfg_rx, meters, bounced)?;
             Ok((AudioStreamHandle::WasapiExclusive(stream), health))
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+            use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+
+            fn init_sta() -> ComApartment {
+                unsafe {
+                    CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+                        .ok()
+                        .expect("initialize test STA");
+                }
+                ComApartment(std::marker::PhantomData)
+            }
+
+            #[test]
+            fn com_guard_balances_first_and_repeated_mta_initialization() {
+                std::thread::spawn(|| {
+                    let first = ComApartment::init_mta().expect("first MTA initialization");
+                    let repeated = ComApartment::init_mta().expect("repeated MTA initialization");
+                    drop(repeated);
+
+                    // Dropping the S_FALSE guard must leave the first MTA count intact.
+                    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                    if hr.is_ok() {
+                        unsafe { CoUninitialize() };
+                    }
+                    assert_eq!(hr, RPC_E_CHANGED_MODE);
+
+                    drop(first);
+                    // Once both successful calls are balanced, switching to STA works.
+                    let _sta = init_sta();
+                })
+                .join()
+                .unwrap();
+            }
+
+            #[test]
+            fn endpoint_lookup_borrows_existing_sta_without_uninitializing_it() {
+                std::thread::spawn(|| {
+                    let sta = init_sta();
+                    let lookup = ComApartment::for_endpoint_lookup().expect("borrow existing STA");
+                    assert!(lookup.is_none());
+                    drop(lookup);
+                    let err = ComApartment::init_mta().err().expect("STA remains active");
+                    assert_eq!(err.code(), RPC_E_CHANGED_MODE);
+
+                    drop(sta);
+                    let _mta = ComApartment::init_mta().expect("STA owner cleaned up its count");
+                })
+                .join()
+                .unwrap();
+            }
+
+            #[test]
+            fn audio_worker_rejects_a_conflicting_apartment() {
+                std::thread::spawn(|| {
+                    let sta = init_sta();
+                    let err = ComApartment::init_mta()
+                        .err()
+                        .expect("audio worker requires MTA");
+                    assert_eq!(err.code(), RPC_E_CHANGED_MODE);
+                    drop(sta);
+                    let _mta = ComApartment::init_mta().expect("failed call owned no COM count");
+                })
+                .join()
+                .unwrap();
+            }
         }
     }
 

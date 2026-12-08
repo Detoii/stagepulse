@@ -149,12 +149,14 @@ pub struct WaylandLayerOverlay {
 impl WaylandLayerOverlay {
     /// Probes Wayland for `zwlr_layer_shell_v1` and, if supported, spawns the dedicated
     /// click-through overlay thread. Returns `available = false` on X11 or GNOME Mutter.
+    /// Leaves `hud_rx` with the caller unless the overlay worker starts successfully, so
+    /// the deferred viewport fallback can receive live telemetry instead.
     ///
     /// When `defer_wgpu_init` is `true`, the overlay thread defers `wgpu` device/swapchain
     /// creation until `end_main_window_init()` is called (after `eframe` finishes startup).
     pub fn try_spawn(
         initial_cfg: HudConfig,
-        hud_rx: triple_buffer::Output<HudSnapshot>,
+        hud_rx: &mut Option<triple_buffer::Output<HudSnapshot>>,
         defer_wgpu_init: bool,
     ) -> Self {
         let (cfg_tx, cfg_rx) = triple_buffer::triple_buffer(&initial_cfg);
@@ -178,16 +180,26 @@ impl WaylandLayerOverlay {
         let stop_clone = Arc::clone(&stop);
         let status_clone = Arc::clone(&status);
         let gate_clone = Arc::clone(&vulkan_init_gate);
-        let handle = thread::Builder::new()
-            .name("stagepulse-wl-hud".to_string())
-            .spawn(move || {
-                if let Err(e) =
-                    run_wayland_overlay(cfg_rx, hud_rx, status_clone, stop_clone, gate_clone)
-                {
-                    warn!("Wayland layer-shell overlay exited: {e}");
-                }
-            })
-            .ok();
+        let handle = match spawn_hud_worker(hud_rx, move |handoff| {
+            thread::Builder::new()
+                .name("stagepulse-wl-hud".to_string())
+                .spawn(move || {
+                    let Ok(hud_rx) = handoff.recv() else {
+                        return;
+                    };
+                    if let Err(e) =
+                        run_wayland_overlay(cfg_rx, hud_rx, status_clone, stop_clone, gate_clone)
+                    {
+                        warn!("Wayland layer-shell overlay exited: {e}");
+                    }
+                })
+        }) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                warn!("Wayland layer-shell overlay could not start: {e}");
+                None
+            }
+        };
 
         let available = handle.is_some();
         Self {
@@ -227,6 +239,23 @@ impl WaylandLayerOverlay {
             let _ = h.join();
         }
     }
+}
+
+/// Hand off the sole triple-buffer reader only after thread creation succeeds.
+fn spawn_hud_worker(
+    hud_rx: &mut Option<triple_buffer::Output<HudSnapshot>>,
+    spawn: impl FnOnce(
+        std::sync::mpsc::Receiver<triple_buffer::Output<HudSnapshot>>,
+    ) -> std::io::Result<JoinHandle<()>>,
+) -> std::io::Result<JoinHandle<()>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = spawn(rx)?;
+    if let Err(err) = tx.send(hud_rx.take().expect("hud triple_buffer")) {
+        *hud_rx = Some(err.0);
+        let _ = handle.join();
+        return Err(std::io::Error::other("HUD worker exited before handoff"));
+    }
+    Ok(handle)
 }
 
 impl Drop for WaylandLayerOverlay {
@@ -1504,6 +1533,64 @@ fn pollster_block_on<F: std::future::Future>(fut: F) -> F::Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_receiver_remains_live_for_fallback_when_thread_spawn_fails() {
+        let (mut tx, rx) = triple_buffer::triple_buffer(&HudSnapshot::default());
+        let mut hud_rx = Some(rx);
+        let result = spawn_hud_worker(&mut hud_rx, |_| {
+            Err(std::io::Error::other("simulated thread creation failure"))
+        });
+        assert!(result.is_err());
+
+        tx.write(HudSnapshot {
+            time_s: 42.0,
+            ..Default::default()
+        });
+        assert_eq!(
+            hud_rx.as_mut().expect("fallback receiver").read().time_s,
+            42.0
+        );
+    }
+
+    #[test]
+    fn hud_receiver_is_restored_when_worker_exits_before_handoff() {
+        let (mut tx, rx) = triple_buffer::triple_buffer(&HudSnapshot::default());
+        let mut hud_rx = Some(rx);
+        let result = spawn_hud_worker(&mut hud_rx, |handoff| {
+            drop(handoff);
+            Ok(thread::spawn(|| {}))
+        });
+        assert!(result.is_err());
+
+        tx.write(HudSnapshot {
+            time_s: 43.0,
+            ..Default::default()
+        });
+        assert_eq!(
+            hud_rx.as_mut().expect("fallback receiver").read().time_s,
+            43.0
+        );
+    }
+
+    #[test]
+    fn hud_receiver_is_handed_to_started_worker() {
+        let (mut tx, rx) = triple_buffer::triple_buffer(&HudSnapshot::default());
+        let mut hud_rx = Some(rx);
+        tx.write(HudSnapshot {
+            time_s: 44.0,
+            ..Default::default()
+        });
+        let handle = spawn_hud_worker(&mut hud_rx, |handoff| {
+            thread::Builder::new().spawn(move || {
+                let mut rx = handoff.recv().expect("worker receiver");
+                assert_eq!(rx.read().time_s, 44.0);
+            })
+        })
+        .expect("worker started");
+        assert!(hud_rx.is_none());
+        handle.join().unwrap();
+    }
 
     #[test]
     fn rbr_sim_window_beats_launcher_and_ignores_unrelated_apps() {

@@ -19,6 +19,7 @@ use haptics_dsp::{HapticConfig, compute_bt_rumble, compute_dsx_haptic_preset};
 use hidapi::{BusType as HidBusType, HidApi, HidDevice};
 use serde::{Deserialize, Serialize};
 use sim_telemetry::TelemetrySnapshot;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
@@ -135,8 +136,82 @@ enum ConnectedBackend {
     DsxLegacyUdp(DsxLegacyUdpClient),
 }
 
+/// Discovery can wait on a pipe, DNS, UDP timeouts, or process enumeration. Keep
+/// one owned job off the HID worker, which must keep pumping USB audio keepalives.
+#[derive(Clone, PartialEq, Eq)]
+struct DsxDiscoveryKey {
+    generation: u64,
+    preference: BackendPreference,
+    udp_host: String,
+    udp_port: u16,
+}
+
+struct DsxDetection {
+    proxy: bool,
+    socket: bool,
+    process: bool,
+}
+
+enum DiscoveredDsx {
+    V3(DsxV3Client, ServerResponse),
+    Udp(DsxLegacyUdpClient, ServerResponse, u16),
+}
+
+struct DsxDiscoveryResult {
+    detection: DsxDetection,
+    connection: Option<DiscoveredDsx>,
+}
+
+struct DsxDiscoveryJob {
+    key: DsxDiscoveryKey,
+    worker: JoinHandle<DsxDiscoveryResult>,
+}
+
+impl DsxDetection {
+    fn detect() -> Self {
+        Self {
+            proxy: detect_dsx_proxy_active(),
+            socket: detect_dsx_endpoint_available(),
+            process: detect_dsx_process_running(),
+        }
+    }
+}
+
+fn discover_dsx(key: &DsxDiscoveryKey, upgrade_native: bool) -> DsxDiscoveryResult {
+    let detection = DsxDetection::detect();
+    let connection = if upgrade_native {
+        probe_dsx_upgrade(key, &detection)
+    } else {
+        None
+    };
+    DsxDiscoveryResult {
+        detection,
+        connection,
+    }
+}
+
+fn probe_dsx_upgrade(key: &DsxDiscoveryKey, detection: &DsxDetection) -> Option<DiscoveredDsx> {
+    if detection.socket
+        && let Ok(mut client) = DsxV3Client::connect_default()
+    {
+        match client.get_status() {
+            // Even an empty device list means DSX owns the controller path.
+            Ok(resp) => return Some(DiscoveredDsx::V3(client, resp)),
+            Err(e) => warn!("DSX.Mod.v1 status probe failed during Auto switch: {e}"),
+        }
+    }
+    if detection.process {
+        let ports = candidate_dsx_udp_ports(key.udp_port);
+        if let Ok((client, resp, port)) = probe_dsx_legacy_udp_ports(&key.udp_host, &ports) {
+            return Some(DiscoveredDsx::Udp(client, resp, port));
+        }
+    }
+    None
+}
+
 const MAX_UDP_TIMEOUTS_BEFORE_DISCONNECT: u8 = 10;
 const DSX_IDLE_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const DSX_IMU_TAP_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const DSX_STARTUP_RESYNC_DELAYS_MS: [u64; 2] = [800, 2200];
 const DSX_ATTACH_RESYNC_DELAY_MS: u64 = 1200;
 
@@ -148,6 +223,7 @@ struct DsxSyncState {
     bust_frame_pending: bool,
     resync_deadlines: Vec<Instant>,
     last_status_poll: Option<Instant>,
+    last_imu_tap_probe: Option<Instant>,
 }
 
 impl DsxSyncState {
@@ -157,6 +233,7 @@ impl DsxSyncState {
         self.bust_frame_pending = false;
         self.resync_deadlines.clear();
         self.last_status_poll = None;
+        self.last_imu_tap_probe = None;
     }
 
     fn reset_all(&mut self) {
@@ -201,6 +278,8 @@ pub struct ControllerRuntime {
     last_output_sent: Instant,
     last_usb_keepalive: Instant,
     last_dsx_probe: Instant,
+    dsx_discovery_generation: u64,
+    dsx_discovery: Option<DsxDiscoveryJob>,
     last_l2: TriggerEffect,
     last_r2: TriggerEffect,
     last_dsx_haptic_active: bool,
@@ -224,6 +303,8 @@ impl Default for ControllerRuntime {
             last_output_sent: now - Duration::from_secs(10),
             last_usb_keepalive: now - Duration::from_secs(10),
             last_dsx_probe: now - Duration::from_secs(10),
+            dsx_discovery_generation: 0,
+            dsx_discovery: None,
             last_l2: TriggerEffect::Off,
             last_r2: TriggerEffect::Off,
             last_dsx_haptic_active: false,
@@ -251,6 +332,7 @@ impl ControllerRuntime {
     }
 
     pub fn disconnect_cleanly(&mut self) {
+        self.dsx_discovery_generation = self.dsx_discovery_generation.wrapping_add(1);
         match &mut self.backend {
             ConnectedBackend::Native(h) => {
                 let dsx_active = self.status.dsx_active() || detect_dsx_running();
@@ -281,6 +363,8 @@ impl ControllerRuntime {
         }
         self.backend = ConnectedBackend::None;
         self.imu_tap = None;
+        self.status.latest_imu_mag = None;
+        self.status.charging = false;
         self.status.backend = ActiveBackend::Disconnected;
         self.status.is_bluetooth = false;
         self.status.native_leds_yielded_to_dsx = false;
@@ -360,21 +444,13 @@ impl ControllerRuntime {
         audio_4ch_connected: bool,
         flash_phase_on: bool,
     ) {
-        if self.last_dsx_probe.elapsed() >= Duration::from_secs(2) {
-            self.refresh_dsx_detection();
-            if ctrl_cfg.preference == BackendPreference::Auto
-                && matches!(self.backend, ConnectedBackend::Native(_))
-                && self.status.dsx_active()
-            {
-                self.try_upgrade_native_to_dsx(ctrl_cfg);
-            }
-        }
-
         if self.current_pref != ctrl_cfg.preference {
             self.disconnect_cleanly();
             self.current_pref = ctrl_cfg.preference;
             self.last_connect_attempt = Instant::now() - Duration::from_secs(10);
         }
+
+        self.service_dsx_discovery(ctrl_cfg);
 
         if matches!(self.backend, ConnectedBackend::None) {
             if self.last_connect_attempt.elapsed() >= Duration::from_millis(1200) {
@@ -410,10 +486,18 @@ impl ControllerRuntime {
                     self.status.latest_imu_mag = Some(fb.accel_magnitude());
                 }
 
+                let is_usb = h.bus == BusType::Usb;
+                let (m_left, m_right) = if is_usb {
+                    (0, 0)
+                } else {
+                    compute_bt_rumble(telem, haptic_cfg)
+                };
+                let report_due = changed || heartbeat_due || m_left > 0 || m_right > 0;
                 let dsx_active = self.status.dsx_active();
                 let (native_lightbar, native_player_leds, yielded_to_dsx) = resolve_native_leds(
                     &ctrl_cfg.leds,
                     dsx_active,
+                    report_due,
                     rgb,
                     player_leds,
                     &mut self.native_lightbar_owned,
@@ -426,14 +510,7 @@ impl ControllerRuntime {
                     yielded_to_dsx,
                 );
 
-                let is_usb = h.bus == BusType::Usb;
-                let (m_left, m_right) = if is_usb {
-                    (0, 0)
-                } else {
-                    compute_bt_rumble(telem, haptic_cfg)
-                };
-
-                if changed || heartbeat_due || (!is_usb && (m_left > 0 || m_right > 0)) {
+                if report_due {
                     let out = OutputState {
                         usb_audio_haptics: is_usb,
                         motor_left: m_left,
@@ -681,29 +758,29 @@ impl ControllerRuntime {
 
         self.status.diagnostics = resp.diagnostics.iter().map(|d| d.user_hint()).collect();
 
+        let now_ready = dsx_resp_has_controller(resp);
+        let new_sig = dsx_device_signature(resp);
+        let attached = !self.dsx_sync.controller_ready && now_ready;
+        let device_changed = matches!(
+            (&self.dsx_sync.device_sig, &new_sig),
+            (Some(old), Some(new)) if old != new
+        );
+        self.sync_dsx_imu_tap(
+            now_ready,
+            is_initial_connect || attached || device_changed || !now_ready,
+            Instant::now(),
+        );
+
         if !is_initial_connect {
-            let now_ready = dsx_resp_has_controller(resp);
-            let new_sig = dsx_device_signature(resp);
-            let attached = !self.dsx_sync.controller_ready && now_ready;
-            let device_changed = matches!(
-                (&self.dsx_sync.device_sig, &new_sig),
-                (Some(old), Some(new)) if old != new
-            );
             if attached || device_changed {
                 let now = Instant::now();
                 self.dsx_sync.bust_frame_pending = true;
                 self.dsx_sync.resync_deadlines =
                     vec![now + Duration::from_millis(DSX_ATTACH_RESYNC_DELAY_MS)];
                 self.last_output_sent = now - Duration::from_secs(10);
-                if self.imu_tap.is_none() {
-                    self.imu_tap = open_imu_tap();
-                    if self.imu_tap.is_some() {
-                        info!("Attached read-only HID IMU tap alongside {backend_tag}");
-                    }
-                }
             }
             self.dsx_sync.controller_ready = now_ready;
-            if new_sig.is_some() {
+            if !now_ready || new_sig.is_some() {
                 self.dsx_sync.device_sig = new_sig;
             }
             if !now_ready {
@@ -715,20 +792,96 @@ impl ControllerRuntime {
         dev_index
     }
 
-    fn refresh_dsx_detection(&mut self) {
-        self.last_dsx_probe = Instant::now();
-        self.status.dsx_proxy_detected = detect_dsx_proxy_active();
-        self.status.dsx_socket_detected = detect_dsx_endpoint_available();
-        self.status.dsx_process_detected = detect_dsx_process_running();
+    fn sync_dsx_imu_tap(&mut self, ready: bool, reset: bool, now: Instant) {
+        if sync_dsx_imu_tap(
+            &mut self.imu_tap,
+            &mut self.dsx_sync.last_imu_tap_probe,
+            &mut self.status,
+            ready,
+            reset,
+            now,
+            open_imu_tap,
+        ) {
+            info!("Attached read-only HID IMU tap alongside DSX");
+        }
+    }
+
+    fn dsx_discovery_key(&self, cfg: &ControllerConfig) -> DsxDiscoveryKey {
+        DsxDiscoveryKey {
+            generation: self.dsx_discovery_generation,
+            preference: cfg.preference,
+            udp_host: cfg.dsx_udp_host.clone(),
+            udp_port: cfg.dsx_udp_port,
+        }
+    }
+
+    fn service_dsx_discovery(&mut self, cfg: &ControllerConfig) {
+        if self
+            .dsx_discovery
+            .as_ref()
+            .is_some_and(|job| job.worker.is_finished())
+        {
+            let job = self.dsx_discovery.take().expect("finished discovery job");
+            match job.worker.join() {
+                Ok(result) if job.key == self.dsx_discovery_key(cfg) => {
+                    self.status.dsx_proxy_detected = result.detection.proxy;
+                    self.status.dsx_socket_detected = result.detection.socket;
+                    self.status.dsx_process_detected = result.detection.process;
+                    if cfg.preference == BackendPreference::Auto
+                        && matches!(self.backend, ConnectedBackend::Native(_))
+                        && let Some(connection) = result.connection
+                    {
+                        self.disconnect_cleanly();
+                        self.dsx_sync.saw_dsx_unavailable = true;
+                        match connection {
+                            DiscoveredDsx::V3(client, resp) => {
+                                self.finish_dsx_v3_connect(client, resp);
+                            }
+                            DiscoveredDsx::Udp(client, resp, port) => {
+                                self.finish_dsx_legacy_udp_connect(
+                                    client,
+                                    resp,
+                                    &job.key.udp_host,
+                                    port,
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {
+                    // Preference, endpoint, or native connection changed in flight.
+                    // Dropping the stale result also closes any probed DSX client.
+                    self.last_dsx_probe = Instant::now() - Duration::from_secs(10);
+                }
+                Err(_) => warn!("DSX discovery worker panicked"),
+            }
+        }
+        if self.dsx_discovery.is_none() && self.last_dsx_probe.elapsed() >= Duration::from_secs(2) {
+            let key = self.dsx_discovery_key(cfg);
+            let worker_key = key.clone();
+            let upgrade_native = cfg.preference == BackendPreference::Auto
+                && matches!(self.backend, ConnectedBackend::Native(_));
+            match thread::Builder::new()
+                .name("dsx-discovery".to_string())
+                .spawn(move || discover_dsx(&worker_key, upgrade_native))
+            {
+                Ok(worker) => self.dsx_discovery = Some(DsxDiscoveryJob { key, worker }),
+                Err(e) => warn!("Could not start DSX discovery worker: {e}"),
+            }
+            self.last_dsx_probe = Instant::now();
+        }
     }
 
     fn mark_disconnected(&mut self, diagnostics: Vec<String>) {
+        self.dsx_discovery_generation = self.dsx_discovery_generation.wrapping_add(1);
         let was_dsx = matches!(
             self.backend,
             ConnectedBackend::DsxV3(_) | ConnectedBackend::DsxLegacyUdp(_)
         );
         self.backend = ConnectedBackend::None;
         self.imu_tap = None;
+        self.status.latest_imu_mag = None;
+        self.status.charging = false;
         self.status.backend = ActiveBackend::Disconnected;
         self.status.is_bluetooth = false;
         self.status.native_leds_yielded_to_dsx = false;
@@ -790,34 +943,6 @@ impl ControllerRuntime {
         }
     }
 
-    fn try_upgrade_native_to_dsx(&mut self, cfg: &ControllerConfig) {
-        if self.status.dsx_socket_detected
-            && let Ok(mut client) = DsxV3Client::connect_default()
-        {
-            match client.get_status() {
-                Ok(resp) => {
-                    self.disconnect_cleanly();
-                    self.dsx_sync.saw_dsx_unavailable = true;
-                    self.finish_dsx_v3_connect(client, resp);
-                    return;
-                }
-                Err(e) => {
-                    warn!("DSX.Mod.v1 status probe failed during Auto switch: {e}");
-                }
-            }
-        }
-
-        if self.status.dsx_process_detected {
-            let ports = candidate_dsx_udp_ports(cfg.dsx_udp_port);
-            if let Ok((client, resp, port)) = probe_dsx_legacy_udp_ports(&cfg.dsx_udp_host, &ports)
-            {
-                self.disconnect_cleanly();
-                self.dsx_sync.saw_dsx_unavailable = true;
-                self.finish_dsx_legacy_udp_connect(client, resp, &cfg.dsx_udp_host, port);
-            }
-        }
-    }
-
     fn try_connect_dsx_v3(&mut self) -> bool {
         match DsxV3Client::connect_default() {
             Ok(mut client) => match client.get_status() {
@@ -844,10 +969,6 @@ impl ControllerRuntime {
         self.apply_dsx_response(&resp, "DSX", "DSX v3", true);
         self.dsx_sync.on_connected(&resp, now);
         self.last_output_sent = now - Duration::from_secs(10);
-        self.imu_tap = open_imu_tap();
-        if self.imu_tap.is_some() {
-            info!("Attached read-only HID IMU tap alongside DSX v3");
-        }
         self.status.backend = ActiveBackend::DsxV3;
         self.backend = ConnectedBackend::DsxV3(client);
         self.last_dsx_haptic_active = false;
@@ -891,7 +1012,6 @@ impl ControllerRuntime {
         self.last_output_sent = now - Duration::from_secs(10);
         self.status.backend = ActiveBackend::DsxLegacyUdp;
         self.backend = ConnectedBackend::DsxLegacyUdp(client);
-        self.imu_tap = open_imu_tap();
         self.consecutive_udp_timeouts = 0;
         self.last_dsx_haptic_active = false;
     }
@@ -900,7 +1020,15 @@ impl ControllerRuntime {
         let Some((device, model, bus)) = open_dualsense_hid() else {
             return false;
         };
-        self.refresh_dsx_detection();
+        // Discard detection started before this new native connection.
+        self.dsx_discovery_generation = self.dsx_discovery_generation.wrapping_add(1);
+        // One-time detection precedes installing the HID handle so the first
+        // output yields LEDs when DSX is already running. Periodic scans use the
+        // discovery worker instead of delaying USB keepalives.
+        let detection = DsxDetection::detect();
+        self.status.dsx_proxy_detected = detection.proxy;
+        self.status.dsx_socket_detected = detection.socket;
+        self.status.dsx_process_detected = detection.process;
         info!("Connected native {} via {:?}", model.display_name(), bus);
         self.imu_tap = None;
         self.native_lightbar_owned = false;
@@ -926,6 +1054,11 @@ impl ControllerRuntime {
 impl Drop for ControllerRuntime {
     fn drop(&mut self) {
         self.disconnect_cleanly();
+        // Never detach discovery threads or accumulate probes on config changes.
+        // HID has already been released before waiting for a final probe to finish.
+        if let Some(job) = self.dsx_discovery.take() {
+            let _ = job.worker.join();
+        }
     }
 }
 
@@ -934,6 +1067,7 @@ impl Drop for ControllerRuntime {
 fn resolve_native_leds(
     cfg: &LedConfig,
     dsx_active: bool,
+    report_due: bool,
     rgb: RgbColor,
     player_leds: PlayerLeds,
     lightbar_owned: &mut bool,
@@ -943,6 +1077,11 @@ fn resolve_native_leds(
         *lightbar_owned = false;
         *player_leds_owned = false;
         return (None, None, true);
+    }
+    // A skipped report leaves any one-time Off transition pending. A failed
+    // write disconnects the handle and clears ownership for the next device.
+    if !report_due {
+        return (None, None, false);
     }
     if !cfg.enabled {
         let lb = if *lightbar_owned {
@@ -1020,6 +1159,35 @@ fn poll_imu_tap(imu_tap: &Option<ImuTap>, status: &mut ControllerStatus) {
         status.charging = fb.charging;
         status.latest_imu_mag = Some(fb.accel_magnitude());
     }
+}
+
+/// Keep a tap tied to the current DSX attachment, retrying if its HID node appears later.
+/// The opener is supplied separately so attachment transitions can be tested without hardware.
+fn sync_dsx_imu_tap<T>(
+    tap: &mut Option<T>,
+    last_probe: &mut Option<Instant>,
+    status: &mut ControllerStatus,
+    ready: bool,
+    reset: bool,
+    now: Instant,
+    open: impl FnOnce() -> Option<T>,
+) -> bool {
+    if reset || !ready {
+        *tap = None;
+        *last_probe = None;
+        status.latest_imu_mag = None;
+        status.charging = false;
+    }
+    if !ready
+        || tap.is_some()
+        || last_probe
+            .is_some_and(|last| now.saturating_duration_since(last) < DSX_IMU_TAP_RETRY_INTERVAL)
+    {
+        return false;
+    }
+    *last_probe = Some(now);
+    *tap = open();
+    tap.is_some()
 }
 
 fn probe_dsx_legacy_udp_ports(
@@ -1175,6 +1343,102 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
     use std::thread;
+
+    fn discovery_result() -> DsxDiscoveryResult {
+        DsxDiscoveryResult {
+            detection: DsxDetection {
+                proxy: true,
+                socket: true,
+                process: true,
+            },
+            connection: None,
+        }
+    }
+
+    #[test]
+    fn dsx_discovery_poll_does_not_wait_or_spawn_while_probe_is_pending() {
+        let mut runtime = ControllerRuntime::default();
+        let cfg = ControllerConfig::default();
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            wait.recv_timeout(Duration::from_secs(5))
+                .expect("controller tick must return while the probe is pending");
+            discovery_result()
+        });
+        let worker_id = worker.thread().id();
+        runtime.dsx_discovery = Some(DsxDiscoveryJob {
+            key: runtime.dsx_discovery_key(&cfg),
+            worker,
+        });
+
+        // The probe cannot finish until after this poll returns.
+        runtime.service_dsx_discovery(&cfg);
+        assert!(!runtime.status.dsx_active());
+        assert_eq!(
+            runtime.dsx_discovery.as_ref().unwrap().worker.thread().id(),
+            worker_id
+        );
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn dsx_discovery_discards_results_after_endpoint_or_connection_changes() {
+        for changed_endpoint in [false, true] {
+            let mut runtime = ControllerRuntime::default();
+            let mut cfg = ControllerConfig::default();
+            let key = runtime.dsx_discovery_key(&cfg);
+            let worker = thread::spawn(discovery_result);
+            while !worker.is_finished() {
+                thread::yield_now();
+            }
+            runtime.dsx_discovery = Some(DsxDiscoveryJob { key, worker });
+            if changed_endpoint {
+                cfg.dsx_udp_port += 1;
+            } else {
+                runtime.disconnect_cleanly();
+            }
+            runtime.service_dsx_discovery(&cfg);
+            assert!(
+                !runtime.status.dsx_active(),
+                "stale detection must be ignored"
+            );
+        }
+    }
+
+    #[test]
+    fn dsx_discovery_preserves_auto_handoff_when_status_has_zero_devices() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let cfg = ControllerConfig {
+            dsx_udp_port: server.local_addr().unwrap().port(),
+            ..Default::default()
+        };
+        let responder = thread::spawn(move || {
+            let mut buf = [0; 4096];
+            let (_, peer) = server.recv_from(&mut buf).unwrap();
+            server.send_to(
+                br#"{"Status":"DSX Received Instructions","isControllerConnected":false,"Devices":[],"Diagnostics":[]}"#,
+                peer,
+            ).unwrap();
+        });
+        let runtime = ControllerRuntime::default();
+        let connection = probe_dsx_upgrade(
+            &runtime.dsx_discovery_key(&cfg),
+            &DsxDetection {
+                proxy: false,
+                socket: false,
+                process: true,
+            },
+        );
+        responder.join().unwrap();
+        let Some(DiscoveredDsx::Udp(_, response, port)) = connection else {
+            panic!("successful DSX status must allow Auto handoff");
+        };
+        assert_eq!(port, cfg.dsx_udp_port);
+        assert!(!dsx_resp_has_controller(&response));
+    }
 
     #[test]
     fn dsx_legacy_udp_does_not_falsely_connect_when_port_is_closed() {
@@ -1387,14 +1651,14 @@ mod tests {
         // 1. DSX absent + enabled -> takes ownership of lightbar and player LEDs
         let mut cfg = LedConfig::default();
         assert_eq!(
-            resolve_native_leds(&cfg, false, rgb, p_leds, &mut lb_owned, &mut pl_owned),
+            resolve_native_leds(&cfg, false, true, rgb, p_leds, &mut lb_owned, &mut pl_owned),
             (Some(rgb), Some(p_leds), false)
         );
         assert!(lb_owned && pl_owned);
 
         // 2. DSX starts -> immediately yields without sending a blanking frame
         assert_eq!(
-            resolve_native_leds(&cfg, true, rgb, p_leds, &mut lb_owned, &mut pl_owned),
+            resolve_native_leds(&cfg, true, true, rgb, p_leds, &mut lb_owned, &mut pl_owned),
             (None, None, true)
         );
         assert!(!lb_owned && !pl_owned);
@@ -1402,32 +1666,45 @@ mod tests {
         // 3. Opting out of DSX yield allows native LEDs again
         cfg.yield_when_dsx_active = false;
         assert_eq!(
-            resolve_native_leds(&cfg, true, rgb, p_leds, &mut lb_owned, &mut pl_owned),
+            resolve_native_leds(&cfg, true, true, rgb, p_leds, &mut lb_owned, &mut pl_owned),
             (Some(rgb), Some(p_leds), false)
         );
         assert!(lb_owned && pl_owned);
 
-        // 4. Disabling player_leds_rpm_bar clears once then omits PlayerLeds
+        // 4. Disabling the RPM bar between writes keeps the shutoff pending.
         cfg.player_leds_rpm_bar = false;
         assert_eq!(
-            resolve_native_leds(&cfg, false, rgb, p_leds, &mut lb_owned, &mut pl_owned),
+            resolve_native_leds(
+                &cfg,
+                false,
+                false,
+                rgb,
+                p_leds,
+                &mut lb_owned,
+                &mut pl_owned
+            ),
+            (None, None, false)
+        );
+        assert!(lb_owned && pl_owned);
+        assert_eq!(
+            resolve_native_leds(&cfg, false, true, rgb, p_leds, &mut lb_owned, &mut pl_owned),
             (Some(rgb), Some(PlayerLeds::Off), false)
         );
         assert!(!pl_owned);
         assert_eq!(
-            resolve_native_leds(&cfg, false, rgb, p_leds, &mut lb_owned, &mut pl_owned),
+            resolve_native_leds(&cfg, false, true, rgb, p_leds, &mut lb_owned, &mut pl_owned),
             (Some(rgb), None, false)
         );
 
         // 5. Disabling LEDs clears owned lightbar once then omits all LEDs
         cfg.enabled = false;
         assert_eq!(
-            resolve_native_leds(&cfg, false, rgb, p_leds, &mut lb_owned, &mut pl_owned),
+            resolve_native_leds(&cfg, false, true, rgb, p_leds, &mut lb_owned, &mut pl_owned),
             (Some(RgbColor::new(0, 0, 0)), None, false)
         );
         assert!(!lb_owned);
         assert_eq!(
-            resolve_native_leds(&cfg, false, rgb, p_leds, &mut lb_owned, &mut pl_owned),
+            resolve_native_leds(&cfg, false, true, rgb, p_leds, &mut lb_owned, &mut pl_owned),
             (None, None, false)
         );
     }
@@ -1445,6 +1722,157 @@ mod tests {
 
         update_native_dsx_diagnostics(&mut diags, false, false);
         assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn dsx_imu_tap_follows_attachment_and_retries_delayed_hid_node() {
+        use std::cell::Cell;
+
+        struct Tap<'a>(&'a Cell<usize>);
+        impl Drop for Tap<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        let dropped = Cell::new(0);
+        let now = Instant::now();
+        let mut tap = None;
+        let mut last_probe = None;
+        let mut status = ControllerStatus::default();
+
+        // An initial connection with a controller acquires the tap immediately.
+        assert!(sync_dsx_imu_tap(
+            &mut tap,
+            &mut last_probe,
+            &mut status,
+            true,
+            true,
+            now,
+            || Some(Tap(&dropped)),
+        ));
+        status.charging = true;
+        status.latest_imu_mag = Some(1.5);
+
+        // Detach drops a stale handle and its readings without opening another device.
+        assert!(!sync_dsx_imu_tap(
+            &mut tap,
+            &mut last_probe,
+            &mut status,
+            false,
+            true,
+            now,
+            || panic!("must not open a tap while DSX has no controller"),
+        ));
+        assert!(tap.is_none());
+        assert_eq!(dropped.get(), 1);
+        assert!(last_probe.is_none());
+        assert_eq!(status.latest_imu_mag, None);
+        assert!(!status.charging);
+
+        // A real attachment may precede creation of the readable HID node.
+        assert!(!sync_dsx_imu_tap(
+            &mut tap,
+            &mut last_probe,
+            &mut status,
+            true,
+            true,
+            now,
+            || None,
+        ));
+        assert!(!sync_dsx_imu_tap(
+            &mut tap,
+            &mut last_probe,
+            &mut status,
+            true,
+            false,
+            now + DSX_IMU_TAP_RETRY_INTERVAL - Duration::from_millis(1),
+            || panic!("HID retries must be paced"),
+        ));
+        assert!(sync_dsx_imu_tap(
+            &mut tap,
+            &mut last_probe,
+            &mut status,
+            true,
+            false,
+            now + DSX_IMU_TAP_RETRY_INTERVAL,
+            || Some(Tap(&dropped)),
+        ));
+
+        // A replacement device requires a fresh handle even if one already exists.
+        status.latest_imu_mag = Some(2.0);
+        status.charging = true;
+        assert!(sync_dsx_imu_tap(
+            &mut tap,
+            &mut last_probe,
+            &mut status,
+            true,
+            true,
+            now + DSX_IMU_TAP_RETRY_INTERVAL,
+            || {
+                assert_eq!(dropped.get(), 2);
+                Some(Tap(&dropped))
+            },
+        ));
+        assert_eq!(status.latest_imu_mag, None);
+        assert!(!status.charging);
+        assert!(!sync_dsx_imu_tap(
+            &mut tap,
+            &mut last_probe,
+            &mut status,
+            true,
+            false,
+            now + Duration::from_secs(1),
+            || panic!("must retain the current device's tap"),
+        ));
+    }
+
+    #[test]
+    fn dsx_detach_clears_device_signature_and_imu_readings() {
+        let mut runtime = ControllerRuntime::default();
+        runtime.dsx_sync.controller_ready = true;
+        runtime.dsx_sync.device_sig = Some((0, "old-device".into(), "USB".into()));
+        runtime.status.latest_imu_mag = Some(3.0);
+        runtime.status.charging = true;
+        let detached = ServerResponse::default();
+
+        runtime.apply_dsx_response(&detached, "DSX", "DSX", false);
+
+        assert!(!runtime.dsx_sync.controller_ready);
+        assert!(runtime.dsx_sync.device_sig.is_none());
+        assert!(runtime.dsx_sync.last_imu_tap_probe.is_none());
+        assert_eq!(runtime.status.latest_imu_mag, None);
+        assert!(!runtime.status.charging);
+    }
+
+    #[test]
+    fn dsx_response_without_device_details_keeps_current_imu_state() {
+        let mut runtime = ControllerRuntime::default();
+        let now = Instant::now();
+        let signature = Some((0, "current-device".into(), "USB".into()));
+        runtime.dsx_sync.controller_ready = true;
+        runtime.dsx_sync.device_sig = signature.clone();
+        runtime.dsx_sync.last_imu_tap_probe = Some(now);
+        runtime.status.latest_imu_mag = Some(3.0);
+        runtime.status.charging = true;
+        let connected_without_details = ServerResponse {
+            is_controller_connected: true,
+            ..Default::default()
+        };
+
+        runtime.apply_dsx_response(&connected_without_details, "DSX", "DSX", false);
+
+        assert_eq!(runtime.dsx_sync.device_sig, signature);
+        assert_eq!(runtime.dsx_sync.last_imu_tap_probe, Some(now));
+        assert_eq!(runtime.status.latest_imu_mag, Some(3.0));
+        assert!(runtime.status.charging);
+        assert!(!runtime.dsx_sync.bust_frame_pending);
+
+        // Initial DSX setup must preserve the tap attempt made before on_connected.
+        runtime
+            .dsx_sync
+            .on_connected(&connected_without_details, now);
+        assert_eq!(runtime.dsx_sync.last_imu_tap_probe, Some(now));
     }
 
     #[test]

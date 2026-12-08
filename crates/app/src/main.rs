@@ -418,12 +418,9 @@ impl HostState {
         #[cfg(target_os = "linux")]
         let wl_overlay = overlay_wayland::WaylandLayerOverlay::try_spawn(
             cfg.hud.clone(),
-            runtime.hud_rx.take().expect("hud triple_buffer"),
+            &mut runtime.hud_rx,
             !start_hidden,
         );
-        #[cfg(target_os = "linux")]
-        let viewport_hud = overlay_viewport::ViewportHudState::default();
-        #[cfg(not(target_os = "linux"))]
         let viewport_hud = overlay_viewport::ViewportHudState::new(runtime.hud_rx.take());
 
         Self {

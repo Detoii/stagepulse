@@ -2,11 +2,18 @@
 
 StagePulse currently supports **Richard Burns Rally with NGP**, including RallySimFans. Start with a DualSense or DualSense Edge over **USB** for 4-channel procedural audio haptics. DSX is optional for this setup.
 
-## 1. Build and launch
+## 1. Install or build, then launch
 
-Follow the [Windows build guide](building_windows.md) or [Linux build guide](building_linux.md). Source builds require Rust **1.95+** with the current lockfile.
+Download a prebuilt package from [GitHub Releases](https://github.com/Detoii/StagePulse/releases), or build from source using the [Windows build guide](building_windows.md) or [Linux build guide](building_linux.md) (Rust **1.95+** with the current lockfile):
 
-Launch the built application (recordings are stored in your user data directory, independently of the launch directory):
+- **Windows:** Run the installer (`StagePulse-*-windows-x86_64-setup.exe`) or extract the portable `.zip` and launch `stagepulse.exe`.
+- **Linux:**
+  - **Universal / Arch / SteamOS / Bazzite (AppImage):** Download `StagePulse-*-x86_64.AppImage`, mark it executable (`chmod +x`), and launch it — or open it with an AppImage manager such as **Gear Lever** or **AppImageUpdate**. The AppImage embeds GitHub `zsync` update metadata (`Default` source in Gear Lever) and `X-AppImage-Version`, so automatic delta updates work out of the box with no manual URL configuration.
+  - **Debian / Ubuntu / Mint / Pop!_OS:** `sudo apt install ./stagepulse_*_amd64.deb` (installs udev rules and desktop entry automatically).
+  - **Fedora / Nobara / openSUSE:** `sudo dnf install ./stagepulse-*-1.x86_64.rpm` (or `zypper install`).
+  - **Arch / CachyOS / EndeavourOS (native):** `sudo pacman -U ./stagepulse-*-1-x86_64.pkg.tar.zst`.
+
+If building from source, launch the compiled binary directly (recordings are stored in your user data directory, independently of the launch directory):
 
 ```powershell
 # Windows PowerShell, from the StagePulse checkout
@@ -106,13 +113,13 @@ Closing the window normally hides StagePulse to the tray. Use **Quit StagePulse*
 | DSX v3 | Procedural PCM when a suitable audio endpoint is exposed; otherwise DSX haptic preset fallback | Windows DSX **3.2 Beta, 3.2.0.13+**, with **Mod system / use_mod_pipe** enabled; or a compatible DSX Linux socket |
 | DSX Legacy UDP | USB PCM when available; DSX fallback otherwise | Older Windows DSX **3.1.x**: enable **Incoming UDP / use_incoming_udp** (default port `6969`) |
 
-For DSX, select **Auto**, **DSX v3**, or **DSX Legacy UDP** as appropriate. Keep **Use DSX Type=10 Haptics when 4-ch USB audio is unavailable (BT)** enabled for preset fallback; DSX Bluetooth haptics depend on DSX/DSX+ capabilities. Check the controller status for the backend actually selected. Disable DSX **Audio-to-Haptics** loopback if desktop music/browser audio is mixing into the controller. DSX manages virtual-controller emulation and game bindings separately.
+For DSX, select **Auto**, **DSX v3**, or **DSX Legacy UDP** as appropriate. Keep **Use DSX Type=10 Haptics when 4-ch USB audio is unavailable (BT)** enabled for preset fallback; DSX Bluetooth haptics depend on DSX/DSX+ capabilities. Check the controller status for the backend actually selected. Disable DSX **Audio-to-Haptics** loopback — besides preventing desktop music/browser audio from mixing into the controller, HIL testing on Linux confirmed that keeping `DSX_Persistent` loopback active blocks the PipeWire low-FIFO bounce and adds `+28–30 ms` of latency (`64 ms` vs `35–36 ms`). DSX manages virtual-controller emulation and game bindings separately. For current hardware/OS/DSX test coverage, see the [Tested Compatibility Matrix](compatibility_matrix.md).
 
 ## 6. Optional FFB/wheel bridge
 
 The passive **32-bit** `StagePulse Plugin.dll` adds raw FFB, continuous wheel angular velocity, and per-wheel surface IDs. Pure NGP UDP works without it.
 
-Build it using the [Windows commands](building_windows.md#rebuilding-the-plugin-on-windows) or, on Linux, run `bash plugins/rbr-stagepulse/build.sh` with Zig or `i686-w64-mingw32-gcc` installed. With RBR closed, copy **`plugins/rbr-stagepulse/dist/StagePulse Plugin.dll`** into the game's **`Plugins/`** folder. The plugin sends to `127.0.0.1:6777`; the StagePulse diagnostics card should identify the plugin bridge when a stage is running. On Linux, the memory-reading fallback may be available instead.
+Prebuilt releases include `StagePulse Plugin.dll` (inside `rbr-plugin\` on Windows, `/usr/share/stagepulse/` in Linux `.deb`/`.rpm`/`.pkg.tar.zst` packages, and as a standalone file on [GitHub Releases](https://github.com/Detoii/StagePulse/releases)). To build it from source instead, use the [Windows commands](building_windows.md#rebuilding-the-plugin-on-windows) or, on Linux, run `bash plugins/rbr-stagepulse/build.sh` with Zig or `i686-w64-mingw32-gcc` installed. With RBR closed, copy **`StagePulse Plugin.dll`** into the game's **`Plugins/`** folder. The plugin sends to `127.0.0.1:6777`; the StagePulse diagnostics card should identify the plugin bridge when a stage is running. On Linux, the memory-reading fallback may be available instead.
 
 ## Troubleshooting
 

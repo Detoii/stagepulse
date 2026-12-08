@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.detoii.StagePulse</id>
+  <metadata_license>FSFAP</metadata_license>
+  <project_license>BSD-3-Clause</project_license>
+  <name>StagePulse</name>
+  <summary>DualSense procedural haptics, adaptive triggers, and telemetry HUD for rally sims</summary>
+  <description>
+    <p>
+      StagePulse delivers procedural 4-channel DualSense and DualSense Edge VCM haptics,
+      adaptive trigger feedback, and a click-through grip and suspension telemetry HUD
+      for Richard Burns Rally (NGP / RallySimFans).
+    </p>
+    <p>
+      Runs natively over USB (PipeWire 4-channel audio + hidraw) with no external software
+      required, and also works alongside DSX.
+    </p>
+  </description>
+  <launchable type="desktop-id">stagepulse.desktop</launchable>
+  <url type="homepage">https://github.com/Detoii/StagePulse</url>
+  <url type="bugtracker">https://github.com/Detoii/StagePulse/issues</url>
+  <developer id="io.github.detoii">
+    <name>Detoi</name>
+  </developer>
+  <categories>
+    <category>Game</category>
+    <category>Simulation</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <provides>
+    <binary>stagepulse</binary>
+  </provides>
+</component>

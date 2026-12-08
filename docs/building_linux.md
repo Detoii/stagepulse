@@ -60,9 +60,19 @@ bash plugins/rbr-stagepulse/build.sh
 
 This produces `plugins/rbr-stagepulse/dist/StagePulse Plugin.dll`. With RBR closed, copy it into the game's `Plugins/` directory, including when the game runs under Wine/Proton. It is a **32-bit Windows DLL**, not a native Linux library. See the [bridge setup](getting_started.md#6-optional-ffbwheel-bridge).
 
+## Packaging Linux releases locally
+
+With `nfpm` and `appimagetool` available (or using `--skip-nfpm` / `--skip-appimage`), you can build `.deb`, `.rpm`, `.pkg.tar.zst`, and `.AppImage` artifacts into `dist/linux/`:
+
+```bash
+bash packaging/linux/build-packages.sh --build
+```
+
+For maximum `glibc` compatibility across distros, CI builds release packages on `ubuntu-22.04` (`glibc 2.35`, `PipeWire >= 0.3.49`) without bundling system PipeWire/udev libraries inside the AppImage. When `zsyncmake` is installed, the AppImage automatically embeds `gh-releases-zsync` update metadata (`.upd_info`) and `X-AppImage-Version` and emits a matching `.AppImage.zsync` file so AppImage managers like **Gear Lever** (`Source: Default`) and **AppImageUpdate** support automatic delta updates out of the box. Tagged releases (`v*.*.*`) are built and attached to a draft GitHub Release automatically by `.github/workflows/release.yml`.
+
 ## Headless diagnostics and HIL
 
-Quit the GUI first so controller/audio resources are free. The self-check reports the environment; HIL commands actively drive the controller.
+Quit the GUI first so controller/audio resources are free. The self-check reports the environment; HIL commands actively drive the controller. `--hil-characterize` and `--hil-replay` accept an optional `--backend auto|native|dsx|udp` override.
 
 ```bash
 ./target/release/stagepulse --self-check
@@ -78,4 +88,4 @@ recordings_dir="${XDG_DATA_HOME:-$HOME/.local/share}/stagepulse/recordings"
 
 The first two HIL commands write `hil_dsx_verify.csv` and the `hil_lab/` subfolder, respectively. Explicit CLI paths are used as supplied; relative paths resolve from the terminal's working directory.
 
-Do not manually edit `RichardBurnsRally.ini`. Enable UDP telemetry through the RSF launcher as described in the first-run guide.
+See the [HIL characterization report](dualsense_hil_report.md) for measured DualSense Edge results and the [tested compatibility matrix](compatibility_matrix.md) for release acceptance status across controllers, DSX modes, display stacks, and lifecycle scenarios. Do not manually edit `RichardBurnsRally.ini`. Enable UDP telemetry through the RSF launcher as described in the first-run guide.

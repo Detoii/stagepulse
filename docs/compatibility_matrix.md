@@ -1,0 +1,134 @@
+# Tested Compatibility Matrix & Release Acceptance Record
+
+This document is StagePulse's **release acceptance record** across every advertised hardware, OS, transport, DSX version, display system, and fault-recovery/lifecycle scenario.
+
+It intentionally separates **measured hardware verification** from **CI/unit coverage** and **untested combinations** so release readiness and open acceptance gaps remain transparent.
+
+---
+
+## Status Legend
+
+| Status | Meaning |
+|---|---|
+| **HIL Verified** | Verified on physical hardware with recorded IMU/HIL/telemetry evidence (linked below). |
+| **Live Verified** | Verified interactively on real hardware/OS without an automated HIL CSV artifact. |
+| **Live Verified (Partial)** | Core path verified on real hardware/OS, but full HIL characterization or all sub-cases remain open. |
+| **CI / Unit Tested** | Builds and passes automated tests in [ci.yml](../.github/workflows/ci.yml) (`ubuntu-latest` / `windows-latest`), but lacks a recorded physical-hardware acceptance pass. |
+| **Untested (Acceptance Required)** | Implemented and advertised; requires a manual physical-hardware pass before signing off a release claiming full coverage. |
+| **Not Supported (By Design)** | Hardware, firmware, or OS protocol limitation (documented fallback applies). |
+
+---
+
+## 1. Controller × OS × Transport × Backend Matrix
+
+| Controller | OS | Transport | Backend | 4-Ch PCM Haptics | Triggers & LEDs | IMU Sweep / HIL Tap | Status | Evidence & Notes |
+|---|---|---|---|---|---|---|---|---|
+| **DualSense Edge** (`054c:0df2`) | **Linux** | **USB-C** | **Native Direct** (PipeWire + `hidraw`) | Yes (`48 kHz`, low-FIFO `4 ms` bounce) | Yes (HID `0x02`, `8 ms` Proton keepalive) | Yes (`1 kHz` HID `0x01`) | **HIL Verified** | [HIL Report §1–7](dualsense_hil_report.md): `33.9–34.4 ms` latency (`3.1–3.5 ms` span), `10/10` `16 ms` clicks, `0/10` startup resets, live RBR stages. |
+| **DualSense Edge** (`054c:0df2`) | **Linux** | **USB-C** | **DSX v3** (`DSX.Mod.v1.sock` + PipeWire) | Yes (`48 kHz` PipeWire sink) | Yes (`DSX.Mod.v1` modes `20..=26`, RGB, PLED) | Yes (read-only `ImuTap`, DualSense passthrough only) | **HIL Verified** | [HIL Report §7](dualsense_hil_report.md): `35.5–36.0 ms` with loopback OFF (`r = 0.9892` replay parity vs Native); `64.1–64.3 ms` with `DSX_Persistent` loopback ON (`+28–30 ms` penalty). |
+| **DualSense Edge** (`054c:0df2`) | **Linux** | **USB-C** | **DSX Legacy UDP** (`:6969`) | Yes (direct PipeWire sink) | Implemented (`:6969` JSON) | Optional (`ImuTap`) | **CI / Unit Tested** | Mock UDP protocol/timeout tests pass; DSX Linux beta exposes `DSX.Mod.v1.sock` rather than `:6969`. |
+| **DualSense Edge** (`054c:0df2`) | **Linux** | **Bluetooth** | **Native Direct** (BT `0x31`) | **Not Supported (By Design)** (legacy rumble fallback) | Implemented (HID `0x31` + CRC32) | Implemented (HID `0x31` input) | **CI / Unit Tested** | `dualsense-proto` BT `0x31` + CRC32 + rumble mapper unit-tested; physical BT acceptance pending. |
+| **DualSense Edge** (`054c:0df2`) | **Linux** | **Bluetooth** | **DSX v3** (`DSX.Mod.v1.sock`) | Depends on DSX+/BT audio (`Type=10`/`Type=9` fallback) | Implemented (`DSX.Mod.v1`) | Optional (`ImuTap`) | **Untested (Acceptance Required)** | Requires physical BT pass with DSX Linux beta. |
+| **DualSense Edge** (`054c:0df2`) | **Windows** | **USB-C** | **Native Direct** (WASAPI + `hidapi`) | Implemented (`cpal` WASAPI 4-ch `48 kHz`) | Implemented (HID `0x02`) | Implemented (HID `0x01`) | **CI / Unit Tested** | Compiles and passes tests on `windows-latest`; Windows GUI verified live; WASAPI 4-ch latency HIL pass pending. |
+| **DualSense Edge** (`054c:0df2`) | **Windows** | **USB-C** | **DSX v3** (`3.2 Beta 3.2.0.13+`, `\\.\pipe\DSX.Mod.v1`) | Implemented (WASAPI 4-ch / DSX virtual audio) | Verified (`DSX.Mod.v1` named pipe) | Optional (`ImuTap`) | **Live Verified (Partial)** | Named pipe handshake & `DSX.Mod.v1` integration verified on Windows DSX `3.2.0.13+`; Windows `--hil-dsx-verify` & latency pass pending. |
+| **DualSense Edge** (`054c:0df2`) | **Windows** | **USB-C** | **DSX Legacy UDP** (`3.1.x`, `:6969`) | Implemented (WASAPI 4-ch / UDP fallback) | Implemented (`:6969` JSON) | Optional (`ImuTap`) | **CI / Unit Tested** | Auto-probing, port-file discovery, and disconnect handling unit-tested; live DSX `3.1.x` pass pending. |
+| **DualSense Edge** (`054c:0df2`) | **Windows** | **Bluetooth** | **Native Direct / DSX v3 / DSX `3.1.x`** | Native BT: **Not Supported (By Design)**; DSX+: DSX virtual audio / `Type=10` | Implemented | Native BT / optional | **Untested (Acceptance Required)** | Requires physical Windows BT pass (Native fallback and DSX/DSX+). |
+| **Standard DualSense** (`054c:0ce6`) | **Linux** | **USB-C** | **Native Direct / DSX v3** | Implemented (same USB `0x02` + 4-ch PCM protocol) | Implemented (udev rule includes `054c:0ce6`) | Implemented | **Untested (Acceptance Required)** | **Important:** All HIL sweeps to date used Edge (`054c:0df2`). Resonance peak, stiction knee, and `4 ms` low-FIFO bounce timing must be verified on physical `054c:0ce6`. |
+| **Standard DualSense** (`054c:0ce6`) | **Linux** | **Bluetooth** | **Native Direct / DSX v3** | Native BT: **Not Supported (By Design)**; DSX: fallback | Implemented | Native BT / optional | **Untested (Acceptance Required)** | Requires physical `054c:0ce6` BT pass. |
+| **Standard DualSense** (`054c:0ce6`) | **Windows** | **USB-C / Bluetooth** | **Native Direct / DSX v3 / DSX `3.1.x`** | USB: WASAPI 4-ch; Native BT: rumble fallback | Implemented | USB / Native BT | **Untested (Acceptance Required)** | Requires physical `054c:0ce6` Windows pass. |
+
+---
+
+## 2. DSX Version & Mode Matrix
+
+| DSX Build / Mode | Transport | Tested OS | Expected Behavior | Status | Measured Findings & Caveats |
+|---|---|---|---|---|---|
+| **DSX Linux Beta** (DualSense passthrough, Audio-to-Haptics **OFF**) | `$XDG_RUNTIME_DIR/dsx-linux/DSX.Mod.v1.sock` + PipeWire 4-ch | Linux | Full triggers (`20..=26`), RGB, PLED, `ResetToUserSettings`, `Type=9` Rumble, low-FIFO 4-ch PCM | **HIL Verified** | `35.5–36.0 ms` latency (`10/10` clicks), `r = 0.9892` replay parity vs Native USB, `Type=9` Rumble `6,415–6,986 LSB` peak. `Type=10` presets stayed at IMU noise floor on tested USB build. |
+| **DSX Linux Beta** (DualSense passthrough, Audio-to-Haptics **ON**) | `DSX.Mod.v1.sock` + `DSX_Persistent` loopback | Linux | Functional, but desktop audio bleeds into VCMs and PipeWire low-FIFO bounce is blocked | **HIL Verified (Degraded)** | Adds **`+28–30 ms`** latency (`64.1–64.3 ms` cold FIFO). StagePulse detects `DSX_Persistent` and displays a warning in Diagnostics & `--self-check`. |
+| **DSX Linux Beta** (Virtual Xbox 360 emulation) | `DSX.Mod.v1.sock` + PipeWire 4-ch | Linux | Triggers/LEDs via `DSX.Mod.v1`, 4-ch PCM via PipeWire; physical/virtual DualSense `hidraw` hidden | **HIL Verified (Partial)** | `hil_dsx_xbox_verify.csv` confirmed `0` `ImuTap` rows (expected when `hidraw` is hidden). Live in-stage RBR driving pass with RBR in-game FFB OFF still required. |
+| **Steam DSX 3.2 Beta (`3.2.0.13+`, `beta` branch)** | `\\.\pipe\DSX.Mod.v1` (`use_mod_pipe`) | Windows | Full `DSX.Mod.v1` triggers/LEDs/reset + WASAPI 4-ch PCM or `Type=10`/`Type=9` fallback | **Live Verified (Partial)** | Pipe handshake and `Auto` detection verified on `3.2.0.13+`; full `--hil-dsx-verify`, `Type=10` DSX+ BT audio, and Xbox 360 ViGEm driving pass pending. |
+| **Steam DSX `3.1.x` (`3.1.7.0` and earlier)** | Legacy UDP `127.0.0.1:6969` (`use_incoming_udp`) | Windows | No `DSX.Mod.v1` pipe; `Auto` falls back to UDP `:6969` for triggers/LEDs/reset + WASAPI 4-ch PCM | **CI / Unit Tested** | Unit-tested against mock UDP server; live DSX `3.1.x` acceptance pass pending. |
+| **Legacy DSX v2 / DualSenseY-v2** | Legacy UDP `127.0.0.1:6969` | Windows / Wine | Triggers/LEDs over `:6969`; direct 4-ch PCM bypasses legacy WAV IPC (`type 20/21`) | **CI / Unit Tested** | Best-effort legacy compatibility; no physical DSX v2 acceptance pass recorded. |
+
+---
+
+## 3. Display System & HUD Overlay Matrix
+
+| OS | Display System / Compositor | HUD Host Implementation | RBR Window & Monitor Tracking | Fullscreen / Click-Through Behavior | Status | Notes |
+|---|---|---|---|---|---|---|
+| **Linux** | **Wayland (`wlr-layer-shell`)** — Zoolander / wlroots tested | `smithay-client-toolkit` + `egui-wgpu` (`Layer::Overlay` + empty `wl_region`) | `zwlr_foreign_toplevel_manager_v1` + Zoolander IPC + `/proc` fallback; auto-targets RBR monitor | True click-through above native Wayland & Proton/XWayland fullscreen games | **Live Verified** | Serialized Vulkan init (`f4308e6`) and reused overlay GPU avoid WSI init deadlocks. |
+| **Linux** | **Wayland (`wlr-layer-shell`)** — KDE Plasma (KWin), Hyprland, Sway, River, COSMIC | Same `zwlr_layer_shell_v1` host (`overlay_wayland.rs`) | `zwlr_foreign_toplevel_manager_v1` + `/proc` fallback | True click-through `Layer::Overlay` | **Untested (Acceptance Required)** | Uses standard `zwlr_layer_shell_v1`; individual compositor sign-off passes still open. |
+| **Linux** | **Wayland (GNOME Mutter)** | Automatic fallback to `eframe` secondary viewport (`overlay_viewport.rs`) | `/proc` process probe (`rbr_window.rs`) | Depends on Mutter XWayland/window rules; borderless/windowed RBR recommended | **Untested (Acceptance Required)** | Graceful fallback detected when `zwlr_layer_shell_v1` bind fails; live GNOME pass pending. |
+| **Linux** | **X11** | `eframe` secondary viewport (ARGB transparent + always-on-top + mouse passthrough) | `/proc` process probe (`rbr_window.rs`) | Borderless or windowed RBR required (not exclusive fullscreen) | **Untested (Acceptance Required)** | Anchor math & visibility unit-tested; live X11 WM pass pending. |
+| **Windows** | **Win32 / DWM** (Windows 10 / 11) | Main window: themed CSD (`win32_window.rs`); HUD: `eframe` secondary viewport (`WS_EX_TRANSPARENT`) | Win32 `EnumWindows` + `QueryFullProcessImageNameW` (`rbr_window.rs`) | Borderless or windowed RBR required; Lock/Unlock drag toggle in HUD controls | **Live Verified (Partial)** | Main CSD window, fonts, icon, and layout verified live; full borderless RBR HUD click-through & multi-monitor pass pending. |
+
+---
+
+## 4. RBR Telemetry & Optional FFB Bridge Matrix
+
+| Component | OS / Environment | Status | Evidence & Notes |
+|---|---|---|---|
+| **RBR NGP UDP (`:6776`, 664 B) + UDP Relay Forwarder** | Linux (Proton/Wine) | **HIL Verified** | Validated across 22+ local `.simrec` recordings and live stages; live port reconfiguration & busy-port error retention unit-tested (`runtime.rs`). |
+| **RBR NGP UDP (`:6776`) + UDP Relay Forwarder** | Windows (Native RBR/RSF) | **CI / Unit Tested** | Identical socket/parser/relay code; live Windows RBR + SimHub relay acceptance pass pending. |
+| **Optional `StagePulse Plugin.dll` (`SPFB` v2 `:6777`, 32-bit DLL)** | Linux (Proton/Wine) | **HIL Verified** | Paired `.simrec` + `.ffb.csv` recordings validate continuous wheel omega, FFB stiffness drop, and per-wheel surface IDs (`docs/rbr_ffb_and_lateral_dynamics.md`). |
+| **Optional `StagePulse Plugin.dll` (`SPFB` v2 `:6777`, 32-bit DLL)** | Windows (Native RBR/RSF) | **Untested (Acceptance Required)** | Builds cleanly via `zig cc -target x86-windows-gnu`; live Windows RBR plugin pass pending. |
+| **Linux `process_vm_readv` memory fallback** | Linux (Proton/Wine) | **Live Verified** | Reads RBR memory directly when plugin DLL is not installed; **Not Supported (By Design)** on Windows (use DLL). |
+
+---
+
+## 5. Lifecycle & Fault-Recovery Acceptance Matrix
+
+Every release candidate must verify these four operational fault/lifecycle paths on both Linux and Windows before release sign-off.
+
+| Scenario | Implemented Safeguards | Acceptance Criteria (Pass Condition) | Linux Status | Windows Status |
+|---|---|---|---|---|
+| **1. Unplug / Replug** *(USB cable pull or BT drop mid-session)* | • Native HID write error drops cleanly to `Disconnected` and retries every `1.2 s` (`controller.rs`).<br>• Audio `StreamWatchdog` polls every `500 ms`, tears down stalled/exited streams, schedules reconnect in `~1 s`, and retries hotplug every `3 s` (`audio.rs`, `runtime.rs`).<br>• Linux PipeWire refuses stereo fallback and runs a clean-cold suspend guard (`220 ms`) + `4 ms` low-FIFO bounce on reconnect.<br>• DSX pipe/socket errors or consecutive UDP timeouts disconnect and auto-reconnect. | 1. Unplug during active bench/stage: no crash, hang, or stereo fallback; status updates to Disconnected.<br>2. Replug: HID (or DSX) + 4-ch `48 kHz` audio + triggers/LEDs recover automatically within `<= 5 s`.<br>3. Bench pulse feels identical after replug (Linux stays in Low-FIFO mode). | **Live Verified (Partial)** *(watchdog unit-tested; manual reconnect tested; formal mid-stage pull/replug log pending)* | **Untested (Acceptance Required)** |
+| **2. Suspend / Resume** *(Host sleep S3 / s2idle & wake)* | • `StreamWatchdog` detects PipeWire/WASAPI cork, suspend, or stalled process counter after wake and rebuilds the 4-ch stream.<br>• Controller runtime reconnects dropped HID handles or DSX IPC sockets every `1.2 s`.<br>• Single-instance socket/mutex persists across sleep. | 1. Suspend host while StagePulse is running (visible and hidden in tray).<br>2. Resume host: GUI stays responsive, HUD remains intact, and controller + 4-ch audio recover automatically without restarting StagePulse.<br>3. Verify bench pulse and RBR telemetry work immediately after wake. | **Untested (Acceptance Required)** | **Untested (Acceptance Required)** |
+| **3. Game Restart** *(Exit & relaunch RBR / RSF Launcher across runs)* | • Telemetry receiver auto-idles if `TotalSteps` freezes or no UDP arrives for `> 150 ms` (zero stuck VCMs/triggers).<br>• Auto-recorder splits & flushes `.simrec`/`.imu.csv`/`.ffb.csv` on stage/car change.<br>• `RbrWindowProbe` (`400 ms` poll) + Wayland `zwlr_foreign_toplevel_manager_v1` auto-hide HUD when RBR closes and blink-show/re-target on relaunch.<br>• `RbrFfbBridge` re-attaches automatically to `SPFB :6777` or a new Linux RBR PID.<br>• `pump_usb_audio_keepalive()` (`<= 8 ms` zero-flag `0x02`) prevents Proton `winedevice.exe` rumble muting on relaunch. | 1. Exit RBR mid-stage and after finish: haptics & triggers silence within `< 200 ms`, HUD hides (when **Hide When No RBR** is enabled), recording flushes cleanly.<br>2. Relaunch RBR and enter a new stage: UDP telemetry, FFB bridge, 4-ch haptics, triggers, and HUD resume automatically with no StagePulse restart. | **Live Verified** *(Proton/Wayland + Edge Native USB; DSX mode pass pending)* | **Untested (Acceptance Required)** |
+| **4. Exit Cleanup** *(`Quit StagePulse` vs. window close-to-tray)* | • Window close hides to tray; relaunch activates existing instance (`single_instance.rs`).<br>• **Quit StagePulse** calls `HostState::shutdown()`: stops single-instance listener/lock, saves config, shuts down tray & Wayland overlay, stops audio stream, calls `controller.disconnect_cleanly()` (clears Native triggers/motors/LEDs, or sends DSX `Type=10 Stop` + `Type=7 ResetToUserSettings` so DSX drops overrides immediately instead of holding a 60 s lease), and flushes active recordings. | 1. Quit while bench/stage haptics and trigger resistance are active: VCMs silence immediately, L2/R2 return to neutral (or DSX user profile immediately, not after 60 s), LEDs reset.<br>2. No residual `stagepulse` process, tray icon, or HUD surface remains.<br>3. Active `.simrec`/`.imu.csv`/`.ffb.csv` files are valid and flushed.<br>4. Immediate relaunch acquires the single-instance lock cleanly. | **Live Verified (Partial)** *(Native/DSX `ResetToUserSettings` exercised in HIL & daily use; formal checklist pass pending)* | **Untested (Acceptance Required)** |
+
+---
+
+## 6. Release Acceptance Test Protocol & Sign-Off Record
+
+### Automated Pre-Flight Gate (Required on Both Linux & Windows)
+```bash
+# 1. Strict compile + full workspace tests
+RUSTFLAGS="-D warnings" cargo check --locked --workspace --all-targets
+cargo test --locked --release --workspace
+cargo build --locked --release --bin stagepulse
+
+# 2. Environment & hardware probe (quit GUI first)
+./target/release/stagepulse --self-check
+```
+
+### Hardware-in-the-Loop (HIL) Verification Commands (Quit GUI First)
+
+These Linux examples use the standard user recordings folder. If `recordings_dir` is configured, set the variable to **Current folder** in **Overlay & Diagnostics → Recording & Replay** instead. Separate output directories keep the Native and DSX measurements available for comparison. Explicit CLI paths are used as supplied; see [recording storage](getting_started.md#recording-storage) and the [Windows HIL examples](building_windows.md#3-headless-diagnostics--hil).
+
+```bash
+recordings_dir="${XDG_DATA_HOME:-$HOME/.local/share}/stagepulse/recordings"
+
+# Native Direct USB full 4-experiment characterization
+./target/release/stagepulse --hil-characterize "$recordings_dir/hil_native_usb" --backend native
+
+# DSX v3 end-to-end protocol + actuator verification & full characterization
+./target/release/stagepulse --hil-dsx-verify "$recordings_dir/hil_dsx_verify.csv"
+./target/release/stagepulse --hil-characterize "$recordings_dir/hil_dsx_v3" --backend dsx
+
+# Paired real-stage .simrec replay parity check
+./target/release/stagepulse --hil-replay "$recordings_dir/<stage>.simrec" 5 12 "$recordings_dir/hil_replay_native.imu.csv" --backend native
+./target/release/stagepulse --hil-replay "$recordings_dir/<stage>.simrec" 5 12 "$recordings_dir/hil_replay_dsx.imu.csv" --backend dsx
+```
+
+### Current Acceptance Log (`main`, Snapshot `2026-12-08`)
+
+| Track | Scope | Result | Recorded Artifact / Reference |
+|---|---|---|---|
+| **CI Matrix** | `ubuntu-latest` + `windows-latest` (`cargo test --workspace` + release build) | **Passing** | [.github/workflows/ci.yml](../.github/workflows/ci.yml) |
+| **Linux + Edge + Native USB** | Full HIL characterization (`Q128` + `4 ms` low-FIFO), Proton keepalive, live RBR + `StagePulse Plugin.dll` + Wayland `wlr-layer-shell` | **Accepted (HIL)** | [docs/dualsense_hil_report.md](dualsense_hil_report.md) (`§1–7`) |
+| **Linux + Edge + DSX v3** | `--hil-dsx-verify`, loopback ON/OFF characterization, paired `.simrec` replay (`r = 0.9892`) | **Accepted (HIL, USB passthrough)** | [docs/dualsense_hil_report.md](dualsense_hil_report.md) (`§7`) |
+| **Windows + Edge + Native / DSX 3.2 Beta / DSX `3.1.x`** | WASAPI 4-ch HIL, borderless RBR HUD, `StagePulse Plugin.dll`, unplug/replug, suspend/resume, game restart, exit cleanup | **Open** | Required before Windows release sign-off |
+| **Standard DualSense (`054c:0ce6`)** | Linux & Windows USB/BT HIL + resonance/stiction/FIFO validation | **Open** | Required before claiming tested parity with Edge |
+| **Bluetooth (Linux & Windows)** | Native BT `0x31` fallback + DSX/DSX+ BT haptics & reconnect | **Open** | Required before Bluetooth release sign-off |
+| **Additional Display Stacks** | Linux X11, GNOME Wayland fallback, KDE/Hyprland/Sway `wlr-layer-shell` | **Open** | Required before full display-stack sign-off |
+| **Fault-Recovery Suite** | Formal unplug/replug, suspend/resume, game restart, and exit cleanup passes (Linux & Windows, Native & DSX) | **Open** | Complete Section 5 checklist on both OSes |

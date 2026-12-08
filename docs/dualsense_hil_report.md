@@ -25,28 +25,23 @@ During latency and short-click testing (`16 ms` 120 Hz curb/rut clicks), **30–
 
 ## 2. Measured VCM Frequency Transfer Function (`30–240 Hz`, `amp = 0.75`)
 
-Measured with `pump_usb_audio_keepalive()` active (`recordings/hil_lab_final/freq_sweep.csv`, 3-axis RMS acceleration in `g`, quiet floor = **`0.0020 g`**):
+Averaged across the three Dec 6 `Q128` low-FIFO sweeps (`recordings/hil_native_usb`, `hil_dsx_v3`, `hil_dsx_v3_r2`; 35 measured frequencies, 3-axis RMS acceleration in `g`, quiet floor = **`0.0022 g`**):
 
-```mermaid
-xychart-beta
-    title "DualSense Edge VCM Frequency Response (3-Axis RMS g @ amp=0.75)"
-    x-axis [30, 40, 50, 55, 60, 65, 70, 75, 80, 90, 100, 110, 120, 130, 140, 150, 160, 180, 200, 240]
-    y-axis "Accel RMS (g)" 0 --> 0.60
-    line "Right VCM" [0.165, 0.252, 0.438, 0.524, 0.564, 0.554, 0.502, 0.439, 0.410, 0.366, 0.344, 0.326, 0.245, 0.231, 0.228, 0.227, 0.223, 0.193, 0.143, 0.152]
-    line "Left VCM" [0.078, 0.115, 0.207, 0.272, 0.315, 0.306, 0.272, 0.238, 0.226, 0.205, 0.152, 0.147, 0.141, 0.136, 0.133, 0.132, 0.107, 0.096, 0.116, 0.073]
-```
+![DualSense Edge VCM Frequency Response (3-Axis RMS g @ amp=0.75)](assets/vcm_frequency_response.svg)
 
 > [!NOTE]
-> The ~`1.8×` Right-over-Left reading on a hard desk is largely mechanical coupling / PCB IMU offset inside the shell, so stereo L/R balance was intentionally left symmetric (`1.0 / 1.0`).
+> **No channel imbalance — the `~1.9×` Right-over-Left `accel` gap is IMU PCB placement, not a weaker Left VCM.** Both actuators deliver matching whole-shell torque on the location-independent 3-axis gyroscope (`Dec 6` 3-sweep mean: `65 Hz` `76.1` R vs `75.9` L rad/s² → `1.00×`; `80 Hz`: `0.97×`; `100 Hz`: `0.92×`; `120 Hz`: `0.93×`; `150 Hz`: `1.00×`) and lateral `accel_x` (`60 Hz`: `0.33 g` R vs `0.34 g` L). The gap sits in `accel_z` (`0.82 g` R vs `0.32 g` L at `60 Hz`, `2.57×`) because the IMU die sits asymmetrically closer to the right grip on the DualSense Edge PCB (`a = a_cm + α × r`). Averaging peak-normalized acceleration across all 4 sweeps (Nov 28 + 3× Dec 6, spanning two independent desk placements) also averages out localized hard-desk contact modes (`50–160 Hz` R/L within `0.90–1.09×`; `100 Hz`: `0.94×`). Stereo L/R gain is therefore intentionally left symmetric (`1.0 / 1.0`).
 
-- **True mechanical resonance:** **`60–65 Hz`** (`0.439 g` avg at `60 Hz`, `0.430 g` at `65 Hz`).
-- **Band sensitivity ratio:** Resonant rear band (`50–70 Hz`: `0.395 g` avg) is **`1.79×`** stronger than the upper front plateau (`95–130 Hz`: `0.221 g` avg) → exact equal-force calibration **`rear_gain = 0.60`**.
-- **Clean upper plateau (`92–130 Hz`):** Smooth, linear response (`0.285 → 0.184 g`) before rolling off past `160 Hz` (`0.113 g` at `240 Hz`).
+![DualSense Edge VCM Frequency Response — Adjusted Multi-Sweep Mean](assets/vcm_frequency_response_adjusted.svg)
+
+- **True mechanical resonance:** **`60–65 Hz`** (`0.687 g` avg at `60 Hz` [`0.902` R / `0.473` L], `0.606 g` avg at `65 Hz`; consistent with the Nov 28 `Q256` baseline peak at `60–65 Hz`).
+- **Band sensitivity ratio:** Resonant rear band (`50–70 Hz`: `0.558 g` avg) is **`1.96×`** stronger than the upper front plateau (`95–130 Hz`: `0.285 g` avg; `1.79×` in the Nov 28 baseline) → equal-force calibration **`rear_gain = 0.60`**.
+- **Clean upper plateau (`92–130 Hz`):** Smooth, monotonic response (`0.339 → 0.229 g` avg across `95–130 Hz`) before rolling off past `160 Hz` (`0.162 g` avg at `240 Hz`).
 - **DSP mapping updated in [config.rs](../crates/haptics-dsp/src/config.rs) & [synth.rs](../crates/haptics-dsp/src/synth.rs):**
   - Rear slip band: **`50–70 Hz`** (`rear_gain = 0.60`)
   - Front slip band: **`92–130 Hz`** (`front_gain = 1.00`)
   - Impact kick sweep: **`74 → 50 Hz`** (sweeps dead-center through the `60–65 Hz` VCM resonance peak)
-  - Discrete rut/curb knock: **`120 Hz`**, `14 ms` decay (`8.1 ms` measured mechanical rise — `3.8×` faster attack than `65 Hz`!)
+  - Discrete rut/curb knock: **`120 Hz`**, `14 ms` decay (`7.6–8.1 ms` measured mechanical rise — `~4×` faster attack than `65 Hz`!)
 
 ---
 
@@ -141,3 +136,56 @@ Added **per-side impact-over-slip (`-80%`)** and **impact-over-surface (`-92%`)*
 ### Finland Gravel (`rbr_stage341`, `112.0s–130.0s`) & East-West (`rbr_stage34`, `18.0s–33.0s`)
 - Finland `113.2 s` hard compression hit **`9,134`** peak and `122.9 s` jump touchdown hit **`6,214`** peak cleanly above steady gravel cruising (`~1,150` 3-axis RMS).
 - East-West `30–32 s` curbs/bumps punched cleanly to **`5,153`** peak above steady cruising (`~1,200` 3-axis RMS).
+
+---
+
+## 7. DSX v3 (`DSX.Mod.v1`) vs. Native Direct USB HIL Comparison (`Dec 6, 2026`)
+
+Following the addition of the read-only HID `ImuTap`, `--backend auto|native|dsx|udp` override, and `--hil-dsx-verify` suite ([hil_lab.rs](../crates/app/src/hil_lab.rs), [controller.rs](../crates/platform-io/src/controller.rs)), back-to-back full 4-experiment HIL characterization sweeps, protocol/actuator probes, and paired real-stage `.simrec` replays were captured on the same stationary **DualSense Edge** (`054c:0df2`, USB-C, Linux PipeWire `Q128` + `96×6` / `HR64` / `disable-batch = true` + `4 ms` low-FIFO silent fast-bounce) comparing **Native Direct USB** against **DSX Linux beta (`DSX.Mod.v1.sock`) + 4-ch PipeWire PCM**.
+
+### A. Full Characterization Comparison (`Native Direct` vs. `DSX v3` Loopback On/Off)
+
+| Configuration / Run | `STEP65` Hits | `STEP65` `t_aud` / `t_mech` (`SD`, span) | `CLICK120` Hits | `CLICK120` `t_aud` / `t_mech` (`SD`, span) | `CLICK120` Rise / Ring-Down | `60 Hz` Peak (R / L) | Rear/Front Ratio (`50–70` vs `95–130 Hz`) |
+|---|---:|---|---:|---|---|---:|---:|
+| Nov 28 Baseline (`Q256`, Native, `hil_lab_final`) | `10/10` | `2.97` / `73.9 ms` (`±2.0`, `5.9 ms`) | `10/10` | `3.34` / `74.0 ms` (`±2.6`, `8.2 ms`) | `8.1` / `~22 ms` | `0.564` / `0.315 g` | `1.79×` |
+| **Dec 6 Native Direct USB (`hil_native_usb`)** | **`10/10`** | **`1.74` / `34.4 ms` (`±1.13`, `3.1 ms`)** | **`10/10`** | **`2.00` / `33.9 ms` (`±1.17`, `3.5 ms`)** | **`7.6` / `25.9 ms`** | **`0.909` / `0.461 g`** | **`1.93×`** |
+| Dec 6 DSX v3 — `DSX_Persistent` loopback **ON** (`hil_dsx_v3`) | `10/10` | `1.71` / `64.1 ms` (`±1.18`, `3.0 ms`) | `10/10` | `2.12` / `64.3 ms` (`±1.14`, `4.3 ms`) | `9.1` / `30.2 ms` | `0.875` / `0.459 g` | `1.91×` |
+| **Dec 6 DSX v3 — loopback OFF (`hil_dsx_v3_r2`)** | **`10/10`** | **`2.96` / `36.0 ms` (`±0.69`, `2.1 ms`)** | **`10/10`** | **`2.22` / `35.5 ms` (`±0.88`, `3.0 ms`)** | **`8.7` / `30.1 ms`** | **`0.923` / `0.498 g`** | **`2.04×`** |
+
+*(Absolute `g` magnitude differs between the Nov 28 and Dec 6 sessions due to desk coupling / sink volume; all three Dec 6 runs were captured back-to-back at the exact same controller resting orientation `accel ≈ (-52, 8390, 1458)` with quiet floor `0.0021–0.0022 g`.)*
+
+Key findings:
+- **`~40 ms` end-to-end latency reduction from baseline to shipping low-FIFO config:** Combining PipeWire `Q128` (`96×6`, `HR64`, `disable-batch = true`) with the `4 ms` silent fast-bounce cuts Native Direct USB total mechanical latency from **`73.9–74.0 ms`** (`5.9–8.2 ms` span) down to **`33.9–34.4 ms`** (`3.1–3.5 ms` span) with `10/10` (`100%`) `16 ms` click delivery and `7.6 ms` `CLICK120` mechanical rise.
+- **`DSX_Persistent` Audio-to-Haptics loopback causes a `+28–30 ms` cold-FIFO latency penalty:** When DSX Audio-to-Haptics holds the DualSense PipeWire sink open (`hil_dsx_v3`), StagePulse's `SPA_NODE_COMMAND_Suspend` fast-bounce cannot close ALSA (`SET_INTERFACE 1 → 0`), pinning the controller's internal USB-to-I2S FIFO in its cold `~45 ms` prefill state (`64.1–64.3 ms` total latency) while also mixing desktop audio into haptics.
+- **Disabling DSX loopback restores full parity with Native Direct USB:** In `hil_dsx_v3_r2` (loopback disabled), DSX v3 + 4-ch PipeWire PCM achieves **`35.5–36.0 ms`** total mechanical latency (`2.1–3.0 ms` span — within `~1.6 ms` of Native Direct USB), **`10/10` (`100%`)** `CLICK120` delivery without StagePulse sending `8 ms` `0x00` HID keepalives (DSX owns HID and keeps USB audio haptics open), matching `60 Hz` resonance (`0.923 / 0.498 g`), matching amplitude linearity up to `0.94`, and matching double-tap valley separation (`40 ms`: `0.60` vs `0.55`; `90 ms`: `0.37` vs `0.41`; `140 ms`: `0.20` vs `0.18`).
+
+### B. DSX v3 Protocol & Actuator Verification (`--hil-dsx-verify`)
+
+Four `--hil-dsx-verify` captures (`hil_dsx_verify.csv`, `hil_dsx_verify_r2.csv`, `hil_dsx_verify_noloopback.csv`, and `hil_dsx_xbox_verify.csv`) verified `DSX.Mod.v1` handshake, all 7 adaptive trigger modes (`20..=26`, including the corrected `MULTIPLE_POSITION_VIBRATION` parameter order `[...10 zones, freq]`), RGB lightbar, Player LEDs, `ResetToUserSettings`, and physical IMU output across DSX actuators:
+
+| Test Case (`--hil-dsx-verify`) | `hil_dsx_verify.csv` (Run 1) | `hil_dsx_verify_r2.csv` (Run 2) | `hil_dsx_verify_noloopback.csv` (Loopback OFF) | Interpretation |
+|---|---:|---:|---:|---|
+| `FLOOR` (quiet baseline) | `16.7 LSB` RMS (`2.04 mG`), pk `37.4` | `17.9 LSB` RMS (`2.19 mG`), pk `32.0` | `18.4 LSB` RMS (`2.25 mG`), pk `35.5` | Stationary IMU noise floor |
+| `DSX_TYPE10_SINE60` (`60 Hz`, `220/255`) | `17.3 LSB` RMS, pk `39.2` (no motion) | `17.6 LSB` RMS, pk `40.5` (no motion) | `17.5 LSB` RMS, pk `37.6` (no motion) | At noise floor on tested DSX Linux beta build |
+| `DSX_TYPE10_SINE110` (`110 Hz`, `220/255`) | `16.6 LSB` RMS, pk `31.8` (no motion) | `18.2 LSB` RMS, pk `40.1` (no motion) | `16.6 LSB` RMS, pk `37.7` (no motion) | At noise floor on tested DSX Linux beta build |
+| `DSX_TYPE10_PINK140` (`140 Hz`, `180/255`) | `17.5 LSB` RMS, pk `39.3` (no motion) | `18.5 LSB` RMS, pk `45.9` (no motion) | `17.0 LSB` RMS, pk `45.4` (no motion) | At noise floor on tested DSX Linux beta build |
+| **`DSX_TYPE9_RUMBLE`** (`200/160`, `250 ms`) | **`3,855 LSB` RMS**, pk **`6,415`** (`21.1 ms`) | **`3,738 LSB` RMS**, pk **`6,628`** (`35.9 ms`) | **`4,059 LSB` RMS**, pk **`6,986`** (`18.0 ms`) | Strong physical rumble (`783–853 mG` peak) |
+| **`DSX_4CH_CLICK120`** (`10× 16 ms @ 120 Hz`) | **`10/10`**, pk **`6,265`**, onset `36.6 ms` | **`10/10`**, pk **`6,124`**, onset `50.8 ms` | **`10/10`**, pk **`6,079`**, onset **`33.7 ms`** (`31.9–35.0`) | Crisp, reliable 4-ch PCM under DSX control |
+
+- **Why `Type=10` presets stayed at noise floor:** On the tested DSX Linux beta build over USB, `Type=10` Haptics presets produced `0` mechanical actuation (consistent with DSX+ licensing / non-BT USB routing behavior), whereas `Type=9` Rumble (`6,415–6,986 LSB` peak) and StagePulse's direct 4-ch PipeWire PCM (`10/10` hits, `6,079–6,265 LSB` peak) both actuated cleanly.
+- **Virtual Xbox 360 emulation (`hil_dsx_xbox_verify.csv`):** Captured `0` IMU rows (header-only CSV) because DSX hides the physical/virtual DualSense `hidraw` node when emulating an Xbox 360 controller. StagePulse's `DSX.Mod.v1` trigger/LED control and 4-ch USB audio do not depend on `ImuTap`, but automated IMU resonance sweeps require Native HID or DSX DualSense passthrough.
+
+### C. Paired Real-Stage `.simrec` HIL Replay Parity (`Native Direct` vs. `DSX v3`)
+
+Replaying the exact same `12.0 s` `.simrec` slice (`sim_time = 5.0–17.0 s`) back-to-back via `--hil-replay --backend native` (`recordings/hil_replay_native.imu.csv`, `11,679` IMU rows) and `--hil-replay --backend dsx` (`recordings/hil_replay_dsx.imu.csv`, `11,757` IMU rows) confirmed near-identical live mechanical output:
+
+| Metric (`12.0 s` paired replay) | Native Direct USB | DSX v3 + 4-ch PipeWire PCM | Parity |
+|---|---:|---:|---:|
+| 100 ms-binned RMS Pearson correlation (`n = 120` bins) | — | — | **`r = 0.9892`** |
+| Overall 3-axis acceleration RMS | `1,343.8 LSB` (`0.1640 g`) | `1,301.9 LSB` (`0.1589 g`) | **`96.9%`** |
+| 95th percentile (`p95`) acceleration | `2,817 LSB` | `2,794 LSB` | `-0.8%` |
+| 99th percentile (`p99`) acceleration | `3,420 LSB` | `3,387 LSB` | `-1.0%` |
+| Mean DSP VCM command `(L, R)` | `(0.187, 0.197)` | `(0.188, 0.197)` | Identical |
+
+> [!NOTE]
+> For release-acceptance status across all advertised controllers, OSes, transports, DSX versions, display stacks, and lifecycle scenarios (unplug/replug, suspend/resume, game restart, and exit cleanup), see [Tested Compatibility Matrix & Release Acceptance Record](compatibility_matrix.md).

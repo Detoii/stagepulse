@@ -8,7 +8,7 @@
 
 Start with a DualSense or DualSense Edge connected over USB and an RBR installation with NGP (such as RallySimFans).
 
-1. Build StagePulse using the [Windows](docs/building_windows.md) or [Linux](docs/building_linux.md) guide. Source builds require **Rust 1.95 or newer** with the current locked dependencies.
+1. Download a prebuilt release from [GitHub Releases](https://github.com/Detoii/StagePulse/releases) — **Windows** (installer `.exe` or portable `.zip`) or **Linux** (`.AppImage` with embedded `zsync` auto-update metadata for **Gear Lever** / **AppImageUpdate**, plus `.deb`, `.rpm`, and Arch `.pkg.tar.zst`, each bundling the optional 32-bit `StagePulse Plugin.dll`) — or build from source using the [Windows](docs/building_windows.md) or [Linux](docs/building_linux.md) guide (requires **Rust 1.95+** with the current lockfile).
 2. Follow the [first-run guide](docs/getting_started.md) to enable RSF telemetry, select the controller/audio backend, and check haptics before driving.
 
 The first-run guide also covers Bluetooth/DSX, sharing telemetry with SimHub, the optional RBR plugin, and troubleshooting.
@@ -28,6 +28,7 @@ Recordings use your user data directory: `~/.local/share/stagepulse/recordings` 
 
 ## Documentation
 - [First Run & Troubleshooting](docs/getting_started.md)
+- [Tested Compatibility Matrix & Release Acceptance Record](docs/compatibility_matrix.md) — verified vs. open combinations across controllers, OSes, USB/BT, DSX versions, display systems, and fault recovery
 - [Building & Running on Windows](docs/building_windows.md) — dependencies, build, HIL commands, RBR plugin setup
 - [Building & Running on Linux](docs/building_linux.md) — dependencies, HID permissions, PipeWire setup
 - [Architecture & Protocol Blueprint](docs/architecture.md)

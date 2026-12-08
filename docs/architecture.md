@@ -90,7 +90,9 @@ pub enum BackendPreference {
 | **4-Ch Procedural PCM Haptics** | Direct to physical DualSense USB Audio (`ch2/ch3`) | *(Hardware BT limitation)* | **Direct to DualSense / DSX 4-ch audio sink** (48 kHz independent L/R + front/rear) **OR** built-in **`DSX.Mod.v1` `Type=10` Haptics Preset** (`20–500 Hz`, works wired & over BT with DSX+) | Direct to DualSense USB Audio (completely bypassing `DSX.exe` v38's deadlocked WAV engine!) |
 | **Rumble Fallback (No 4-Ch Audio)** | N/A | **Auto-enabled:** DSP L/R envelope → `motor_left`/`motor_right` (`valid_flag0 = 0xFF`) | Built-in `DSX.Mod.v1` `Type=10` Preset (50 Hz) or `Type=9` asymmetric `Rumble` (50 Hz) | Optional DSX UDP rumble fallback |
 | **Virtual Xbox 360 / DS4 Emulation** | No (native DualSense) | No (native DualSense) | **Yes** (managed by DSX on Windows & DSX Linux proxy) | **Yes** (managed by DSX) |
-| **IMU Resonance Calibration Sweep** | **Yes** (reads HID Report `0x01`) | **Yes** (reads HID Report `0x31` input) | Optional (when raw HID read sharing is available) | Optional |
+| **IMU Resonance Calibration Sweep** | **Yes** (reads HID Report `0x01`) | **Yes** (reads HID Report `0x31` input) | **Yes** via read-only HID `ImuTap` under DualSense passthrough (unavailable when Xbox 360 emulation hides DualSense `hidraw`) | Optional (read-only HID `ImuTap` when DualSense `hidraw` is readable) |
+
+*(For current physical-hardware verification status across controllers, OSes, transports, DSX versions, display systems, and lifecycle recovery, see [docs/compatibility_matrix.md](compatibility_matrix.md).)*
 
 ### Important DSX Compatibility Engineering Details
 1. **Official DSX v3 Mod System (`DSX.Mod.v1`):**

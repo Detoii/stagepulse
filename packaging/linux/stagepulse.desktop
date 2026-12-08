@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=StagePulse
+GenericName=DualSense Rally Haptics & Telemetry HUD
+Comment=Procedural 4-ch DualSense VCM haptics, adaptive triggers, and grip HUD for Richard Burns Rally
+Exec=stagepulse
+Icon=stagepulse
+Terminal=false
+Categories=Game;Simulation;
+Keywords=rbr;rally;dualsense;haptics;telemetry;stagepulse;
+StartupWMClass=stagepulse

@@ -1,0 +1,208 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional version override for dry-run packaging (defaults to Cargo.toml)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  NFPM_VERSION: '2.46.1'
+
+jobs:
+  build-linux:
+    name: Build & Package (Linux x86_64)
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine and validate version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            if [[ "${TAG_VER}" != "${CARGO_VER}" ]]; then
+              echo "Error: Git tag '${GITHUB_REF_NAME}' does not match Cargo.toml workspace version '${CARGO_VER}'." >&2
+              exit 1
+            fi
+            VER="${TAG_VER}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VER="${{ inputs.version }}"
+            VER="${VER#v}"
+          else
+            VER="${CARGO_VER}"
+          fi
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+          echo "Packaging StagePulse v${VER}"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux native, cross-compile, and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libpipewire-0.3-dev \
+            libudev-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            pkg-config \
+            libclang-dev \
+            gcc-mingw-w64-i686 \
+            zsync
+
+      - name: Run workspace tests
+        run: cargo test --locked --workspace
+
+      - name: Build Linux release binary
+        run: cargo build --locked --release --bin stagepulse
+
+      - name: Build 32-bit Windows RBR FFB plugin DLL
+        run: bash plugins/rbr-stagepulse/build.sh
+
+      - name: Download nfpm, appimagetool, and FUSE3 type2-runtime
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/pkg-tools"
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
+            | tar -xz -C "${RUNNER_TEMP}/pkg-tools" nfpm
+          curl -fsSL -o "${RUNNER_TEMP}/pkg-tools/appimagetool" \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x "${RUNNER_TEMP}/pkg-tools/appimagetool"
+          curl -fsSL -o "${RUNNER_TEMP}/pkg-tools/runtime-x86_64" \
+            "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64"
+
+      - name: Build Linux packages (.deb, .rpm, .pkg.tar.zst, .AppImage)
+        env:
+          NFPM: ${{ runner.temp }}/pkg-tools/nfpm
+          APPIMAGETOOL: ${{ runner.temp }}/pkg-tools/appimagetool
+          APPIMAGE_RUNTIME_FILE: ${{ runner.temp }}/pkg-tools/runtime-x86_64
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          APPIMAGE_UPDATE_INFO: 'gh-releases-zsync|Detoii|StagePulse|latest|StagePulse-*-x86_64.AppImage.zsync'
+        run: |
+          bash packaging/linux/build-packages.sh --version "${{ steps.version.outputs.version }}"
+
+      - name: Upload RBR plugin DLL for Windows job
+        uses: actions/upload-artifact@v4
+        with:
+          name: rbr-plugin-dll
+          path: 'plugins/rbr-stagepulse/dist/StagePulse Plugin.dll'
+          if-no-files-found: error
+
+      - name: Upload Linux release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release-assets
+          path: |
+            dist/linux/*
+            !dist/linux/SHA256SUMS.txt
+          if-no-files-found: error
+
+  build-windows:
+    name: Build & Package (Windows x86_64)
+    needs: [build-linux]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Download 32-bit RBR plugin DLL
+        uses: actions/download-artifact@v4
+        with:
+          name: rbr-plugin-dll
+          path: plugins/rbr-stagepulse/dist
+
+      - name: Run workspace tests
+        run: cargo test --locked --workspace
+
+      - name: Build Windows release binary
+        run: cargo build --locked --release --bin stagepulse
+
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          $iscc = @(
+            (Get-Command iscc -ErrorAction SilentlyContinue | ForEach-Object { $_.Source }),
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Test-Path $_) } | Select-Object -First 1
+          if ($null -eq $iscc) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build Windows portable ZIP and installer
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File packaging/windows/build-packages.ps1 -Version "${{ needs.build-linux.outputs.version }}"
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          path: |
+            dist/windows/*.zip
+            dist/windows/*.exe
+          if-no-files-found: error
+
+  publish-release:
+    name: Create Draft GitHub Release
+    needs: [build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-staging
+
+      - name: Assemble release assets and SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp release-staging/linux-release-assets/* release-assets/
+          cp release-staging/windows-release-assets/* release-assets/
+          (
+            cd release-assets
+            sha256sum -- * > SHA256SUMS.txt
+          )
+          ls -lh release-assets
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'release-assets/*'
+
+      - name: Create draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > release-notes.md << 'EOF'
+          ### Downloads
+          - **Windows:** `StagePulse-*-windows-x86_64-setup.exe` (installer with optional RBR plugin copy) or `StagePulse-*-windows-x86_64.zip` (portable).
+          - **Linux (AppImage — Arch / SteamOS / Bazzite / universal):** `StagePulse-*-x86_64.AppImage` — includes embedded GitHub `zsync` update metadata (`.upd_info` + `.zsync`) and `X-AppImage-Version` for automatic delta updates in AppImage managers such as **Gear Lever** (leave **Source** set to **Default**) and **AppImageUpdate**.
+          - **Linux (native packages):** `.deb` (Debian/Ubuntu/Mint/Pop!_OS), `.rpm` (Fedora/Nobara/openSUSE), and `.pkg.tar.zst` (Arch/CachyOS/EndeavourOS via `sudo pacman -U`). Native packages automatically install the DualSense udev rules, desktop entry, and `/usr/share/stagepulse/StagePulse Plugin.dll`.
+          - **Optional 32-bit RBR FFB plugin:** `StagePulse Plugin.dll` is bundled in the Windows/Linux packages and also attached standalone above for manual copy into RBR's `Plugins/` folder.
+
+          Verify downloads with `SHA256SUMS.txt` or GitHub Artifact Attestations. See [First Run & Troubleshooting](https://github.com/Detoii/StagePulse/blob/main/docs/getting_started.md) for setup instructions.
+          EOF
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --draft \
+            --title "StagePulse ${GITHUB_REF_NAME}" \
+            --notes-file release-notes.md \
+            --generate-notes

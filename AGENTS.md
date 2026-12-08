@@ -4,7 +4,8 @@ Cross-platform (Linux & Windows) Rust + `egui` procedural 4-ch DualSense / DualS
 
 ## Key Reference Docs
 - [docs/architecture.md](docs/architecture.md) — System architecture, threading model, HUD/tactile physics spec, and DSX v3 wire protocol.
-- [docs/dualsense_hil_report.md](docs/dualsense_hil_report.md) — Hardware-in-the-loop (HIL) DualSense Edge VCM measurements (frequency response, stiction deadzone, latency budget, Proton HID keepalive discovery, and stage replay benchmarks).
+- [docs/dualsense_hil_report.md](docs/dualsense_hil_report.md) — Hardware-in-the-loop (HIL) DualSense Edge VCM measurements (frequency response, stiction deadzone, latency budget, Proton HID keepalive discovery, PipeWire low-FIFO bounce, DSX v3 vs. Native Direct USB parity, and stage replay benchmarks).
+- [docs/compatibility_matrix.md](docs/compatibility_matrix.md) — Tested compatibility matrix & release acceptance record covering Standard DualSense vs. Edge, Windows/Linux, USB/Bluetooth, DSX versions, display systems, and fault-recovery/lifecycle scenarios (unplug/replug, suspend/resume, game restart, exit cleanup).
 - [docs/rbr_telemetry_and_recordings.md](docs/rbr_telemetry_and_recordings.md) — `.simrec` binary, `.imu.csv`, and `.ffb.csv` schemas, exact 664-byte RBR NGP UDP struct offsets/sign conventions/quirks, surface & impact thresholds, empirical car/drivetrain/tire fingerprints across 22 baseline local recordings, and Python analysis snippets.
 - [docs/rbr_ffb_and_lateral_dynamics.md](docs/rbr_ffb_and_lateral_dynamics.md) — Reverse-engineered RBR/NGP FFB physics pipeline (`car + 0xAEC`, NGP `1 - 0.975^x` curve, DirectInput `DICONSTANTFORCE`), verified UDP yaw/lateral sign conventions, online bicycle-model understeer/oversteer benchmarks across 22 baseline recordings, and the `StagePulsePlugin.dll` (`:6777`) / Linux `process_vm_readv` FFB bridge.
 

@@ -56,7 +56,7 @@ Some additional regression checks validate against local, ignored `recordings\*.
 
 ## 3. Headless diagnostics & HIL
 
-Close the GUI first so HID and audio are free.
+Close the GUI first so HID and audio are free. `--hil-characterize` and `--hil-replay` accept an optional `--backend auto|native|dsx|udp` override.
 
 ```powershell
 .\target\release\stagepulse.exe --self-check
@@ -87,6 +87,16 @@ New-Item -ItemType Directory -Force dist | Out-Null
 zig cc -target x86-windows-gnu -shared -O2 -s -Wall -Wextra -o "dist\StagePulse Plugin.dll" stagepulse_rbr_plugin.c -lws2_32 -lwinmm
 ```
 
+### Packaging Windows releases locally
+
+To build the portable `.zip` and (when Inno Setup 6 is installed) the `StagePulse-*-windows-x86_64-setup.exe` installer into `dist\windows\`:
+
+```powershell
+pwsh -NoProfile -File packaging\windows\build-packages.ps1 -Build
+```
+
+Tagged releases (`v*.*.*`) build both artifacts automatically in `.github/workflows/release.yml` using the 32-bit `StagePulse Plugin.dll` built in the Linux job.
+
 ## 5. Troubleshooting
 
 - `link.exe not found` / `LNK1181`: the C++ build tools workload is missing. Re-run the VS Build Tools installer.
@@ -97,4 +107,4 @@ zig cc -target x86-windows-gnu -shared -O2 -s -Wall -Wextra -o "dist\StagePulse 
   - **`DSX Legacy UDP (:6969)`:** Required for older DSX `3.1.x` builds (which do not expose `\\.\pipe\DSX.Mod.v1`); enable **Incoming UDP (`use_incoming_udp`)** in DSX.
 - HUD overlay missing: it uses a transparent click-through viewport. Run RBR in borderless/windowed mode, not exclusive fullscreen.
 
-For the complete setup and symptom checklist, see [First Run & Troubleshooting](getting_started.md). Linux users should use the [Linux build guide](building_linux.md).
+For the complete setup and symptom checklist, see [First Run & Troubleshooting](getting_started.md). For tested vs. open Windows/Linux combinations and release sign-off criteria, see the [Tested Compatibility Matrix](compatibility_matrix.md). Linux users should use the [Linux build guide](building_linux.md).

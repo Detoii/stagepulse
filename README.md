@@ -16,6 +16,7 @@
 - **Built-In Bench, IMU Calibration Lab & `.simrec` Replay:** 7 wheel patterns, 60 s stepped-sine, instant corner pulses, automated VCM resonance sweep using the controller's onboard IMU, and synchronized `.simrec` + `.imu.csv` + `.ffb.csv` stage recording/replay.
 
 ## Documentation
+- [Building & Running on Windows](docs/building_windows.md) — dependencies, build, HIL commands, RBR plugin setup
 - [Architecture & Protocol Blueprint](docs/architecture.md)
 - [DualSense Edge HIL Characterization Report](docs/dualsense_hil_report.md)
 - [RBR NGP Telemetry, Recording Formats & Car/Surface Findings](docs/rbr_telemetry_and_recordings.md)

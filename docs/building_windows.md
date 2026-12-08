@@ -1,0 +1,88 @@
+# Building & Running StagePulse on Windows
+
+StagePulse builds natively on Windows (`x86_64-pc-windows-msvc`). On Windows it uses `cpal` (WASAPI) for USB audio haptics and `hidapi` (`windows-native`) for HID. The Linux-only pieces (PipeWire, Wayland layer-shell, `libudev`, `process_vm_readv`) are not compiled.
+
+## 1. Dependencies
+
+| Dependency | Required | Purpose |
+|---|---|---|
+| Visual Studio 2022 Build Tools, "Desktop development with C++" workload (MSVC + Windows SDK) | Yes | Linker and C runtime for Rust's MSVC target |
+| Rust (via `rustup`), stable, **1.85+** (workspace uses `edition = "2024"`) | Yes | Compiler and cargo |
+| Git | Yes | Source control |
+| DualSense / DualSense Edge over **USB** | For live testing | Haptics are streamed as 4-ch USB audio |
+| Richard Burns Rally (NGP / RallySimFans) | For live testing | Telemetry source (UDP `:6776`) |
+| Zig **or** MinGW-w64 (`i686-w64-mingw32-gcc`) | Optional | Rebuild the 32-bit `StagePulsePlugin.dll` |
+| Python 3.12+ (standard library only) | Optional | Analysis snippets in `docs/rbr_telemetry_and_recordings.md` |
+
+No `cmake`, `clang`, or extra system libraries are needed on Windows.
+
+### Install with winget (PowerShell)
+
+```powershell
+winget install Git.Git
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+winget install Rustlang.Rustup
+# optional
+winget install zig.zig
+winget install Python.Python.3.13
+```
+
+Open a **new** terminal afterwards so `PATH` updates, then:
+
+```powershell
+rustup default stable
+rustup component add clippy
+rustc --version   # must be >= 1.85
+```
+
+> If `python` opens the Microsoft Store, disable the alias under Settings → Apps → Advanced app settings → App execution aliases, or delete the stubs in `%LOCALAPPDATA%\Microsoft\WindowsApps`.
+
+## 2. Build & test
+
+```powershell
+git clone https://github.com/Detoii/StagePulse
+cd StagePulse
+
+$env:RUSTFLAGS = "-D warnings"
+cargo check --workspace --all-targets
+Remove-Item Env:RUSTFLAGS
+cargo test --release --workspace
+cargo build --release --bin stagepulse
+```
+
+The binary is `target\release\stagepulse.exe`. Run it from the repo root so the relative `recordings\` directory resolves. Recordings (`*.simrec`, `*.imu.csv`, `*.ffb.csv`) are gitignored.
+
+Some tests validate the surface classifier against local `recordings\*.simrec`. These recordings are not in git and must be copied over from the Linux machine if you want those tests to run.
+
+## 3. Headless diagnostics & HIL
+
+Close the GUI first so HID and audio are free.
+
+```powershell
+.\target\release\stagepulse.exe --self-check
+.\target\release\stagepulse.exe --hil-characterize "recordings\hil_lab_run"
+.\target\release\stagepulse.exe --hil-replay "recordings\<file>.simrec" <start_s> <dur_s> "recordings\<out>.imu.csv"
+```
+
+## 4. RBR setup
+
+1. Enable the RBR NGP UDP telemetry output to `127.0.0.1:6776`.
+2. Optional FFB bridge: copy `plugins\rbr-stagepulse\dist\StagePulsePlugin.dll` into RBR's `Plugins\` folder. RBR is a 32-bit process, so this DLL **must be 32-bit**. The plugin serves `127.0.0.1:6777`.
+3. Do not edit `RichardBurnsRally.ini`.
+
+### Rebuilding the plugin on Windows
+
+`plugins/rbr-stagepulse/build.sh` needs bash and either `zig` or `i686-w64-mingw32-gcc`. Without bash, run the equivalent command from `plugins\rbr-stagepulse`:
+
+```powershell
+zig cc -target x86-windows-gnu -shared -O2 -s -Wall -Wextra -o dist\StagePulsePlugin.dll stagepulse_rbr_plugin.c -lws2_32 -lwinmm
+```
+
+## 5. Troubleshooting
+
+- `link.exe not found` / `LNK1181`: the C++ build tools workload is missing. Re-run the VS Build Tools installer.
+- `edition 2024 is unstable` or similar: Rust is older than 1.85. Run `rustup update stable`.
+- Haptics go silent in game: another app may hold the controller exclusively. Close DSX, Steam Input remapping, and DS4Windows.
+- HUD overlay missing: it uses a transparent click-through viewport. Run RBR in borderless/windowed mode, not exclusive fullscreen.
+
+Linux build notes are in the CI workflow (`.github/workflows/ci.yml`) and `AGENTS.md`.

@@ -1044,6 +1044,83 @@ pub fn parse_rbr_ngp_packet(
 
 const UDP_READ_TIMEOUT: Duration = Duration::from_millis(4);
 const MAX_BATCH_DRAIN: usize = 256;
+/// Granularity of the Windows first-read wait (see [`windows_recv_first`]).
+#[cfg(target_os = "windows")]
+const WINDOWS_RECV_SLICE: Duration = Duration::from_millis(1);
+
+/// Sleeps `dur` on a per-thread high-resolution waitable timer
+/// (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, Windows 10 1803+), which wakes with ~1 ms
+/// accuracy independent of the global timer resolution. `SO_RCVTIMEO`, `WaitForSingleObject`
+/// timeouts and `thread::sleep` otherwise quantize to the 15.6 ms tick when
+/// `timeBeginPeriod(1)` is not honored (e.g. windows-latest CI runners, VMs, headless
+/// sessions). Falls back to `thread::sleep` if the timer is unavailable.
+#[cfg(target_os = "windows")]
+fn windows_precise_sleep(dur: Duration) {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
+        TIMER_ALL_ACCESS, WaitForSingleObject,
+    };
+    use windows::core::PCWSTR;
+
+    struct Timer(Option<HANDLE>);
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            if let Some(h) = self.0.take() {
+                let _ = unsafe { CloseHandle(h) };
+            }
+        }
+    }
+    thread_local! {
+        static TIMER: Timer = Timer(unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+        }
+        .ok());
+    }
+
+    let waited = TIMER.with(|t| {
+        let Some(handle) = t.0 else { return false };
+        // Negative due time = relative, in 100 ns units.
+        let due = -((dur.as_nanos() / 100) as i64).max(1);
+        unsafe {
+            SetWaitableTimer(handle, &due, 0, None, None, false).is_ok()
+                && WaitForSingleObject(handle, 1000).0 == 0
+        }
+    });
+    if !waited {
+        std::thread::sleep(dur);
+    }
+}
+
+/// Windows replacement for the blocking `recv_from` + `SO_RCVTIMEO(4 ms)` first read:
+/// polls the non-blocking socket every [`WINDOWS_RECV_SLICE`] on the high-resolution timer
+/// until `UDP_READ_TIMEOUT` elapses, so idle snapshots keep their ~250 Hz cadence even when
+/// the system timer tick is 15.6 ms. Restores blocking mode before returning and reports a
+/// timeout as `WouldBlock`, matching the blocking path.
+#[cfg(target_os = "windows")]
+fn windows_recv_first(socket: &UdpSocket, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+    socket.set_nonblocking(true)?;
+    let deadline = Instant::now() + UDP_READ_TIMEOUT;
+    let result = loop {
+        match socket.recv_from(buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline {
+                    break Err(e);
+                }
+                windows_precise_sleep(WINDOWS_RECV_SLICE.min(deadline - now));
+            }
+            other => break other,
+        }
+    };
+    let _ = socket.set_nonblocking(false);
+    result
+}
 
 /// Non-blocking / timeout UDP receiver for 720.5 Hz RBR NGP packets with built-in UDP Relay.
 ///
@@ -1178,7 +1255,11 @@ impl RbrNgpReceiver {
         let mut batch_peak_crash = [0.0f32; 2];
 
         // First read uses short timeout (4 ms) so idle CPU stays low while keeping USB keepalive <= 8 ms and UI snapshots smooth
-        match self.socket.recv_from(&mut self.rx_buf) {
+        #[cfg(target_os = "windows")]
+        let first = windows_recv_first(&self.socket, &mut self.rx_buf);
+        #[cfg(not(target_os = "windows"))]
+        let first = self.socket.recv_from(&mut self.rx_buf);
+        match first {
             Ok((n, _)) => {
                 self.ingest_datagram(
                     n,

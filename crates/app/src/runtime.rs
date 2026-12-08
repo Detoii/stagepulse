@@ -23,7 +23,9 @@ use telemetry_ui::HudSnapshot;
 use tracing::{info, warn};
 
 mod device_io;
+mod recording;
 use device_io::{AudioRequest, ControllerFrame, DeviceIo, ImuSample};
+use recording::Recorder;
 
 pub enum RuntimeCommand {
     SetSource(GameId),
@@ -75,6 +77,7 @@ pub struct UiSharedSnapshot {
     pub sweep_results: Arc<Vec<SweepPoint>>,
     pub sweep_suggestion: Option<((f32, f32), (f32, f32), f32)>,
     pub recording_active: bool,
+    pub recording_error: Option<String>,
     pub rbr_ffb_source: RbrFfbSource,
 }
 
@@ -96,6 +99,7 @@ impl Default for UiSharedSnapshot {
             sweep_results: Arc::new(Vec::new()),
             sweep_suggestion: None,
             recording_active: false,
+            recording_error: None,
             rbr_ffb_source: RbrFfbSource::Disconnected,
         }
     }
@@ -273,7 +277,7 @@ fn list_recordings(directory: Option<&Path>) -> Vec<PathBuf> {
 struct ActiveRecording {
     path: PathBuf,
     writer: SimRecWriter,
-    imu_writer: Option<BufWriter<File>>,
+    imu_writer: BufWriter<File>,
     ffb_path: PathBuf,
     ffb_writer: Option<BufWriter<File>>,
     started_at: Instant,
@@ -314,7 +318,7 @@ impl ActiveRecording {
                 match SimRecWriter::create(&simrec_path) {
                     Ok(writer) => break writer,
                     Err(RecorderError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(e.to_string()),
+                    Err(e) => return Err(format!("Cannot create {}: {e}", simrec_path.display())),
                 }
             }
             suffix += 1;
@@ -322,14 +326,14 @@ impl ActiveRecording {
         };
         let imu_path = simrec_path.with_extension("imu.csv");
         let ffb_path = simrec_path.with_extension("ffb.csv");
-        let imu_writer = File::create_new(&imu_path).ok().map(|f| {
-            let mut bw = BufWriter::new(f);
-            let _ = writeln!(
-                bw,
-                "timestamp_ms,gyro_x,gyro_y,gyro_z,accel_x,accel_y,accel_z,accel_mag,l2_raw,r2_raw,left_vcm,right_vcm"
-            );
-            bw
-        });
+        let mut imu_writer = BufWriter::new(
+            File::create_new(&imu_path)
+                .map_err(|e| format!("Cannot create {}: {e}", imu_path.display()))?,
+        );
+        writeln!(
+            imu_writer,
+            "timestamp_ms,gyro_x,gyro_y,gyro_z,accel_x,accel_y,accel_z,accel_mag,l2_raw,r2_raw,left_vcm,right_vcm"
+        ).map_err(|e| format!("Cannot write {}: {e}", imu_path.display()))?;
         Ok(Self {
             path: simrec_path,
             writer,
@@ -343,56 +347,79 @@ impl ActiveRecording {
         })
     }
 
-    fn write_imu(&mut self, sample: &ImuSample) {
+    fn write_imu(&mut self, sample: &ImuSample) -> Result<(), String> {
         let Some(elapsed) = sample.captured_at.checked_duration_since(self.started_at) else {
-            return;
+            return Ok(());
         };
-        if let Some(w) = self.imu_writer.as_mut() {
-            let ms = elapsed.as_millis() as u64;
-            let fb = &sample.feedback;
-            let _ = writeln!(
-                w,
-                "{ms},{},{},{},{},{},{},{:.2},{},{},{:.4},{:.4}",
-                fb.gyro[0],
-                fb.gyro[1],
-                fb.gyro[2],
-                fb.accel[0],
-                fb.accel[1],
-                fb.accel[2],
-                fb.accel_magnitude(),
-                fb.l2_analog,
-                fb.r2_analog,
-                sample.left_vcm,
-                sample.right_vcm
-            );
-        }
+        let ms = elapsed.as_millis() as u64;
+        let fb = &sample.feedback;
+        writeln!(
+            self.imu_writer,
+            "{ms},{},{},{},{},{},{},{:.2},{},{},{:.4},{:.4}",
+            fb.gyro[0],
+            fb.gyro[1],
+            fb.gyro[2],
+            fb.accel[0],
+            fb.accel[1],
+            fb.accel[2],
+            fb.accel_magnitude(),
+            fb.l2_analog,
+            fb.r2_analog,
+            sample.left_vcm,
+            sample.right_vcm
+        )
+        .map_err(|e| {
+            format!(
+                "Cannot write {}: {e}",
+                self.path.with_extension("imu.csv").display()
+            )
+        })
     }
 
-    fn write_ffb(&mut self, sample: &RbrMemSample, total_steps: u32) {
+    fn write_ffb(&mut self, sample: &RbrMemSample, total_steps: u32) -> Result<(), String> {
         if self.ffb_writer.is_none() {
-            self.ffb_writer = File::create_new(&self.ffb_path).ok().map(|f| {
-                let mut bw = BufWriter::new(f);
-                let _ = writeln!(bw, "{FFB_CSV_HEADER}");
-                info!(
-                    "Recording synced RBR FFB/wheel sidecar to {}",
-                    self.ffb_path.display()
-                );
-                bw
-            });
+            let mut bw = BufWriter::new(
+                File::create_new(&self.ffb_path)
+                    .map_err(|e| format!("Cannot create {}: {e}", self.ffb_path.display()))?,
+            );
+            writeln!(bw, "{FFB_CSV_HEADER}")
+                .map_err(|e| format!("Cannot write {}: {e}", self.ffb_path.display()))?;
+            info!(
+                "Recording synced RBR FFB/wheel sidecar to {}",
+                self.ffb_path.display()
+            );
+            self.ffb_writer = Some(bw);
         }
         if let Some(w) = self.ffb_writer.as_mut() {
             let ms = self.started_at.elapsed().as_millis() as u64;
-            let _ = sample.write_csv_row(w, ms, total_steps);
+            sample
+                .write_csv_row(w, ms, total_steps)
+                .map_err(|e| format!("Cannot write {}: {e}", self.ffb_path.display()))?;
         }
+        Ok(())
     }
 
-    fn flush(&mut self) {
-        let _ = self.writer.flush();
-        if let Some(w) = self.imu_writer.as_mut() {
-            let _ = w.flush();
+    fn flush(&mut self) -> Result<(), String> {
+        // Attempt every stream even when an earlier flush fails.
+        let mut errors = Vec::new();
+        if let Err(e) = self.writer.flush() {
+            errors.push(format!("Cannot flush {}: {e}", self.path.display()));
         }
-        if let Some(w) = self.ffb_writer.as_mut() {
-            let _ = w.flush();
+        if let Err(e) = self.imu_writer.flush() {
+            errors.push(format!(
+                "Cannot flush {}: {e}",
+                self.path.with_extension("imu.csv").display()
+            ));
+        }
+        if let Some(w) = self.ffb_writer.as_mut()
+            && let Err(e) = w.flush()
+        {
+            errors.push(format!("Cannot flush {}: {e}", self.ffb_path.display()));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
         }
     }
 }
@@ -437,7 +464,7 @@ fn run_engine_loop(
     let mut rbr_udp = RbrUdpInput::default();
     rbr_udp.configure(init_cfg.rbr_udp_port, relays);
     let mut rbr_ffb = RbrFfbBridge::new(DEFAULT_RBR_FFB_PORT);
-    let mut recorder: Option<ActiveRecording> = None;
+    let mut recorder = Recorder::default();
 
     let mut last_tick = Instant::now();
     let mut last_ui_pub = Instant::now() - Duration::from_secs(1);
@@ -481,6 +508,7 @@ fn run_engine_loop(
                 RuntimeCommand::SetRecordingsDirectory(path) => {
                     // Open writers retain their original paths until the session ends.
                     recordings_dir = Some(path);
+                    recorder.error = None;
                     replay_files = Arc::new(list_recordings(recordings_dir.as_deref()));
                 }
                 RuntimeCommand::UpdateHapticConfig(cfg) => {
@@ -509,42 +537,35 @@ fn run_engine_loop(
                     rbr_udp.configure(port, relays);
                 }
                 RuntimeCommand::ToggleRecording => {
-                    if let Some(mut rec) = recorder.take() {
-                        rec.flush();
+                    if recorder.is_active() {
+                        if recorder.stop() {
+                            info!("Stopped .simrec + .imu.csv recording");
+                        }
                         replay_files = Arc::new(list_recordings(recordings_dir.as_deref()));
-                        info!("Stopped .simrec + .imu.csv recording");
                     } else {
                         let ts = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs())
                             .unwrap_or_else(|_| start_time.elapsed().as_secs());
                         let fname = format!("stagepulse_session_{ts}.simrec");
-                        match ActiveRecording::open(
+                        recorder.start(
                             recordings_dir.as_deref(),
                             &fname,
                             Instant::now(),
                             None,
                             false,
-                        ) {
-                            Ok(rec) => {
-                                info!(
-                                    "Started manual recording to {} (+ .imu.csv)",
-                                    rec.path.display()
-                                );
-                                recorder = Some(rec);
-                            }
-                            Err(e) => warn!("Failed to start recording: {e}"),
-                        }
+                        );
                     }
                 }
                 RuntimeCommand::SetAutoRecord(enabled) => {
                     auto_record_live = enabled;
-                    if !enabled && recorder.as_ref().is_some_and(|r| r.is_auto) {
-                        if let Some(mut rec) = recorder.take() {
-                            rec.flush();
-                            replay_files = Arc::new(list_recordings(recordings_dir.as_deref()));
+                    if enabled {
+                        recorder.error = None;
+                    } else if recorder.is_auto() {
+                        if recorder.stop() {
                             info!("Stopped auto .simrec + .imu.csv recording");
                         }
+                        replay_files = Arc::new(list_recordings(recordings_dir.as_deref()));
                     }
                 }
             }
@@ -573,17 +594,14 @@ fn run_engine_loop(
                                 let stage_id = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
                                 let car_id =
                                     i32::from_le_bytes([raw[56], raw[57], raw[58], raw[59]]);
-                                let need_new = match &recorder {
-                                    None => true,
-                                    Some(rec) => {
-                                        rec.is_auto && rec.stage_car != Some((stage_id, car_id))
-                                    }
-                                };
-                                if need_new {
-                                    if let Some(mut old) = recorder.take() {
-                                        old.flush();
+                                if recorder.needs_auto_start((stage_id, car_id)) {
+                                    if recorder.is_active() {
+                                        let saved = recorder.stop();
                                         replay_files =
                                             Arc::new(list_recordings(recordings_dir.as_deref()));
+                                        if !saved {
+                                            continue;
+                                        }
                                         info!(
                                             "Auto-split .simrec + .imu.csv recording on stage/car change"
                                         );
@@ -594,50 +612,32 @@ fn run_engine_loop(
                                         .unwrap_or_else(|_| start_time.elapsed().as_secs());
                                     let fname =
                                         format!("rbr_stage{stage_id}_car{car_id}_{ts}.simrec");
-                                    match ActiveRecording::open(
+                                    recorder.start(
                                         recordings_dir.as_deref(),
                                         &fname,
                                         now,
                                         Some((stage_id, car_id)),
                                         true,
-                                    ) {
-                                        Ok(rec) => {
-                                            info!(
-                                                "Auto-recording live stage to {} (+ .imu.csv)",
-                                                rec.path.display()
-                                            );
-                                            recorder = Some(rec);
-                                        }
-                                        Err(e) => {
-                                            warn!("Failed to auto-create recording {fname}: {e}")
-                                        }
-                                    }
+                                    );
                                 }
                             }
-                            if let Some(rec) = recorder.as_mut() {
-                                let ms = rec.started_at.elapsed().as_millis() as u64;
-                                let _ = rec.writer.write_frame(ms, raw);
-                                rec.last_pkt_at = now;
-                            }
+                            recorder.write_frame(now, raw);
                         }
-                        if let Some(rec) = recorder.as_mut() {
+                        if recorder.is_active() {
                             let latest_steps = batch
                                 .last()
                                 .filter(|raw| raw.len() >= 4)
                                 .map(|raw| u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
                                 .unwrap_or(0);
                             if let Some(mem_sample) = ffb_sample.as_ref() {
-                                rec.write_ffb(mem_sample, latest_steps);
+                                recorder.write_ffb(mem_sample, latest_steps);
                             }
                         }
-                    } else if recorder.as_ref().is_some_and(|r| {
-                        r.is_auto && r.last_pkt_at.elapsed() > Duration::from_secs(5)
-                    }) {
-                        if let Some(mut rec) = recorder.take() {
-                            rec.flush();
-                            replay_files = Arc::new(list_recordings(recordings_dir.as_deref()));
+                    } else if recorder.is_idle(Instant::now()) {
+                        if recorder.stop() {
                             info!("Auto-saved .simrec + .imu.csv recording after 5s idle");
                         }
+                        replay_files = Arc::new(list_recordings(recordings_dir.as_deref()));
                     }
                     snap
                 } else {
@@ -679,16 +679,14 @@ fn run_engine_loop(
 
         // IMU samples retain their acquisition time and meter values across worker handoff.
         while let Ok(sample) = devices.imu.try_recv() {
-            if let Some(rec) = recorder.as_mut() {
-                rec.write_imu(&sample);
-            }
+            recorder.write_imu(&sample);
         }
         devices.controller_tx.write(ControllerFrame {
             telemetry: telem,
             config: Arc::clone(&ctrl_cfg),
             haptics: effective_haptic,
             audio_connected: audio_status.health.connected,
-            record_imu: recorder.is_some(),
+            record_imu: recorder.is_active(),
         });
 
         let pub_now = Instant::now();
@@ -747,7 +745,8 @@ fn run_engine_loop(
                 sweep_progress: sweep.progress(),
                 sweep_results: Arc::clone(&sweep_results),
                 sweep_suggestion: sweep.suggest_calibration(),
-                recording_active: recorder.is_some(),
+                recording_active: recorder.is_active(),
+                recording_error: recorder.error.clone(),
                 rbr_ffb_source: rbr_ffb.source(),
             });
         }
@@ -761,9 +760,12 @@ fn run_engine_loop(
     }
 
     info!("Shutting down StagePulse engine — stopping device workers");
-    if let Some(mut rec) = recorder.take() {
-        rec.flush();
-    }
+    recorder.stop();
+    // Preserve shutdown flush failures for the final snapshot as well as the log.
+    let final_snapshot = ui_tx.input_buffer_mut();
+    final_snapshot.recording_active = false;
+    final_snapshot.recording_error = recorder.error;
+    ui_tx.publish();
 }
 
 #[inline]
@@ -827,6 +829,75 @@ mod tests {
     }
 
     #[test]
+    fn recording_errors_reach_ui_and_clear_after_successful_retry() {
+        let directory = RecordingTestDirectory::new();
+        let blocked_path = directory.0.join("file-instead-of-directory");
+        std::fs::write(&blocked_path, b"occupied").unwrap();
+        let config = AppConfig {
+            rbr_udp_port: 0,
+            recordings_dir: Some(blocked_path),
+            auto_record_live: false,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let devices = DeviceIo::spawn_with(&config, Arc::clone(&shutdown), start, |_| {}, |_| {});
+        let (cmd_tx, cmd_rx) = bounded(128);
+        let (ui_tx, ui_rx) = triple_buffer::triple_buffer(&UiSharedSnapshot::default());
+        let (hud_tx, hud_rx) = triple_buffer::triple_buffer(&HudSnapshot::default());
+        let trace_ring = Arc::new(Mutex::new(VecDeque::new()));
+        let trace = Arc::clone(&trace_ring);
+        let stop = Arc::clone(&shutdown);
+        let worker = thread::spawn(move || {
+            run_engine_loop(config, cmd_rx, ui_tx, hud_tx, trace, start, stop, devices);
+        });
+        let mut runtime = StagePulseRuntime {
+            cmd_tx,
+            ui_rx,
+            hud_rx: Some(hud_rx),
+            start_time: start,
+            trace_ring,
+            shutdown_flag: shutdown,
+            worker: Some(worker),
+        };
+        runtime
+            .cmd_tx
+            .send(RuntimeCommand::ToggleRecording)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snapshot = runtime.ui_rx.read();
+            if let Some(error) = &snapshot.recording_error {
+                assert!(error.contains("file-instead-of-directory"), "{error}");
+                assert!(!snapshot.recording_active);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "recording error never reached UI"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        runtime
+            .cmd_tx
+            .send(RuntimeCommand::SetRecordingsDirectory(directory.0.clone()))
+            .unwrap();
+        runtime
+            .cmd_tx
+            .send(RuntimeCommand::ToggleRecording)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !runtime.ui_rx.read().recording_active {
+            assert!(Instant::now() < deadline, "recording retry never started");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(runtime.ui_rx.read().recording_error.is_none());
+        runtime.shutdown();
+        assert!(!runtime.ui_rx.read().recording_active);
+        assert!(runtime.ui_rx.read().recording_error.is_none());
+    }
+
+    #[test]
     fn same_second_recordings_preserve_captures_and_matching_sidecars() {
         let directory = RecordingTestDirectory::new();
         let mut captures = Vec::new();
@@ -860,9 +931,11 @@ mod tests {
                     feedback: platform_io::InputFeedback::default(),
                     left_vcm: f32::from(index),
                     right_vcm: 0.0,
-                });
-                rec.write_ffb(&RbrMemSample::default(), u32::from(index));
-                rec.flush();
+                })
+                .unwrap();
+                rec.write_ffb(&RbrMemSample::default(), u32::from(index))
+                    .unwrap();
+                rec.flush().unwrap();
                 let paths = [
                     rec.path.clone(),
                     rec.path.with_extension("imu.csv"),
@@ -912,8 +985,8 @@ mod tests {
         assert!(!directory.0.join("session_1.simrec").exists());
         // A sidecar introduced after reserving the basename must also remain untouched.
         std::fs::write(&rec.ffb_path, b"late sidecar").unwrap();
-        rec.write_ffb(&RbrMemSample::default(), 0);
-        rec.flush();
+        assert!(rec.write_ffb(&RbrMemSample::default(), 0).is_err());
+        rec.flush().unwrap();
         assert_eq!(std::fs::read(&rec.ffb_path).unwrap(), b"late sidecar");
         for path in existing {
             assert_eq!(std::fs::read(path).unwrap(), b"previous capture");
@@ -937,7 +1010,7 @@ mod tests {
                             false,
                         )
                         .unwrap();
-                        rec.flush();
+                        rec.flush().unwrap();
                         rec.path.clone()
                     })
                 })

@@ -29,7 +29,12 @@ pub struct SimRecWriter {
 impl SimRecWriter {
     /// Creates a new recording, failing if the path already exists.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, RecorderError> {
-        let mut writer = BufWriter::new(File::create_new(path)?);
+        Self::from_file(File::create_new(path)?)
+    }
+
+    /// Starts a recording on an already opened file.
+    pub fn from_file(file: File) -> Result<Self, RecorderError> {
+        let mut writer = BufWriter::new(file);
         writer.write_all(MAGIC)?;
         writer.write_all(&VERSION.to_le_bytes())?;
         Ok(Self { writer })

@@ -643,6 +643,7 @@ impl eframe::App for StagePulseApp {
                     rbr_udp_listen_port: snap.rbr_udp_listen_port,
                     rbr_udp_error: snap.rbr_udp_error.as_deref(),
                     recording_active: snap.recording_active,
+                    recording_error: snap.recording_error.as_deref(),
                     auto_record_live: &mut host.cfg.auto_record_live,
                     recordings_dir_input: &mut host.recordings_dir_input,
                     recordings_dir_label: &recordings_dir_label,

@@ -74,6 +74,7 @@ fn tab_cards_fit_at_minimum_and_default_size() {
                 rbr_udp_listen_port: Some(6776),
                 rbr_udp_error: None,
                 recording_active: true,
+                recording_error: None,
                 auto_record_live: &mut true,
                 recordings_dir_input: &mut String::new(),
                 recordings_dir_label: "Default recordings folder",

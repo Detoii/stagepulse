@@ -104,6 +104,7 @@ pub struct UiRuntimeView<'a> {
     pub rbr_udp_listen_port: Option<u16>,
     pub rbr_udp_error: Option<&'a str>,
     pub recording_active: bool,
+    pub recording_error: Option<&'a str>,
     pub auto_record_live: &'a mut bool,
     pub recordings_dir_input: &'a mut String,
     pub recordings_dir_label: &'a str,
@@ -1323,6 +1324,11 @@ fn draw_diagnostics_tab(
 
         right.space_group();
         right.card("Recording & Replay", |ui| {
+            if let Some(error) = view.recording_error {
+                ui.colored_label(PALETTE.danger_text, error);
+                ui.muted_label("Check storage, then record manually, re-enable auto-record, or apply a folder to retry.");
+                ui.space_group();
+            }
             ui.label("Recordings directory");
             ui.add(
                 egui::TextEdit::singleline(view.recordings_dir_input)
@@ -1426,6 +1432,7 @@ mod tests {
             rbr_udp_listen_port: Some(6776),
             rbr_udp_error: None,
             recording_active: false,
+            recording_error: None,
             auto_record_live: &mut auto_record,
             recordings_dir_input: &mut String::new(),
             recordings_dir_label: "Default recordings folder",
@@ -1513,6 +1520,7 @@ mod tests {
             rbr_udp_listen_port: Some(6776),
             rbr_udp_error: None,
             recording_active: false,
+            recording_error: None,
             auto_record_live: &mut auto_record,
             recordings_dir_input: &mut String::new(),
             recordings_dir_label: "Default recordings folder",

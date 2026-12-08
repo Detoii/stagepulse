@@ -14,6 +14,12 @@ pub struct Packet {
     pub instructions: Vec<Instruction>,
 }
 
+impl Packet {
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        serde_json::from_slice(bytes)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instruction {
     #[serde(rename = "Type")]

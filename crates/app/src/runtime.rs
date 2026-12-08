@@ -178,6 +178,49 @@ pub fn parse_relay_csv(csv: &str) -> Vec<SocketAddr> {
         .collect()
 }
 
+/// RAII guard raising Windows timer resolution to 1 ms (`timeBeginPeriod(1)`) so
+/// `NON_RBR_LOOP_SLEEP` (4 ms) and `RbrNgpReceiver`'s 4 ms `SO_RCVTIMEO` wake at
+/// ~250 Hz instead of quantizing to the default 15.6 ms (64 Hz) Windows tick.
+/// No-op on non-Windows targets.
+struct HighResTimerGuard {
+    #[cfg(target_os = "windows")]
+    active: bool,
+}
+
+impl HighResTimerGuard {
+    fn acquire_1ms() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "winmm")]
+            unsafe extern "system" {
+                fn timeBeginPeriod(u_period: u32) -> u32;
+            }
+            const TIMERR_NOERROR: u32 = 0;
+            let active = unsafe { timeBeginPeriod(1) } == TIMERR_NOERROR;
+            Self { active }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if self.active {
+            #[link(name = "winmm")]
+            unsafe extern "system" {
+                fn timeEndPeriod(u_period: u32) -> u32;
+            }
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 fn run_engine_loop(
     init_cfg: AppConfig,
     cmd_rx: Receiver<RuntimeCommand>,
@@ -187,6 +230,7 @@ fn run_engine_loop(
     start_time: Instant,
     shutdown: Arc<AtomicBool>,
 ) {
+    let _timer_guard = HighResTimerGuard::acquire_1ms();
     let mut haptic_cfg = init_cfg.haptics;
     let mut ctrl_cfg = init_cfg.controller;
     let mut active_source = GameId::RbrNgp;
@@ -710,6 +754,7 @@ mod tests {
         rx: &mut RbrNgpReceiver,
         duration: Duration,
     ) -> (Vec<f64>, usize, usize) {
+        let _timer_guard = HighResTimerGuard::acquire_1ms();
         let (mut hud_tx, mut hud_rx) = triple_buffer::triple_buffer(&HudSnapshot::default());
         let start = Instant::now();
         let mut last_ui_pub = start - Duration::from_secs(1);

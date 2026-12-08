@@ -1357,7 +1357,7 @@ mod tests {
         let sink_addr = sink.local_addr().unwrap();
 
         let mut rx = RbrNgpReceiver::bind(0, vec![sink_addr]).unwrap();
-        let rx_addr = rx.socket.local_addr().unwrap();
+        let rx_addr = std::net::SocketAddr::from(([127, 0, 0, 1], rx.local_addr().unwrap().port()));
 
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let mut raw = zero_raw_packet();

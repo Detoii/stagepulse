@@ -17,7 +17,11 @@ pub use pipe_client::{
     DsxV3Client, detect_dsx_endpoint_available, detect_dsx_linux_socket, detect_dsx_proxy_active,
     detect_dsx_windows_pipe,
 };
-pub use udp_client::DsxLegacyUdpClient;
+pub use udp_client::{
+    DEFAULT_DSX_UDP_PORT, DsxLegacyUdpClient, candidate_dsx_udp_ports,
+    candidate_dsx_udp_ports_with_override, dsx_udp_port_file_path, parse_dsx_udp_port,
+    read_dsx_udp_port_file,
+};
 
 use thiserror::Error;
 

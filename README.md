@@ -2,7 +2,7 @@
 
 **Cross-platform DualSense / DualSense Edge procedural haptics, adaptive triggers, and grip/chassis HUD for rally & racing simulators.**
 
-*Works with DSX* — runs natively (zero external apps on Windows & Linux) **or** alongside Steam DSX v3 (`DSX.Mod.v1` Named Pipe / Unix Socket) & Legacy DSX v2 UDP for virtual Xbox 360 emulation and wireless Bluetooth haptics + 3.5 mm audio.
+*Works with DSX* — runs natively (zero external apps on Windows & Linux) **or** alongside Steam DSX (`DSX.Mod.v1` Named Pipe on Windows DSX **3.2 Beta (`3.2.0.13+`, Steam `beta` branch)** with **Mod system** enabled, or DSX Linux Unix Socket; Legacy DSX UDP `:6969` for `3.1.x`) for virtual Xbox 360 emulation and wireless Bluetooth haptics + 3.5 mm audio.
 
 ## Flagship Sim & Extensibility
 - **Flagship adapter:** Richard Burns Rally (NGP / RallySimFans) UDP telemetry (`:6776`, plus built-in UDP relay forwarder for SimHub & dashboards)

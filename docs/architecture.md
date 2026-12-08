@@ -94,8 +94,8 @@ pub enum BackendPreference {
 
 ### Important DSX Compatibility Engineering Details
 1. **Official DSX v3 Mod System (`DSX.Mod.v1`):**
-   - Paliverse's Steam DSX v3 moved third-party mods from unauthenticated UDP to the authenticated **`DSX.Mod.v1`** Windows Named Pipe protocol (documented in `Paliverse/DSX` under `Mod System (DSX v3)`).
-   - Supporting `DSX.Mod.v1` as a first-class backend ensures compliance for listing/promoting on the **DSX Mods** page, clean connection status/handshake feedback, and reliable trigger/LED updates alongside DSX's Xbox 360 emulation and BT audio/haptics.
+   - Paliverse's DSX Engine architecture (**Windows DSX 3.2 Beta `3.2.0.13+`** on Steam's `beta` branch, plus DSX Linux beta) adds the **`DSX.Mod.v1`** IPC protocol (`Mod System (DSX v3)` in `Paliverse/DSX`) alongside transitional Legacy UDP (`:6969`). Earlier Windows `3.1.x` builds (`3.1.7.0` and below) only expose Legacy UDP (`use_incoming_udp`, instruction types `0..=8`) and do not create `\\.\pipe\DSX.Mod.v1`.
+   - Supporting `DSX.Mod.v1` as a first-class backend ensures compliance for listing/promoting on the **DSX Mods** page, clean connection status/handshake feedback, `Type=9`/`Type=10` rumble & haptics fallback, and reliable trigger/LED updates alongside DSX's Xbox 360 emulation and BT audio/haptics.
 2. **Bypassing WAV File IPC Even in DSX Mode:**
    - Rather than copying Aaron Fang's fragile WAV-path UDP instructions (`type = 20/21`, which deadlocked in `DSX.exe` v38 and was removed in DualSenseY v59), our procedural PCM synth streams directly to the selected 4-channel audio sink—either the physical DualSense USB device or **DSX v3's virtual DualSense audio device** (which DSX itself forwards over Bluetooth along with 3.5 mm jack audio!).
    - Keep a **DSX Rumble API fallback** toggle so users who don't enable DSX virtual audio still get smooth proportional haptics out of the box.
@@ -217,9 +217,9 @@ stagepulse/
 ## 7. `DSX.Mod.v1` Cross-Platform Wire Protocol Reference
 
 1. **Transports (Identical Framing on Both OSes):**
-   - **Windows:** Named Pipe `\\.\pipe\DSX.Mod.v1` — official SDK authenticates server process via `WinVerifyTrust` against Paliverse publisher cert thumbprint `0691743431BBA4BA653CFC51DB5AD257134B7FE3` (`TokenImpersonationLevel.Identification`, fail-closed).
+   - **Windows:** Named Pipe `\\.\pipe\DSX.Mod.v1` (requires **DSX 3.2 Beta `3.2.0.13+`**, Steam `beta` branch, with **Mods > Mod system / `use_mod_pipe`** enabled). Paliverse's official C# SDK performs optional one-way client-side verification of the server via `WinVerifyTrust` against Paliverse publisher cert thumbprint `0691743431BBA4BA653CFC51DB5AD257134B7FE3` (`TokenImpersonationLevel.Identification`, fail-closed); the DSX server itself does **not** require client authentication, so `dsx-bridge` communicates directly without it (adding `WinVerifyTrust` is optional client hardening against pipe spoofing).
    - **Linux:** Unix Domain Socket `$XDG_RUNTIME_DIR/dsx-linux/DSX.Mod.v1.sock` (mode `0600` inside `0700` dir; verify peer UID via `SO_PEERCRED`).
-   - **Legacy fallback:** UDP `127.0.0.1:6969` (unauthenticated, same JSON instruction schema).
+   - **Legacy fallback:** UDP `127.0.0.1:6969` (unauthenticated, same JSON instruction schema; requires `use_incoming_udp` in DSX, and is the only mod transport on pre-3.2 Windows `3.1.x` builds).
 2. **Exact Framing & Limits:**
    - Request & response: **`u32` little-endian byte length** (`1..=65_507`) followed by exact **UTF-8 JSON**.
    - Sequential request/response per open connection (max 128 instructions/packet, max 64 params/instruction, JSON depth ≤ 16).

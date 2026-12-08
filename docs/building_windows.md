@@ -82,7 +82,10 @@ zig cc -target x86-windows-gnu -shared -O2 -s -Wall -Wextra -o dist\StagePulsePl
 
 - `link.exe not found` / `LNK1181`: the C++ build tools workload is missing. Re-run the VS Build Tools installer.
 - `edition 2024 is unstable` or similar: Rust is older than 1.85. Run `rustup update stable`.
-- Haptics go silent in game: another app may hold the controller exclusively. Close DSX, Steam Input remapping, and DS4Windows.
+- Haptics go silent in game: another app may hold the controller exclusively. Close DSX, Steam Input remapping, and DS4Windows — or, if running alongside DSX, see DSX backend setup below.
+- Using DSX on Windows:
+  - **`DSX v3 (DSX.Mod.v1)` / `Auto`:** Verified with Steam **DSX 3.2 Beta (`3.2.0.13+`, Steam `beta` branch)** with **Mod system (`use_mod_pipe`)** enabled in DSX.
+  - **`DSX Legacy UDP (:6969)`:** Required for older DSX `3.1.x` builds (which do not expose `\\.\pipe\DSX.Mod.v1`); enable **Incoming UDP (`use_incoming_udp`)** in DSX.
 - HUD overlay missing: it uses a transparent click-through viewport. Run RBR in borderless/windowed mode, not exclusive fullscreen.
 
 Linux build notes are in the CI workflow (`.github/workflows/ci.yml`) and `AGENTS.md`.

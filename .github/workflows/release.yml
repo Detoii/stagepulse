@@ -202,6 +202,7 @@ jobs:
           Verify downloads with `SHA256SUMS.txt` or GitHub Artifact Attestations. See [First Run & Troubleshooting](https://github.com/Detoii/StagePulse/blob/main/docs/getting_started.md) for setup instructions.
           EOF
           gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --repo "$GITHUB_REPOSITORY" \
             --draft \
             --title "StagePulse ${GITHUB_REF_NAME}" \
             --notes-file release-notes.md \

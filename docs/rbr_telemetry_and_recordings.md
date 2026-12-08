@@ -4,9 +4,18 @@ Reference guide for analyzing StagePulse recordings and working with Richard Bur
 
 ---
 
-## 1. Recording File Formats (`recordings/`)
+## 1. Recording Storage & File Formats
 
-When `auto_record_live = true` (or manual Record is active), StagePulse writes a paired `.simrec` + `.imu.csv` into `recordings/` using a shared monotonic millisecond clock (`started_at.elapsed().as_millis()`). Live auto-recordings flush and close after **5 s** of UDP idle, and are named `rbr_stage<stage_id>_car<car_id>_<timestamp>.simrec` + `.imu.csv`.
+Live recordings use a per-user folder, independently of the working directory:
+
+| OS | Default recordings directory |
+|---|---|
+| Linux | `$XDG_DATA_HOME/stagepulse/recordings`, defaulting to `~/.local/share/stagepulse/recordings` when unset or empty |
+| Windows | `%LOCALAPPDATA%\Detoii\StagePulse\data\recordings` |
+
+An absolute `recordings_dir` override in `config.toml` applies to both manual and automatic recording, replay discovery, and HIL commands with omitted output paths. Use **Overlay & Diagnostics → Recording & Replay** to apply a folder, restore the default, or open it in your file manager; click **Save Config** to persist the choice. The [recording storage guide](getting_started.md#recording-storage) includes TOML examples and migration instructions. Existing sessions are not moved automatically, and an active recording finishes in its original folder after a directory change. Replay discovery lists `.simrec` files directly in the selected folder; it does not also search the checkout or current directory.
+
+When `auto_record_live = true` (or manual Record is active), StagePulse writes a paired `.simrec` + `.imu.csv` into the selected folder using a shared monotonic millisecond clock (`started_at.elapsed().as_millis()`). Live auto-recordings split on stage/car change and flush and close after **5 s** of UDP idle. They are named `rbr_stage<stage_id>_car<car_id>_<timestamp>.simrec` + `.imu.csv`; manual recordings use `stagepulse_session_<timestamp>.simrec` + `.imu.csv`. A `.ffb.csv` sidecar is created when FFB samples are available (see §1.3). Keep matching files together under their shared base filename so replay can load the FFB sidecar.
 
 ### 1.1 Binary `.simrec` Format (`crates/sim-telemetry/src/recorder.rs`)
 
@@ -184,6 +193,8 @@ Because `car.index` is always `6` in RSF, you can reliably infer **engine placem
 | **Mid/Balanced Long-Travel AWD** (WRC / Rally1 / Modern AWD) | **`46.7 – 48.8%`** | Dead-even (`222/223` G) | **`-0.3°C to +0.6°C`** (dead-even!) | `8,549` / 6-spd (`gear=7`) | **`0.109 .. 0.453`** | Near-50/50 weight, perfectly balanced 4-wheel tire temps/pressures, **~1.5× longer suspension droop (`0.45 m`)**, `194–202 km/h` gravel speeds |
 
 ### 5.1 Catalog of Recorded Stages in Local `recordings/`
+
+This catalog describes the original, ignored baseline files in the development checkout's `recordings/` folder. Optional regression tests still read those local fixtures and skip when absent. New live sessions use the user data folder or `recordings_dir` override described in §1.
 
 | Stage ID | Stage / Surface Notes | Recorded Car Archetypes | Observed `Jerk50` |
 |---:|---|---|---:|

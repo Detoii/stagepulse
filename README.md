@@ -13,6 +13,8 @@ Start with a DualSense or DualSense Edge connected over USB and an RBR installat
 
 The first-run guide also covers Bluetooth/DSX, sharing telemetry with SimHub, the optional RBR plugin, and troubleshooting.
 
+Recordings use your user data directory: `~/.local/share/stagepulse/recordings` on Linux (respecting `$XDG_DATA_HOME`) and `%LOCALAPPDATA%\Detoii\StagePulse\data\recordings` on Windows. Under **Overlay & Diagnostics → Recording & Replay**, choose a custom folder or click **Open recordings folder**. See [recording storage](docs/getting_started.md#recording-storage) for configuration and moving older sessions.
+
 ## Flagship Sim & Extensibility
 - **Flagship adapter:** Richard Burns Rally (NGP / RallySimFans) UDP telemetry (`:6776`, plus built-in UDP relay forwarder for SimHub & dashboards)
 - **Built for multi-sim growth:** Normalized `sim-telemetry` architecture ready for DiRT Rally 2.0, EA SPORTS WRC, Assetto Corsa, BeamNG, and more

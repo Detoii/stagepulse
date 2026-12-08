@@ -64,16 +64,36 @@ Return to **Live Telemetry**, select **Richard Burns Rally (NGP)** as the source
 
 Enable **HUD Overlay** if desired. On Windows/X11, use borderless or windowed RBR. Linux compositors with `wlr-layer-shell` use the native overlay; GNOME uses the viewport fallback, whose fullscreen placement/click-through behavior depends on the desktop. If the HUD is hidden, check RBR detection and **Hide When No RBR** in the overlay settings.
 
-Click **Save Config** to persist your choices. Settings live in the OS user config directory; the save confirmation shows the exact path. Linux normally uses `~/.config/stagepulse/config.toml`. Recording is optional: under **Overlay & Diagnostics → Recording & Replay**, enable **Auto-record live RBR runs** or use **Record .simrec Session**. Sessions and their `.imu.csv` / `.ffb.csv` sidecars use these default folders:
+Click **Save Config** to persist your choices. Settings live in the OS user config directory; the save confirmation shows the exact path. Linux normally uses `~/.config/stagepulse/config.toml`; Windows uses `%APPDATA%\Detoii\StagePulse\config\config.toml`.
+
+### Recording storage
+
+Recording is optional: under **Overlay & Diagnostics → Recording & Replay**, enable **Auto-record live RBR runs** or use **Record .simrec Session**. Sessions and their `.imu.csv` / `.ffb.csv` sidecars use these default folders, independently of the launch directory:
 
 | OS | Default recordings directory |
 |---|---|
-| Linux | `$XDG_DATA_HOME/stagepulse/recordings`, or `~/.local/share/stagepulse/recordings` when unset |
+| Linux | `$XDG_DATA_HOME/stagepulse/recordings`, or `~/.local/share/stagepulse/recordings` when unset or empty |
 | Windows | `%LOCALAPPDATA%\Detoii\StagePulse\data\recordings` |
 
-Enter an absolute path in **Recordings directory**, click **Apply Folder**, then **Save Config** to persist the override (`recordings_dir` in `config.toml`). **Use Default** restores the standard location; **Open recordings folder** opens the current folder in your file manager. Changing the folder refreshes replay discovery immediately; an active session finishes in its original folder. Existing files are not moved automatically: copy older recordings and their sidecars from the checkout's `recordings/` folder into the new folder, or select the old folder by its absolute path.
+Enter an absolute path in **Recordings directory**, click **Apply Folder**, then **Save Config** to persist the override. **Use Default** (or applying an empty field) restores the standard location; save the config to keep that choice. **Current folder** shows the applied location, and **Open recordings folder** creates it if necessary and opens it in your file manager (`xdg-open` on Linux, Explorer on Windows).
 
-HIL commands that omit an optional output path also use the configured recordings folder. Explicit CLI paths are used as supplied.
+To edit `config.toml` directly, quit StagePulse first and set the top-level `recordings_dir` key before any `[table]` headers. Use a full path, for example:
+
+```toml
+# Linux example
+recordings_dir = "/home/alex/Rally recordings"
+```
+
+```toml
+# Windows example: TOML single quotes preserve backslashes
+recordings_dir = 'D:\Rally recordings'
+```
+
+Omit the key to use the default. Relative paths and an empty string in the TOML setting are invalid; shell shortcuts such as `~`, `$HOME`, and `%LOCALAPPDATA%` are not expanded in a custom path.
+
+Changing the folder refreshes replay discovery immediately. The replay list reads `.simrec` files directly from the applied folder; an active recording finishes in its original folder, and subsequent sessions use the new one. Existing files are not moved automatically: copy older `.simrec` files and their matching `.imu.csv` / `.ffb.csv` sidecars from the checkout's `recordings/` folder into the new folder, keeping their shared filenames, or select the old folder by its absolute path.
+
+`--hil-dsx-verify` and `--hil-characterize` use the configured folder when their output path is omitted (`hil_dsx_verify.csv` and `hil_lab/`, respectively). The FIFO probes also default there (`hil_fifo_reopen.csv` and `hil_fifo_stability.csv`). `--hil-replay` requires explicit input and output paths. All explicit CLI paths are used as supplied; relative paths resolve from the terminal's working directory. See the [Linux](building_linux.md#headless-diagnostics-and-hil) and [Windows](building_windows.md#3-headless-diagnostics--hil) HIL examples.
 
 Closing the window normally hides StagePulse to the tray. Use **Quit StagePulse** in the app or tray menu to stop it and release controller/audio resources.
 

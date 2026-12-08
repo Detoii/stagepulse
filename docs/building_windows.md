@@ -50,7 +50,7 @@ cargo test --locked --release --workspace
 cargo build --locked --release --bin stagepulse
 ```
 
-The binary is `target\release\stagepulse.exe`. Run it from the repo root so the relative `recordings\` directory resolves. Recordings (`*.simrec`, `*.imu.csv`, `*.ffb.csv`) are gitignored.
+The binary is `target\release\stagepulse.exe`. Recordings and their `.imu.csv` / `.ffb.csv` sidecars default to `%LOCALAPPDATA%\Detoii\StagePulse\data\recordings`, independently of the launch directory. Under **Overlay & Diagnostics → Recording & Replay**, enter an absolute folder path and click **Apply Folder**, then **Save Config**, or use **Open recordings folder** to find your sessions. See [recording storage](getting_started.md#recording-storage) for the `recordings_dir` setting, restoring the default, and moving older files. Recording files remain gitignored if you keep them in the checkout.
 
 Some additional regression checks validate against local, ignored `recordings\*.simrec` files and skip when those files are absent. Continue with the [first-run guide](getting_started.md) for controller/audio setup, RSF telemetry, and a bench test before driving.
 
@@ -60,9 +60,17 @@ Close the GUI first so HID and audio are free.
 
 ```powershell
 .\target\release\stagepulse.exe --self-check
-.\target\release\stagepulse.exe --hil-characterize "recordings\hil_lab_run"
-.\target\release\stagepulse.exe --hil-replay "recordings\<file>.simrec" <start_s> <dur_s> "recordings\<out>.imu.csv"
+# Omitted output paths use the configured recordings folder
+.\target\release\stagepulse.exe --hil-dsx-verify
+.\target\release\stagepulse.exe --hil-characterize --backend native
+
+# Replay requires explicit paths. If you configured a custom folder,
+# set this variable to the Current folder shown in Recording & Replay instead.
+$recordingsDir = Join-Path $env:LOCALAPPDATA 'Detoii\StagePulse\data\recordings'
+.\target\release\stagepulse.exe --hil-replay "$recordingsDir\<file>.simrec" <start_s> <dur_s> "$recordingsDir\<out>.imu.csv" --backend native
 ```
+
+The first two HIL commands write `hil_dsx_verify.csv` and the `hil_lab\` subfolder, respectively. Explicit CLI paths are used as supplied; relative paths resolve from PowerShell's working directory.
 
 ## 4. RBR setup
 

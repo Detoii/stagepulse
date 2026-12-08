@@ -2,6 +2,8 @@
 
 All measurements were captured directly on a stationary **DualSense Edge** (`054c:0df2`, USB-C, PipeWire 4-ch 48 kHz F32LE direct sink, `QUANT=256`, `0` xruns, Adaptive Triggers **OFF**) using its onboard 1 kHz USB IMU (`8,192 LSB/g`) via the `--hil-characterize` lab harness ([hil_lab.rs](../crates/app/src/hil_lab.rs)) and real-stage `--hil-replay` verification.
 
+Paths such as `recordings/hil_lab_final/` below identify the original local artifacts at measurement time. Current recording storage uses the [per-user recordings folder or configured override](getting_started.md#recording-storage). HIL commands with omitted optional output paths use that folder; explicit paths, including both `--hil-replay` paths, are used as supplied.
+
 ---
 
 ## 1. Biggest Discovery: Proton/Wine `winedevice.exe` Periodic USB Audio-Haptics Muting

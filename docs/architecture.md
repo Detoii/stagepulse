@@ -283,7 +283,24 @@ Organized into **4 tabs** (`MainTab` in `telemetry-ui`):
 1. **Live Telemetry:** Large 4-corner grip/suspension view + rolling `egui_plot` waveforms (4-wheel slip + damper spikes + L/R VCM output).
 2. **Tactile Tuning & Profiles:** Preset selector (*Tarmac*, *Gravel*, *Snow*, *DualSense Edge* / *Standard*), Adaptive Trigger Philosophy selector, 3-layer Haptics mixer (Slip / Suspension / Surface gains + sidechain ducking slider), and RPM Shift Lightbar thresholds.
 3. **Bench & IMU Calibration:** 7 wheel patterns + 60 s stepped-sine + quick corner pulse buttons, plus the automated **40–180 Hz VCM Resonance Sweep** using the DualSense's onboard IMU.
-4. **Overlay & Diagnostics:** HUD preset/opacity/scale/anchor/target-monitor controls (live Wayland `wlr-layer-shell` margin sliders + Windows/X11 Lock/Unlock drag toggle), Backend selector (*Auto*, *Native Direct*, *DSX v3*, *DSX Legacy UDP*), PipeWire/WASAPI 4-ch sink picker, UDP Relay (`6776 → ...`), `.simrec` stage recorder/replayer, and `StagePulse Plugin.dll` / FFB bridge status.
+4. **Overlay & Diagnostics:** HUD preset/opacity/scale/anchor/target-monitor controls (live Wayland `wlr-layer-shell` margin sliders + Windows/X11 Lock/Unlock drag toggle), Backend selector (*Auto*, *Native Direct*, *DSX v3*, *DSX Legacy UDP*), PipeWire/WASAPI 4-ch sink picker, UDP Relay (`6776 → ...`), **Recording & Replay** controls (manual/automatic recording, configurable directory, **Open recordings folder**), and `StagePulse Plugin.dll` / FFB bridge status.
+
+### Recording Storage & Replay Discovery
+
+`AppConfig::recordings_dir()` (`crates/app/src/config.rs`) resolves the optional absolute `recordings_dir` override, or `ProjectDirs::from("io", "Detoii", "StagePulse").data_local_dir().join("recordings")`:
+
+| OS | Default recordings directory |
+|---|---|
+| Linux | `$XDG_DATA_HOME/stagepulse/recordings`, or `~/.local/share/stagepulse/recordings` when unset or empty |
+| Windows | `%LOCALAPPDATA%\Detoii\StagePulse\data\recordings` |
+
+The TOML key is omitted for the default; custom paths must be absolute. Resolution failures disable recording and replay discovery until a valid path is supplied, while the rest of the runtime continues. There is no fallback to the working directory. Configuration remains in the separate OS config directory (`ProjectDirs::config_dir()/config.toml`).
+
+Manual and automatic recordings create `.simrec`, `.imu.csv`, and optional `.ffb.csv` files together in the resolved folder. **Apply Folder** validates the path and creates the directory, then sends `RuntimeCommand::SetRecordingsDirectory` to the engine; replay discovery refreshes immediately, while existing writers retain their original paths until the session ends. **Use Default** clears the override, and **Save Config** persists the applied setting. **Open recordings folder** creates the applied folder if necessary and launches `xdg-open` on Linux or Explorer on Windows without a shell.
+
+`list_simrec_files(directory)` scans only the supplied folder for `.simrec` files. Existing checkout recordings are not migrated or included automatically; users can copy sessions and their matching sidecars into the selected folder or configure their old folder explicitly. Developer regression fixtures remain in the ignored checkout `recordings/` directory.
+
+HIL commands with optional output paths use the saved recordings setting when no output is supplied: `hil_dsx_verify.csv`, `hil_lab/`, `hil_fifo_reopen.csv`, and `hil_fifo_stability.csv`. `--hil-replay` requires explicit input and output paths. Explicit CLI paths are used as supplied, with relative paths resolved from the caller's working directory. See [recording storage](getting_started.md#recording-storage) for the user-facing configuration and migration steps.
 
 ---
 

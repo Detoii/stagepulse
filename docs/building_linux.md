@@ -32,7 +32,7 @@ cargo build --locked --release --bin stagepulse
 ./target/release/stagepulse
 ```
 
-Recordings default to `$XDG_DATA_HOME/stagepulse/recordings` (normally `~/.local/share/stagepulse/recordings`), regardless of the launch directory. Change the folder under **Overlay & Diagnostics → Recording & Replay**. Some additional regression checks use local, ignored recordings in the checkout and skip when those files are absent.
+Recordings and their `.imu.csv` / `.ffb.csv` sidecars default to `$XDG_DATA_HOME/stagepulse/recordings` (normally `~/.local/share/stagepulse/recordings`), regardless of the launch directory. Under **Overlay & Diagnostics → Recording & Replay**, enter an absolute folder path and click **Apply Folder**, then **Save Config**, or use **Open recordings folder** (requires `xdg-open`) to find your sessions. See [recording storage](getting_started.md#recording-storage) for the `recordings_dir` setting, restoring the default, and moving older files. Some additional regression checks use local, ignored recordings in the checkout and skip when those files are absent.
 
 ## Controller access
 
@@ -66,8 +66,16 @@ Quit the GUI first so controller/audio resources are free. The self-check report
 
 ```bash
 ./target/release/stagepulse --self-check
-./target/release/stagepulse --hil-characterize "recordings/hil_lab_run"
-./target/release/stagepulse --hil-replay "recordings/<file>.simrec" <start_s> <dur_s> "recordings/<out>.imu.csv"
+# Omitted output paths use the configured recordings folder
+./target/release/stagepulse --hil-dsx-verify
+./target/release/stagepulse --hil-characterize --backend native
+
+# Replay requires explicit paths. If you configured a custom folder,
+# set this variable to the Current folder shown in Recording & Replay instead.
+recordings_dir="${XDG_DATA_HOME:-$HOME/.local/share}/stagepulse/recordings"
+./target/release/stagepulse --hil-replay "$recordings_dir/<file>.simrec" <start_s> <dur_s> "$recordings_dir/<out>.imu.csv" --backend native
 ```
+
+The first two HIL commands write `hil_dsx_verify.csv` and the `hil_lab/` subfolder, respectively. Explicit CLI paths are used as supplied; relative paths resolve from the terminal's working directory.
 
 Do not manually edit `RichardBurnsRally.ini`. Enable UDP telemetry through the RSF launcher as described in the first-run guide.

@@ -17,6 +17,7 @@ Cross-platform (Linux & Windows) Rust + `egui` procedural 4-ch DualSense / DualS
   - Desktop entry: `~/.local/share/applications/stagepulse.desktop`.
   - Live config: `~/.config/stagepulse/config.toml` (keep `auto_record_live = true` unless the user asks to disable auto-recording).
   - Recordings: `$XDG_DATA_HOME/stagepulse/recordings` (normally `~/.local/share/stagepulse/recordings`), or the absolute `recordings_dir` override in config. Windows defaults to `%LOCALAPPDATA%\Detoii\StagePulse\data\recordings`.
+  - Storage controls and migration: [docs/getting_started.md#recording-storage](docs/getting_started.md#recording-storage). Existing files are not moved automatically; regression fixtures remain in the ignored checkout `recordings/` folder.
 
 ## Critical Hardware & Runtime Invariants
 - **PipeWire low-latency sizing (`crates/platform-io/src/audio.rs`):** Always use `buffer.requested()` (`pipewire` feature `v0_3_49`) so the callback writes 1 quantum (`5.33 ms` @ 256/48k) instead of overfilling the full buffer (`42.7 ms`).
@@ -33,6 +34,9 @@ cargo build --release --bin stagepulse
 
 # Headless diagnostics & Hardware-in-the-Loop (close GUI first so HID/audio are free)
 stagepulse --self-check
-stagepulse --hil-characterize "recordings/hil_lab_run"
-stagepulse --hil-replay "recordings/<file>.simrec" <start_s> <dur_s> "recordings/<out>.imu.csv"
+stagepulse --hil-dsx-verify
+stagepulse --hil-characterize --backend native
+stagepulse --hil-replay "<absolute-recordings-dir>/<file>.simrec" <start_s> <dur_s> "<absolute-recordings-dir>/<out>.imu.csv" --backend native
 ```
+
+Omitted optional HIL outputs use the saved recordings folder (`hil_dsx_verify.csv`, `hil_lab/`). `--hil-replay` requires explicit paths; relative CLI paths resolve from the terminal's working directory.

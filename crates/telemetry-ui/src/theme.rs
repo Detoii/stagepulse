@@ -13,9 +13,37 @@ use std::path::PathBuf;
 #[cfg(target_os = "windows")]
 use std::sync::{Arc, OnceLock};
 
-/// Named font family for genuine Semibold weight (Windows `seguisb.ttf`, falling back to
-/// `Proportional` on platforms without a dedicated semibold face).
+/// Named font family for genuine Semibold weight (Windows `CascadiaMono.ttf` `wght=640`,
+/// falling back to `Proportional` on platforms without a dedicated semibold face).
 pub const SEMIBOLD_FONT_FAMILY: &str = "semibold";
+
+/// Returns a font size snapped to `Cascadia Mono`'s exact integer pixel-advance grid at 1.0x DPI
+/// (`advance = 1200 / 2048 = 75 / 128 em`, so `cells * 128 / 75` gives `cells.000 px/char` with
+/// zero horizontal subpixel phase drift across long lines).
+#[cfg(target_os = "windows")]
+#[inline]
+pub const fn ui_size(default_px: f32) -> f32 {
+    // Map logical role sizes onto Cascadia Mono's exact integer cell advances:
+    //  7 px/char = 11.9467 px (tabs, buttons, body, small, mono)
+    //  8 px/char = 13.6533 px (emphasized subheaders / labels)
+    //  9 px/char = 15.3600 px (card section titles)
+    // 10 px/char = 17.0667 px (wordmark / headings)
+    if default_px <= 13.0 {
+        7.0 * 128.0 / 75.0
+    } else if default_px <= 14.2 {
+        8.0 * 128.0 / 75.0
+    } else if default_px <= 16.0 {
+        9.0 * 128.0 / 75.0
+    } else {
+        10.0 * 128.0 / 75.0
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+#[inline]
+pub const fn ui_size(default_px: f32) -> f32 {
+    default_px
+}
 
 /// Semantic color tokens. Reference these instead of ad-hoc `Color32::from_rgb(..)` literals.
 #[derive(Debug, Clone, Copy)]
@@ -200,22 +228,28 @@ pub fn apply_theme(ctx: &egui::Context) {
         s.slider_rail_height = 6.0;
         s.combo_height = 240.0;
 
-        // Integer logical pixel sizes tuned for crisp, subpixel-independent legibility
-        // across both 100% WOLED and 125% IPS displays.
+        // Align text styles to Cascadia Mono's integer pixel-advance grid on Windows
+        // (`7 / 8 / 9 / 10 px/char`) so every glyph lands on the same whole-pixel column.
         style.text_styles = [
-            (TextStyle::Heading, FontId::new(17.0, semibold_family())),
-            (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
+            (
+                TextStyle::Heading,
+                FontId::new(ui_size(17.0), semibold_family()),
+            ),
+            (
+                TextStyle::Body,
+                FontId::new(ui_size(12.0), FontFamily::Proportional),
+            ),
             (
                 TextStyle::Button,
-                FontId::new(12.0, FontFamily::Proportional),
+                FontId::new(ui_size(12.0), FontFamily::Proportional),
             ),
             (
                 TextStyle::Small,
-                FontId::new(12.0, FontFamily::Proportional),
+                FontId::new(ui_size(12.0), FontFamily::Proportional),
             ),
             (
                 TextStyle::Monospace,
-                FontId::new(13.0, FontFamily::Monospace),
+                FontId::new(ui_size(12.0), FontFamily::Monospace),
             ),
         ]
         .into();
@@ -229,12 +263,12 @@ pub fn semibold_family() -> FontFamily {
 
 /// Semibold proportional font for wordmarks, section headers, and emphasized labels.
 pub fn semibold(size: f32) -> FontId {
-    FontId::new(size, semibold_family())
+    FontId::new(ui_size(size), semibold_family())
 }
 
 /// Monospace font for live numeric readouts (tabular figures — no horizontal jitter).
 pub fn mono(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Monospace)
+    FontId::new(ui_size(size), FontFamily::Monospace)
 }
 
 fn install_fonts(ctx: &egui::Context) {

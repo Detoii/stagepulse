@@ -3,7 +3,7 @@
 //! Every widget returns a standard [`egui::Response`] / [`egui::InnerResponse`] so it composes
 //! with stock `egui` and `egui_plot`.
 
-use crate::theme::{METRICS, PALETTE, semibold};
+use crate::theme::{METRICS, PALETTE, semibold, ui_size};
 use egui::{
     Color32, CornerRadius, Frame, InnerResponse, Margin, Rect, Response, RichText, Role, Sense,
     Stroke, StrokeKind, TextStyle, Ui, WidgetInfo, pos2, vec2,
@@ -235,7 +235,11 @@ impl UiExt for Ui {
                     ui.spacing_mut().item_spacing.x = 5.0;
                     let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::empty());
                     ui.painter().circle_filled(r.center(), 4.0, dot_color);
-                    ui.label(RichText::new(text).size(12.0).color(PALETTE.text_primary));
+                    ui.label(
+                        RichText::new(text)
+                            .size(ui_size(12.0))
+                            .color(PALETTE.text_primary),
+                    );
                 });
             });
     }

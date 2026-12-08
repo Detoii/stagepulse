@@ -4,7 +4,7 @@
 //! unit-testable, enabled on Windows where `ViewportBuilder::with_decorations(false)` is paired
 //! with Windows 11 DWM rounded corners and themed border color.
 
-use crate::theme::{METRICS, PALETTE, semibold};
+use crate::theme::{METRICS, PALETTE, semibold, ui_size};
 use egui::{
     Color32, Context, CornerRadius, CursorIcon, Id, LayerId, Order, Painter, PointerButton,
     Pos2, Rect, ResizeDirection, Role, Sense, Stroke, StrokeKind, Ui, ViewportCommand, WidgetInfo,
@@ -210,7 +210,7 @@ pub fn draw_unified_csd_row(
     };
     let sub_galley = clip_painter.layout_no_wrap(
         "Works with DSX".to_owned(),
-        egui::FontId::proportional(11.5),
+        egui::FontId::proportional(ui_size(11.5)),
         sub_color,
     );
     let sub_x = wordmark_right + 9.0;

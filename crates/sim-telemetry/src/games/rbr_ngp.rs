@@ -1058,9 +1058,83 @@ pub struct RbrNgpReceiver {
     rx_buf: [u8; 2048],
 }
 
+#[cfg(target_os = "windows")]
+fn bind_exclusive_udp_socket(port: u16) -> std::io::Result<UdpSocket> {
+    use std::os::windows::io::{FromRawSocket, RawSocket};
+    use std::sync::OnceLock;
+    use windows::Win32::Networking::WinSock::{
+        AF_INET, IN_ADDR, IPPROTO_UDP, SO_EXCLUSIVEADDRUSE, SOCK_DGRAM, SOCKADDR, SOCKADDR_IN,
+        SOCKET, SOL_SOCKET, WSADATA, WSAGetLastError, WSAStartup, bind, closesocket, setsockopt,
+        socket,
+    };
+
+    static WSA_INIT: OnceLock<Result<(), i32>> = OnceLock::new();
+    let init_res = *WSA_INIT.get_or_init(|| {
+        let mut data = WSADATA::default();
+        let rc = unsafe { WSAStartup(0x0202, &mut data) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    });
+    if let Err(rc) = init_res {
+        return Err(std::io::Error::from_raw_os_error(rc));
+    }
+
+    struct SocketGuard(SOCKET);
+    impl Drop for SocketGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = closesocket(self.0);
+            }
+        }
+    }
+
+    let sock = unsafe { socket(i32::from(AF_INET.0), SOCK_DGRAM, IPPROTO_UDP.0) }
+        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+    let guard = SocketGuard(sock);
+
+    let exclusive: i32 = 1;
+    let opt_rc = unsafe {
+        setsockopt(
+            sock,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            Some(&exclusive.to_ne_bytes()),
+        )
+    };
+    if opt_rc != 0 {
+        let err = unsafe { WSAGetLastError().0 };
+        return Err(std::io::Error::from_raw_os_error(err));
+    }
+
+    let addr = SOCKADDR_IN {
+        sin_family: AF_INET,
+        sin_port: port.to_be(),
+        sin_addr: IN_ADDR::default(),
+        sin_zero: [0; 8],
+    };
+    let bind_rc = unsafe {
+        bind(
+            sock,
+            (&raw const addr).cast::<SOCKADDR>(),
+            std::mem::size_of::<SOCKADDR_IN>() as i32,
+        )
+    };
+    if bind_rc != 0 {
+        let err = unsafe { WSAGetLastError().0 };
+        return Err(std::io::Error::from_raw_os_error(err));
+    }
+
+    std::mem::forget(guard);
+    Ok(unsafe { UdpSocket::from_raw_socket(sock.0 as RawSocket) })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn bind_exclusive_udp_socket(port: u16) -> std::io::Result<UdpSocket> {
+    UdpSocket::bind(("0.0.0.0", port))
+}
+
 impl RbrNgpReceiver {
     pub fn bind(port: u16, relay_targets: Vec<SocketAddr>) -> std::io::Result<Self> {
-        let socket = UdpSocket::bind(("0.0.0.0", port))?;
+        let socket = bind_exclusive_udp_socket(port)?;
         socket.set_read_timeout(Some(UDP_READ_TIMEOUT))?;
         Ok(Self {
             socket,

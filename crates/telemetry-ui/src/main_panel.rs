@@ -2,7 +2,7 @@
 
 use crate::chrome::{WindowChrome, draw_unified_csd_row};
 use crate::hud::{HudAnchor, HudConfig, HudLayout, HudSnapshot, MonitorOption, draw_hud_in_ui, hud_logical_size};
-use crate::theme::{METRICS, PALETTE, mono};
+use crate::theme::{METRICS, PALETTE, mono, semibold};
 use crate::widgets::{ButtonVariant, CalloutKind, UiExt};
 use egui::{RichText, Ui};
 use egui_plot::{Legend, Line, Plot, PlotPoints};
@@ -223,8 +223,7 @@ pub fn draw_main_panel(
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new("StagePulse")
-                            .strong()
-                            .size(19.0)
+                            .font(semibold(18.0))
                             .color(PALETTE.accent),
                     );
                     ui.label(
@@ -379,7 +378,11 @@ fn draw_live_telemetry_tab(
 ) {
     ui.card_plain(|ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Telemetry Source:").strong());
+            ui.label(
+                RichText::new("Telemetry Source:")
+                    .font(semibold(13.0))
+                    .color(PALETTE.text_primary),
+            );
             for src in [GameId::RbrNgp, GameId::ReplayFile, GameId::SyntheticBench] {
                 if ui
                     .selectable_label(view.active_source == src, src.display_name())
@@ -388,7 +391,9 @@ fn draw_live_telemetry_tab(
                     actions.push(AppAction::SelectGameSource(src));
                 }
             }
-            ui.separator();
+        });
+        ui.add_space(METRICS.gap_xs);
+        ui.horizontal_wrapped(|ui| {
             ui.label(format!("Surface ({}):", view.hud_snap.telem.hud_surface_badge()));
             if ui.button("Auto").clicked() {
                 actions.push(AppAction::SetStageSurface(None));
@@ -504,7 +509,7 @@ fn draw_live_telemetry_tab(
                     t.wheel_delta_kmh[2],
                     t.wheel_delta_kmh[3]
                 ))
-                .font(mono(12.5))
+                .font(mono(12.0))
                 .color(PALETTE.text_primary),
             );
         });
@@ -592,7 +597,7 @@ fn meter_row(ui: &mut Ui, label: &str, frac: f32, color: egui::Color32) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 RichText::new(format!("{:3.0}%", frac * 100.0))
-                    .font(mono(12.5))
+                    .font(mono(12.0))
                     .color(PALETTE.text_primary),
             );
         });
@@ -610,7 +615,11 @@ fn draw_tuning_tab(
     // Quick-load starting presets (clear live vs. saved semantics)
     ui.card_plain(|ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Load Starting Preset:").strong());
+            ui.label(
+                RichText::new("Load Starting Preset:")
+                    .font(semibold(14.0))
+                    .color(PALETTE.text_primary),
+            );
             if ui
                 .button("Tarmac")
                 .on_hover_text("Copy Tarmac starting gains into the live VCM sliders below")
@@ -811,7 +820,7 @@ fn draw_bench_tab(
                 ui.label(format!("Phase: {}", view.bench_state.phase_label));
                 ui.label(
                     RichText::new(format!("({t:4.1}s / 60.0s)"))
-                        .font(mono(12.5))
+                        .font(mono(12.0))
                         .color(PALETTE.text_muted),
                 );
             });
@@ -974,7 +983,7 @@ fn draw_bench_tab(
                     ui.label("Live IMU |a|:");
                     ui.label(
                         RichText::new(format!("{imu:6.0}"))
-                            .font(mono(12.5))
+                            .font(mono(12.0))
                             .color(PALETTE.text_primary),
                     );
                 }

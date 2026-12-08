@@ -3,7 +3,7 @@
 //! Every widget returns a standard [`egui::Response`] / [`egui::InnerResponse`] so it composes
 //! with stock `egui` and `egui_plot`.
 
-use crate::theme::{METRICS, PALETTE};
+use crate::theme::{METRICS, PALETTE, semibold};
 use egui::{
     Color32, CornerRadius, Frame, InnerResponse, Margin, Rect, Response, RichText, Role, Sense,
     Stroke, StrokeKind, TextStyle, Ui, WidgetInfo, pos2, vec2,
@@ -77,8 +77,7 @@ impl UiExt for Ui {
     fn section_title(&mut self, text: &str) -> Response {
         self.label(
             RichText::new(text)
-                .strong()
-                .size(METRICS.em + 1.0)
+                .font(semibold(METRICS.em + 1.0))
                 .color(PALETTE.text_primary),
         )
     }
@@ -87,9 +86,8 @@ impl UiExt for Ui {
         self.add_space(METRICS.gap_xs);
         self.label(
             RichText::new(text)
-                .size(12.5)
-                .strong()
-                .extra_letter_spacing(0.3)
+                .font(semibold(12.0))
+                .extra_letter_spacing(0.25)
                 .color(PALETTE.accent.lerp_to_gamma(PALETTE.text_secondary, 0.55)),
         )
     }
@@ -158,7 +156,7 @@ impl UiExt for Ui {
     fn styled_button(&mut self, text: &str, variant: ButtonVariant) -> Response {
         let rich = RichText::new(text);
         let button = match variant {
-            ButtonVariant::Primary => egui::Button::new(rich.strong().color(Color32::WHITE))
+            ButtonVariant::Primary => egui::Button::new(rich.font(semibold(13.0)).color(Color32::WHITE))
                 .fill(PALETTE.accent_fill)
                 .stroke(Stroke::new(
                     1.0,
@@ -168,11 +166,11 @@ impl UiExt for Ui {
                 .fill(PALETTE.bg_pill)
                 .stroke(Stroke::new(1.0, PALETTE.border_subtle)),
             ButtonVariant::Warning => {
-                egui::Button::new(rich.strong().color(Color32::from_rgb(15, 23, 42)))
+                egui::Button::new(rich.font(semibold(13.0)).color(Color32::from_rgb(15, 23, 42)))
                     .fill(PALETTE.warn)
                     .stroke(Stroke::new(1.0, Color32::from_rgb(253, 224, 71)))
             }
-            ButtonVariant::Danger => egui::Button::new(rich.strong().color(PALETTE.danger_text))
+            ButtonVariant::Danger => egui::Button::new(rich.font(semibold(13.0)).color(PALETTE.danger_text))
                 .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 44))
                 .stroke(Stroke::new(1.0, PALETTE.danger)),
             ButtonVariant::Ghost => {
@@ -237,7 +235,7 @@ impl UiExt for Ui {
                     ui.spacing_mut().item_spacing.x = 5.0;
                     let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::empty());
                     ui.painter().circle_filled(r.center(), 4.0, dot_color);
-                    ui.label(RichText::new(text).size(11.5).color(PALETTE.text_primary));
+                    ui.label(RichText::new(text).size(12.0).color(PALETTE.text_primary));
                 });
             });
     }

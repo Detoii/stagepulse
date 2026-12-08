@@ -6,6 +6,16 @@
 
 use egui::style::{Selection, WidgetVisuals, Widgets};
 use egui::{Color32, CornerRadius, FontFamily, FontId, Margin, Stroke, TextStyle, Visuals, vec2};
+#[cfg(target_os = "windows")]
+use egui::epaint::text::{FontData, FontTweak, HintingTarget, SmoothHinting};
+#[cfg(target_os = "windows")]
+use std::path::PathBuf;
+#[cfg(target_os = "windows")]
+use std::sync::{Arc, OnceLock};
+
+/// Named font family for genuine Semibold weight (Windows `seguisb.ttf`, falling back to
+/// `Proportional` on platforms without a dedicated semibold face).
+pub const SEMIBOLD_FONT_FAMILY: &str = "semibold";
 
 /// Semantic color tokens. Reference these instead of ad-hoc `Color32::from_rgb(..)` literals.
 #[derive(Debug, Clone, Copy)]
@@ -138,6 +148,20 @@ pub fn visuals() -> Visuals {
     };
     v.slider_trailing_fill = true;
 
+    #[cfg(target_os = "windows")]
+    {
+        // Native Windows variable-weight Cascadia Mono on dark themes:
+        // keep subpixel binning enabled so glyph spacing/kerning stays completely uniform
+        // across 100% and 125% scaling, and use a 0.75 dark-mode coverage gamma to avoid
+        // fuzzy halos without thinning curves.
+        v.text_options = egui::epaint::TextOptions {
+            color_transfer_function: egui::epaint::FontColorTransferFunction::Gamma(0.75),
+            font_hinting: true,
+            subpixel_binning: true,
+            ..v.text_options
+        };
+    }
+
     v.widgets = Widgets {
         // Labels, separators, frames: body text in `text_secondary`, dividers in `border_subtle`.
         noninteractive: widget_visuals(p.bg_card, p.border_subtle, p.text_secondary, 0.0),
@@ -154,8 +178,9 @@ pub fn visuals() -> Visuals {
     v
 }
 
-/// One-call global theme: visuals, spacing, and typography for every `egui` theme slot.
+/// One-call global theme: native fonts, visuals, spacing, and typography for every `egui` slot.
 pub fn apply_theme(ctx: &egui::Context) {
+    install_fonts(ctx);
     // Force dark so an OS light-mode preference cannot swap in stock light visuals.
     ctx.set_theme(egui::Theme::Dark);
     let visuals = visuals();
@@ -175,15 +200,14 @@ pub fn apply_theme(ctx: &egui::Context) {
         s.slider_rail_height = 6.0;
         s.combo_height = 240.0;
 
+        // Integer logical pixel sizes tuned for crisp, subpixel-independent legibility
+        // across both 100% WOLED and 125% IPS displays.
         style.text_styles = [
-            (
-                TextStyle::Heading,
-                FontId::new(18.5, FontFamily::Proportional),
-            ),
-            (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
+            (TextStyle::Heading, FontId::new(17.0, semibold_family())),
+            (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
             (
                 TextStyle::Button,
-                FontId::new(13.5, FontFamily::Proportional),
+                FontId::new(12.0, FontFamily::Proportional),
             ),
             (
                 TextStyle::Small,
@@ -198,7 +222,254 @@ pub fn apply_theme(ctx: &egui::Context) {
     });
 }
 
+/// Named semibold [`FontFamily`] (backed by `Segoe UI Semibold` on Windows, `Proportional` elsewhere).
+pub fn semibold_family() -> FontFamily {
+    FontFamily::Name(SEMIBOLD_FONT_FAMILY.into())
+}
+
+/// Semibold proportional font for wordmarks, section headers, and emphasized labels.
+pub fn semibold(size: f32) -> FontId {
+    FontId::new(size, semibold_family())
+}
+
 /// Monospace font for live numeric readouts (tabular figures — no horizontal jitter).
 pub fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
+}
+
+fn install_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(build_font_definitions());
+}
+
+fn build_font_definitions() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+
+    #[cfg(target_os = "windows")]
+    install_windows_native_fonts(&mut fonts);
+
+    let prop_chain = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    fonts
+        .families
+        .entry(semibold_family())
+        .or_insert(prop_chain);
+
+    fonts
+}
+
+#[cfg(target_os = "windows")]
+struct WindowsFontCache {
+    proportional: Option<Arc<FontData>>,
+    semibold: Option<Arc<FontData>>,
+    monospace: Option<Arc<FontData>>,
+    symbols: Option<Arc<FontData>>,
+}
+
+#[cfg(target_os = "windows")]
+fn windows_font_tweak(weight: Option<f32>) -> FontTweak {
+    // Use TrueType bytecode hinting in Smooth Normal mode with linear horizontal metrics
+    // (`preserve_linear_metrics: true`) and `symmetric_rendering: false` + subpixel binning
+    // enabled so character spacing stays completely uniform at both 100% and 125% DPI.
+    let mut tweak = FontTweak {
+        hinting: Some(true),
+        hinting_target: HintingTarget::Smooth(SmoothHinting {
+            light: false,
+            symmetric_rendering: false,
+            preserve_linear_metrics: true,
+        }),
+        subpixel_binning: Some(true),
+        ..Default::default()
+    };
+    if let Some(wght) = weight {
+        tweak.coords.push("wght", wght);
+    }
+    tweak
+}
+
+#[cfg(target_os = "windows")]
+fn windows_font_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(2);
+    if let Some(windir) = std::env::var_os("WINDIR") {
+        dirs.push(PathBuf::from(windir).join("Fonts"));
+    } else {
+        dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
+    }
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(
+            PathBuf::from(local_app_data)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts"),
+        );
+    }
+    dirs
+}
+
+#[cfg(target_os = "windows")]
+fn load_first_windows_font(
+    dirs: &[PathBuf],
+    candidates: &[&str],
+    weight: Option<f32>,
+) -> Option<Arc<FontData>> {
+    let tweak = windows_font_tweak(weight);
+    for file_name in candidates {
+        for dir in dirs {
+            let path = dir.join(file_name);
+            if let Ok(bytes) = std::fs::read(&path)
+                && !bytes.is_empty()
+            {
+                return Some(Arc::new(FontData::from_owned(bytes).tweak(tweak.clone())));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn windows_font_cache() -> &'static WindowsFontCache {
+    static CACHE: OnceLock<WindowsFontCache> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let dirs = windows_font_dirs();
+        // Use Cascadia Mono (uniform strokes, open apertures, variable weight) across the
+        // Windows UI so text relies far less on RGB subpixel rendering (greatly reducing
+        // fringing on non-RGB WOLED panels at 100% scaling while staying crisp on IPS).
+        // Falls back cleanly to Consolas -> Segoe UI on Windows 10 without Cascadia Mono.
+        let mono_regular = load_first_windows_font(
+            &dirs,
+            &["CascadiaMono.ttf", "consola.ttf", "segoeui.ttf"],
+            Some(430.0),
+        );
+        let mono_semibold = load_first_windows_font(
+            &dirs,
+            &["CascadiaMono.ttf", "consolab.ttf", "seguisb.ttf"],
+            Some(640.0),
+        );
+        let symbols = load_first_windows_font(&dirs, &["segoeui.ttf", "seguisym.ttf"], None);
+        WindowsFontCache {
+            proportional: mono_regular.clone(),
+            semibold: mono_semibold,
+            monospace: mono_regular,
+            symbols,
+        }
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn install_windows_native_fonts(fonts: &mut egui::FontDefinitions) {
+    const WIN_PROP: &str = "stagepulse_win_proportional";
+    const WIN_SEMI: &str = "stagepulse_win_semibold";
+    const WIN_MONO: &str = "stagepulse_win_monospace";
+    const WIN_SYM: &str = "stagepulse_win_symbols";
+
+    let cache = windows_font_cache();
+
+    let mut prop_prefix = Vec::new();
+    if let Some(data) = &cache.proportional {
+        fonts.font_data.insert(WIN_PROP.to_owned(), Arc::clone(data));
+        prop_prefix.push(WIN_PROP.to_owned());
+    }
+
+    let mut semi_prefix = Vec::new();
+    if let Some(data) = &cache.semibold {
+        fonts.font_data.insert(WIN_SEMI.to_owned(), Arc::clone(data));
+        semi_prefix.push(WIN_SEMI.to_owned());
+    }
+    semi_prefix.extend(prop_prefix.iter().cloned());
+
+    let mut mono_prefix = Vec::new();
+    if let Some(data) = &cache.monospace {
+        fonts.font_data.insert(WIN_MONO.to_owned(), Arc::clone(data));
+        mono_prefix.push(WIN_MONO.to_owned());
+    }
+
+    let mut sym_fallback = Vec::new();
+    if let Some(data) = &cache.symbols {
+        fonts.font_data.insert(WIN_SYM.to_owned(), Arc::clone(data));
+        sym_fallback.push(WIN_SYM.to_owned());
+    }
+
+    let existing_prop = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let existing_mono = fonts
+        .families
+        .get(&FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut prop_chain = Vec::with_capacity(prop_prefix.len() + sym_fallback.len() + existing_prop.len());
+    prop_chain.extend(prop_prefix.iter().cloned());
+    prop_chain.extend(sym_fallback.iter().cloned());
+    prop_chain.extend(existing_prop.iter().cloned());
+
+    let mut semi_chain = Vec::with_capacity(semi_prefix.len() + sym_fallback.len() + existing_prop.len());
+    semi_chain.extend(semi_prefix);
+    semi_chain.extend(sym_fallback.iter().cloned());
+    semi_chain.extend(existing_prop);
+
+    let mut mono_chain =
+        Vec::with_capacity(mono_prefix.len() + prop_prefix.len() + sym_fallback.len() + existing_mono.len());
+    mono_chain.extend(mono_prefix);
+    mono_chain.extend(prop_prefix);
+    mono_chain.extend(sym_fallback);
+    mono_chain.extend(existing_mono);
+
+    fonts.families.insert(FontFamily::Proportional, prop_chain);
+    fonts.families.insert(semibold_family(), semi_chain);
+    fonts.families.insert(FontFamily::Monospace, mono_chain);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_theme_binds_all_font_families_and_windows_text_options() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+
+        let defs = build_font_definitions();
+        assert!(defs.families.contains_key(&FontFamily::Proportional));
+        assert!(defs.families.contains_key(&FontFamily::Monospace));
+        assert!(defs.families.contains_key(&semibold_family()));
+
+        #[cfg(target_os = "windows")]
+        {
+            assert!(
+                !defs.families[&FontFamily::Proportional].is_empty(),
+                "expected native Windows proportional font"
+            );
+            assert!(
+                !defs.families[&semibold_family()].is_empty(),
+                "expected native Windows semibold font"
+            );
+            assert!(
+                !defs.families[&FontFamily::Monospace].is_empty(),
+                "expected native Windows monospace font"
+            );
+
+            let v = visuals();
+            assert!(v.text_options.font_hinting);
+            assert!(v.text_options.subpixel_binning);
+            assert_eq!(
+                v.text_options.color_transfer_function,
+                egui::epaint::FontColorTransferFunction::Gamma(0.75)
+            );
+
+            // Verify every special symbol used across StagePulse UI resolves without tofu.
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ui_chars = "StagePulse · – — … • Δ × +0.0% km/h";
+                ui.ctx().fonts_mut(|f| {
+                    assert!(f.has_glyphs(&FontId::proportional(14.0), ui_chars));
+                    assert!(f.has_glyphs(&semibold(15.0), ui_chars));
+                    assert!(f.has_glyphs(&mono(13.0), "0.0 km/h FL +0.0% Δ"));
+                });
+            });
+        }
+    }
 }

@@ -13,5 +13,5 @@ pub use hud::{
     draw_hud_with_opacity, hud_blink_opacity, hud_logical_size,
 };
 pub use main_panel::{AppAction, MainTab, TrayConfig, UiRuntimeView, draw_main_panel};
-pub use theme::{METRICS, PALETTE, apply_theme};
+pub use theme::{METRICS, PALETTE, apply_theme, mono, semibold};
 pub use widgets::{ButtonVariant, CalloutKind, UiExt};

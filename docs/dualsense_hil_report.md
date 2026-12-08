@@ -1,6 +1,6 @@
 # DualSense Edge Hardware-in-the-Loop (HIL) Characterization & Tuning Report
 
-All measurements were captured directly on a stationary **DualSense Edge** (`054c:0df2`, USB-C, Adaptive Triggers **OFF**) using its onboard 1 kHz USB IMU (`8,192 LSB/g`) via the `--hil-characterize` lab harness ([hil_lab.rs](../crates/app/src/hil_lab.rs)), `--hil-fifo-stability`, and real-stage `--hil-replay` verification — covering Linux PipeWire 4-ch 48 kHz F32LE (`§1–7`) and Windows WASAPI Shared vs. Exclusive 4-ch 48 kHz (`§8`).
+All measurements were captured directly on a stationary **DualSense Edge** (`054c:0df2`, USB-C, Adaptive Triggers **OFF**) using its onboard 1 kHz USB IMU (`8,192 LSB/g`) via the `--hil-characterize` lab harness ([hil_lab.rs](../crates/app/src/hil_lab.rs)), `--hil-fifo-stability`, and real-stage `--hil-replay` verification — covering Linux PipeWire 4-ch 48 kHz F32LE (`§1–7`) and Windows WASAPI Shared vs. Exclusive 4-ch 48 kHz Native & DSX 3.2 Beta (`§8`).
 
 Paths such as `recordings/hil_lab_final/` below identify the original local artifacts at measurement time. Current recording storage uses the [per-user recordings folder or configured override](getting_started.md#recording-storage). HIL commands with omitted optional output paths use that folder; explicit paths, including both `--hil-replay` paths, are used as supplied.
 
@@ -223,6 +223,26 @@ Production verification via `--hil-fifo-stability 10 4 --backend native` ([audio
 - **10× cold-start Low-FIFO repeatability:** **`10/10` (`100%`)** hit rate, `t_mech = 31.85–33.48 ms` (mean `32.75 ms`, `t_aud = 2.60–4.37 ms`, peak `6,396–6,819 LSB`).
 - **30 s continuous active rally haptics** (gravel + 28–35% slip + 0.75 impacts): **`31.79–35.52 ms`** across `t = 0..30 s` (`t_aud = 1.51–3.33 ms`, `5,549–6,549 LSB` peak) with zero FIFO resets or underruns.
 - **Shared-mode fallback:** If Exclusive mode is disabled in Windows Sound Settings or held by another application (e.g., DSX Audio-to-Haptics), StagePulse automatically falls back to `cpal` 48 kHz Shared Mode (`~86 ms`) and surfaces a diagnostic hint.
+
+### C. Windows DSX 3.2 Beta (`DSX.Mod.v1`) vs. Native Direct USB HIL Parity (`Dec 8, 2026`)
+
+Running the full Windows DSX 3.2 Beta (`Main_v3_Beta`, `\\.\pipe\DSX.Mod.v1`, Audio-to-Haptics loopback **OFF**) HIL suite against the same stationary **DualSense Edge** (`054c:0df2`, USB-C, `WASAPI Exclusive I16 · Low-FIFO 3.0 ms`, artifacts under `hil_lab_win_dsx`) demonstrated full steady-state 4-ch PCM parity with Native Direct USB alongside one protocol-interaction caveat:
+
+- **Full 4-Experiment Characterization (`--hil-characterize --backend dsx` vs. Native `hil_lab_win_lowfifo`):**
+  - **`STEP65` (`65 Hz`):** **`10/10` (`100%`)**, `t_aud = 1.57 ms`, **`t_mech = 33.01 ms`** (`SD = 0.52 ms`, `span = 1.19 ms`), peak `11,441 LSB` (Native: `10/10`, `1.23` / `32.90 ms`, `SD = 1.01`, `span = 2.61 ms`, `11,844 LSB`).
+  - **`CLICK120` (`16 ms @ 120 Hz`):** **`10/10` (`100%`)**, `t_aud = 1.44 ms`, **`t_mech = 32.96 ms`** (`SD = 0.97 ms`, `span = 3.07 ms`), peak `5,582 LSB` (Native: `10/10`, `1.64` / `33.36 ms`, `SD = 1.18`, `span = 3.31 ms`, `5,878 LSB`).
+  - **Frequency Transfer Function (`30–240 Hz`, 70 side×freq points):** **`r = 0.9955`** vs. Native; `60 Hz` resonance peaks `LEFT = 0.436 g` / `RIGHT = 0.819 g` (Native: `0.455 g` / `0.895 g`).
+  - **Amplitude Linearity:** **`65 Hz r = 0.9993`**, **`120 Hz r = 0.9867`** vs. Native.
+- **Low-FIFO Repeatability & 30 s Active Stability (`--hil-fifo-stability 10 4 --backend dsx`):**
+  - **10× cold-start repeatability:** **`10/10` (`100%`)** `SAFE LOW-FIFO` (`t_aud = 1.52–3.05 ms`, `t_mech = 30.46–34.06 ms`, peak `5,672–6,414 LSB`, `resid = 28.93–31.02 ms`).
+  - **30 s continuous active rally haptics:** **`30.52–33.51 ms`** across `t = 0..30 s` (`4,992–5,856 LSB` peak) with zero FIFO resets.
+- **Protocol & Actuator Verification (`--hil-dsx-verify`, `hil_dsx_verify.csv`):**
+  - `GetDSXStatus` (`DSX Received Instructions`, `connected=true`), all 7 adaptive trigger modes (`20..=26`), RGB lightbar, Player LEDs, `ResetToUserSettings`, and Legacy UDP (`:6969`, `DSX Received UDP Instructions`) all passed with `0` diagnostics.
+  - **Windows `Type=10` Haptics & `50 Hz` Rate-Limit Behavior:** Unlike the tested Linux DSX build (`§7.B`), Windows DSX 3.2 Beta physically actuated `Type=10` presets (`DSX_TYPE10_SINE60`: `5,124.4 LSB` peak, `1,766.6 LSB` RMS, `0` diags; `DSX_TYPE10_SINE110`: `4,157.3 LSB` CSV max, hit DSX's `50 Hz` rate-limit diagnostic; `DSX_TYPE10_PINK140`: `38.0 LSB` noise floor while rate-limited) alongside `Type=9` Rumble (`4,526.6 LSB` CSV max, `1,536.5 LSB` RMS, `0` diags).
+  - **`Type=9` / `Type=10 Stop` Audio-Mute Caveat (`[4/5]`):** Immediately after `[3/5]` issued `DSX_TYPE9_RUMBLE` + `build_haptics_stop(-1)`, `[4/5]`'s `CLICK120` 4-ch WASAPI probe hit `1/10` (`T0 = 1,596.7 LSB` CSV max, then `T1..T9 = 32.5–47.4 LSB` noise floor). In `--hil-characterize`, `--hil-fifo-stability`, and `--hil-replay` — which only send trigger/LED updates over `DSX.Mod.v1` and stream 4-ch WASAPI PCM without `Type=9`/`Type=10 Stop` — 4-ch haptics actuated `10/10` cleanly.
+- **Paired `.simrec` HIL Replay Parity (`rbr_stage547_car6_1796754604.simrec`, `25.0s..40.0s`):**
+  - Native USB logged `14,075` IMU rows (`25000..39988 ms`, `0.0914 g` RMS, `0.2213 g` p95, `0.7199 g` peak); DSX 3.2 logged `14,611` rows (`25002..38079 ms`, `0.0926 g` RMS, `0.2236 g` p95, `0.6365 g` peak — synchronous `DSX.Mod.v1` pipe ticks slowed `dt`-clamped `SimRecPlayer` slightly).
+  - Over the overlapping `25..38 s` window (Native `0.0962 g` RMS / `VCM_rms = 0.1218` vs. DSX `0.0924 g` RMS / `VCM_rms = 0.1175`), binned envelope correlations reached **`r = 0.9256`** (`20 ms`, `n = 650`), **`r = 0.9553`** (`50 ms`, `n = 260`), and **`r = 0.9722`** (`100 ms`, `n = 130`), tracking command parity (`VCM_cmd r = 0.9098 / 0.9503 / 0.9718`).
 
 > [!NOTE]
 > For release-acceptance status across all advertised controllers, OSes, transports, DSX versions, display stacks, and lifecycle scenarios (unplug/replug, suspend/resume, game restart, and exit cleanup), see [Tested Compatibility Matrix & Release Acceptance Record](compatibility_matrix.md).

@@ -228,35 +228,59 @@ pub fn apply_theme(ctx: &egui::Context) {
         s.slider_rail_height = 6.0;
         s.combo_height = 240.0;
 
-        // Align text styles to Cascadia Mono's integer pixel-advance grid on Windows
-        // (`7 / 8 / 9 / 10 px/char`) so every glyph lands on the same whole-pixel column.
-        style.text_styles = [
-            (
-                TextStyle::Heading,
-                FontId::new(ui_size(17.0), semibold_family()),
-            ),
-            (
-                TextStyle::Body,
-                FontId::new(ui_size(12.0), FontFamily::Proportional),
-            ),
-            (
-                TextStyle::Button,
-                FontId::new(ui_size(12.0), FontFamily::Proportional),
-            ),
-            (
-                TextStyle::Small,
-                FontId::new(ui_size(12.0), FontFamily::Proportional),
-            ),
-            (
-                TextStyle::Monospace,
-                FontId::new(ui_size(12.0), FontFamily::Monospace),
-            ),
-        ]
-        .into();
+        #[cfg(target_os = "windows")]
+        {
+            // Align text styles to Cascadia Mono's integer pixel-advance grid on Windows
+            // (`7 / 8 / 9 / 10 px/char`) so every glyph lands on the same whole-pixel column.
+            style.text_styles = [
+                (
+                    TextStyle::Heading,
+                    FontId::new(ui_size(17.0), semibold_family()),
+                ),
+                (
+                    TextStyle::Body,
+                    FontId::new(ui_size(12.0), FontFamily::Proportional),
+                ),
+                (
+                    TextStyle::Button,
+                    FontId::new(ui_size(12.0), FontFamily::Proportional),
+                ),
+                (
+                    TextStyle::Small,
+                    FontId::new(ui_size(12.0), FontFamily::Proportional),
+                ),
+                (
+                    TextStyle::Monospace,
+                    FontId::new(ui_size(12.0), FontFamily::Monospace),
+                ),
+            ]
+            .into();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            style.text_styles = [
+                (TextStyle::Heading, FontId::new(18.5, semibold_family())),
+                (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
+                (
+                    TextStyle::Button,
+                    FontId::new(13.5, FontFamily::Proportional),
+                ),
+                (
+                    TextStyle::Small,
+                    FontId::new(12.0, FontFamily::Proportional),
+                ),
+                (
+                    TextStyle::Monospace,
+                    FontId::new(13.0, FontFamily::Monospace),
+                ),
+            ]
+            .into();
+        }
     });
 }
 
-/// Named semibold [`FontFamily`] (backed by `Segoe UI Semibold` on Windows, `Proportional` elsewhere).
+/// Named semibold [`FontFamily`] (backed by `CascadiaMono.ttf` `wght=640`, falling back to
+/// `consolab.ttf` / `seguisb.ttf` on Windows, and `Proportional` elsewhere).
 pub fn semibold_family() -> FontFamily {
     FontFamily::Name(SEMIBOLD_FONT_FAMILY.into())
 }
@@ -296,9 +320,8 @@ fn build_font_definitions() -> egui::FontDefinitions {
 
 #[cfg(target_os = "windows")]
 struct WindowsFontCache {
-    proportional: Option<Arc<FontData>>,
+    regular: Option<Arc<FontData>>,
     semibold: Option<Arc<FontData>>,
-    monospace: Option<Arc<FontData>>,
     symbols: Option<Arc<FontData>>,
 }
 
@@ -383,9 +406,8 @@ fn windows_font_cache() -> &'static WindowsFontCache {
         );
         let symbols = load_first_windows_font(&dirs, &["segoeui.ttf", "seguisym.ttf"], None);
         WindowsFontCache {
-            proportional: mono_regular.clone(),
+            regular: mono_regular,
             semibold: mono_semibold,
-            monospace: mono_regular,
             symbols,
         }
     })
@@ -393,17 +415,18 @@ fn windows_font_cache() -> &'static WindowsFontCache {
 
 #[cfg(target_os = "windows")]
 fn install_windows_native_fonts(fonts: &mut egui::FontDefinitions) {
-    const WIN_PROP: &str = "stagepulse_win_proportional";
+    const WIN_REGULAR: &str = "stagepulse_win_regular";
     const WIN_SEMI: &str = "stagepulse_win_semibold";
-    const WIN_MONO: &str = "stagepulse_win_monospace";
     const WIN_SYM: &str = "stagepulse_win_symbols";
 
     let cache = windows_font_cache();
 
-    let mut prop_prefix = Vec::new();
-    if let Some(data) = &cache.proportional {
-        fonts.font_data.insert(WIN_PROP.to_owned(), Arc::clone(data));
-        prop_prefix.push(WIN_PROP.to_owned());
+    let mut regular_prefix = Vec::new();
+    if let Some(data) = &cache.regular {
+        fonts
+            .font_data
+            .insert(WIN_REGULAR.to_owned(), Arc::clone(data));
+        regular_prefix.push(WIN_REGULAR.to_owned());
     }
 
     let mut semi_prefix = Vec::new();
@@ -411,13 +434,7 @@ fn install_windows_native_fonts(fonts: &mut egui::FontDefinitions) {
         fonts.font_data.insert(WIN_SEMI.to_owned(), Arc::clone(data));
         semi_prefix.push(WIN_SEMI.to_owned());
     }
-    semi_prefix.extend(prop_prefix.iter().cloned());
-
-    let mut mono_prefix = Vec::new();
-    if let Some(data) = &cache.monospace {
-        fonts.font_data.insert(WIN_MONO.to_owned(), Arc::clone(data));
-        mono_prefix.push(WIN_MONO.to_owned());
-    }
+    semi_prefix.extend(regular_prefix.iter().cloned());
 
     let mut sym_fallback = Vec::new();
     if let Some(data) = &cache.symbols {
@@ -436,20 +453,21 @@ fn install_windows_native_fonts(fonts: &mut egui::FontDefinitions) {
         .cloned()
         .unwrap_or_default();
 
-    let mut prop_chain = Vec::with_capacity(prop_prefix.len() + sym_fallback.len() + existing_prop.len());
-    prop_chain.extend(prop_prefix.iter().cloned());
+    let mut prop_chain =
+        Vec::with_capacity(regular_prefix.len() + sym_fallback.len() + existing_prop.len());
+    prop_chain.extend(regular_prefix.iter().cloned());
     prop_chain.extend(sym_fallback.iter().cloned());
     prop_chain.extend(existing_prop.iter().cloned());
 
-    let mut semi_chain = Vec::with_capacity(semi_prefix.len() + sym_fallback.len() + existing_prop.len());
+    let mut semi_chain =
+        Vec::with_capacity(semi_prefix.len() + sym_fallback.len() + existing_prop.len());
     semi_chain.extend(semi_prefix);
     semi_chain.extend(sym_fallback.iter().cloned());
     semi_chain.extend(existing_prop);
 
     let mut mono_chain =
-        Vec::with_capacity(mono_prefix.len() + prop_prefix.len() + sym_fallback.len() + existing_mono.len());
-    mono_chain.extend(mono_prefix);
-    mono_chain.extend(prop_prefix);
+        Vec::with_capacity(regular_prefix.len() + sym_fallback.len() + existing_mono.len());
+    mono_chain.extend(regular_prefix);
     mono_chain.extend(sym_fallback);
     mono_chain.extend(existing_mono);
 
@@ -485,6 +503,11 @@ mod tests {
             assert!(
                 !defs.families[&FontFamily::Monospace].is_empty(),
                 "expected native Windows monospace font"
+            );
+            assert_eq!(
+                defs.families[&FontFamily::Proportional].first(),
+                defs.families[&FontFamily::Monospace].first(),
+                "Proportional and Monospace should share the single regular Cascadia Mono face key"
             );
 
             let v = visuals();

@@ -105,6 +105,8 @@ impl SimRecReader {
 #[derive(Debug, Clone, Default)]
 pub struct ReplayUiState {
     pub loaded_file: String,
+    pub loading_file: Option<String>,
+    pub load_error: Option<String>,
     pub playing: bool,
     pub looping: bool,
     pub position_s: f64,
@@ -175,6 +177,8 @@ impl SimRecPlayer {
         }
     }
 
+    /// `Load` reads the recording and FFB sidecar synchronously. The app runtime calls it
+    /// on its replay loader worker, then hands the prepared player to the engine.
     pub fn apply_control(&mut self, ctrl: ReplayControl) -> Result<(), RecorderError> {
         match ctrl {
             ReplayControl::Load(path) => {
@@ -204,6 +208,7 @@ impl SimRecPlayer {
                     position_s: 0.0,
                     duration_s,
                     frame_count: count,
+                    ..Default::default()
                 };
             }
             ReplayControl::Play => {

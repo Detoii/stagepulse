@@ -472,6 +472,15 @@ fn draw_live_telemetry_tab(
                     }
                 }
             });
+            if let Some(name) = &view.replay_state.loading_file {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("Loading {name}…"));
+                });
+            }
+            if let Some(error) = &view.replay_state.load_error {
+                ui.colored_label(PALETTE.danger, error);
+            }
         });
     }
 

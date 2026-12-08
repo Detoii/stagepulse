@@ -8,7 +8,7 @@ use sim_telemetry::recorder::RecorderError;
 use sim_telemetry::{
     BenchControl, BenchState, DEFAULT_RBR_FFB_PORT, DEFAULT_RBR_PORT, FFB_CSV_HEADER, GameId,
     RbrFfbBridge, RbrFfbSource, RbrMemSample, RbrNgpReceiver, ReplayControl, ReplayUiState,
-    SimRecPlayer, SimRecWriter, SyntheticBenchSource, TelemetrySnapshot, list_simrec_files,
+    SimRecWriter, SyntheticBenchSource, TelemetrySnapshot, list_simrec_files,
 };
 use std::collections::VecDeque;
 use std::fs::File;
@@ -24,8 +24,10 @@ use tracing::{info, warn};
 
 mod device_io;
 mod recording;
+mod replay;
 use device_io::{AudioRequest, ControllerFrame, DeviceIo, ImuSample};
 use recording::Recorder;
+use replay::Replay;
 
 pub enum RuntimeCommand {
     SetSource(GameId),
@@ -444,7 +446,7 @@ fn run_engine_loop(
     let mut active_source = GameId::RbrNgp;
     let mut auto_record_live = init_cfg.auto_record_live;
     let mut bench = SyntheticBenchSource::default();
-    let mut replay = SimRecPlayer::default();
+    let mut replay = Replay::default();
     let mut replay_files = Arc::new(list_recordings(recordings_dir.as_deref()));
     let mut sweep = VcmSweepGenerator::default();
     let mut sweep_results = Arc::new(sweep.results.clone());
@@ -573,6 +575,7 @@ fn run_engine_loop(
         if shutdown.load(Ordering::Relaxed) {
             break;
         }
+        replay.poll_load();
 
         // Device workers can block; all engine-side exchanges remain non-blocking.
         while let Ok(inputs) = devices.sessions.try_recv() {
@@ -734,7 +737,7 @@ fn run_engine_loop(
                 hud,
                 active_source,
                 bench_state: bench.state.clone(),
-                replay_state: replay.state.clone(),
+                replay_state: replay.state().clone(),
                 replay_files: Arc::clone(&replay_files),
                 controller: controller_status,
                 audio_health: audio_status.health,

@@ -4,15 +4,15 @@
 //! unit-testable, enabled on Windows where `ViewportBuilder::with_decorations(false)` is paired
 //! with Windows 11 DWM rounded corners and themed border color.
 
-use crate::theme::PALETTE;
+use crate::theme::{METRICS, PALETTE};
 use egui::{
-    Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Frame, Id, LayerId, Margin, Order,
-    Painter, PointerButton, Pos2, Rect, ResizeDirection, Role, Sense, Stroke, StrokeKind, Ui,
-    ViewportCommand, WidgetInfo, pos2, vec2,
+    Color32, Context, CornerRadius, CursorIcon, FontId, Id, LayerId, Order, Painter, PointerButton,
+    Pos2, Rect, ResizeDirection, Role, Sense, Stroke, StrokeKind, Ui, ViewportCommand, WidgetInfo,
+    pos2, vec2,
 };
 
-/// Logical height of the themed CSD title bar (matches compact Windows 11 chrome).
-pub const CSD_TITLE_BAR_HEIGHT: f32 = 32.0;
+/// Logical height of the merged CSD title & status strip.
+pub const CSD_TITLE_BAR_HEIGHT: f32 = 38.0;
 
 /// Logical width of each Windows-style caption button (Minimize, Close).
 const CAPTION_BUTTON_WIDTH: f32 = 46.0;
@@ -24,8 +24,6 @@ const CORNER_RESIZE_EXTENT: f32 = 10.0;
 /// Configuration for the optional client-side decorated title bar and window border.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowChrome {
-    /// Short subtitle shown beside the StagePulse wordmark in the title bar.
-    pub subtitle: &'static str,
     /// When `true`, clicking Minimize hides directly to the system tray instead of minimizing
     /// to the taskbar (matches the user's `minimize_to_tray` preference cleanly).
     pub minimize_hides_to_tray: bool,
@@ -41,7 +39,6 @@ pub struct WindowChrome {
 impl Default for WindowChrome {
     fn default() -> Self {
         Self {
-            subtitle: "DualSense Haptics & Grip HUD",
             minimize_hides_to_tray: false,
             minimize_tooltip: "Minimize",
             close_tooltip: "Close",
@@ -129,130 +126,145 @@ pub fn handle_resize_borders(ctx: &Context) -> Option<ResizeDirection> {
     Some(dir)
 }
 
-/// Paints the StagePulse CSD top title bar (app mark, title, drag region, Minimize & Close buttons).
+/// Renders the unified CSD Row 1 inside the top header panel:
+/// `[⚡] StagePulse` on the left, read-only hardware status pills on the right (rendered via
+/// `add_status_pills`), a subtle vertical separator, and flush-right Windows Minimize / Close
+/// caption buttons. Dragging anywhere left of the caption buttons moves the window natively.
+///
 /// Returns `true` if the user clicked Minimize while `minimize_hides_to_tray` is active.
-pub fn draw_csd_title_bar(ui: &mut Ui, chrome: &WindowChrome) -> bool {
+pub fn draw_unified_csd_row(
+    ui: &mut Ui,
+    chrome: &WindowChrome,
+    add_status_pills: impl FnOnce(&mut Ui, f32),
+) -> bool {
     let ctx = ui.ctx().clone();
     let active_resize = handle_resize_borders(&ctx);
     let focused = ctx.input(|i| i.focused);
     let mut hide_to_tray = false;
 
-    let title_frame = Frame::NONE
-        .fill(PALETTE.bg_base)
-        .inner_margin(Margin::ZERO);
+    let (bar_rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), CSD_TITLE_BAR_HEIGHT),
+        Sense::empty(),
+    );
 
-    egui::Panel::top("stagepulse_csd_titlebar")
-        .exact_size(CSD_TITLE_BAR_HEIGHT)
-        .show_separator_line(false)
-        .frame(title_frame)
-        .show(ui, |ui| {
-            let bar_rect = ui.max_rect();
-            let close_rect = Rect::from_min_max(
-                pos2(
-                    (bar_rect.right() - CAPTION_BUTTON_WIDTH).max(bar_rect.left()),
-                    bar_rect.top(),
-                ),
-                bar_rect.max,
-            );
-            let min_rect = Rect::from_min_max(
-                pos2(
-                    (close_rect.left() - CAPTION_BUTTON_WIDTH).max(bar_rect.left()),
-                    bar_rect.top(),
-                ),
-                pos2(close_rect.left(), bar_rect.bottom()),
-            );
-            let drag_rect = Rect::from_min_max(
-                bar_rect.min,
-                pos2(min_rect.left(), bar_rect.bottom()),
-            );
+    let close_rect = Rect::from_min_max(
+        pos2(
+            (bar_rect.right() - CAPTION_BUTTON_WIDTH).max(bar_rect.left()),
+            bar_rect.top(),
+        ),
+        bar_rect.max,
+    );
+    let min_rect = Rect::from_min_max(
+        pos2(
+            (close_rect.left() - CAPTION_BUTTON_WIDTH).max(bar_rect.left()),
+            bar_rect.top(),
+        ),
+        pos2(close_rect.left(), bar_rect.bottom()),
+    );
+    let drag_rect = Rect::from_min_max(bar_rect.min, pos2(min_rect.left(), bar_rect.bottom()));
 
-            // Draggable title strip (entire region left of the Minimize/Close buttons)
-            let drag_resp = ui.interact(
-                drag_rect,
-                ui.scope_id().with("stagepulse_csd_drag"),
-                Sense::click_and_drag(),
-            );
-            if active_resize.is_none() && drag_resp.drag_started_by(PointerButton::Primary) {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
+    // Entire region left of the Minimize/Close buttons drags the window natively
+    let drag_resp = ui.interact(
+        drag_rect,
+        ui.scope_id().with("stagepulse_csd_drag"),
+        Sense::click_and_drag(),
+    );
+    if active_resize.is_none() && drag_resp.drag_started_by(PointerButton::Primary) {
+        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+    }
 
-            // Paint brand badge + title text clipped cleanly to the drag region
-            let clip_painter = ui.painter().with_clip_rect(drag_rect);
-            let icon_size = 16.0;
-            let icon_rect = Rect::from_center_size(
-                pos2(drag_rect.left() + 12.0 + icon_size * 0.5, drag_rect.center().y),
-                vec2(icon_size, icon_size),
-            );
-            paint_app_mark(&clip_painter, icon_rect, focused);
+    // Left: StagePulse vector badge + bold cyan wordmark
+    let clip_painter = ui.painter().with_clip_rect(drag_rect);
+    let icon_size = 18.0;
+    let left_pad = METRICS.pad_lg as f32;
+    let icon_rect = Rect::from_center_size(
+        pos2(
+            drag_rect.left() + left_pad + icon_size * 0.5,
+            drag_rect.center().y,
+        ),
+        vec2(icon_size, icon_size),
+    );
+    paint_app_mark(&clip_painter, icon_rect, focused);
 
-            let title_x = icon_rect.right() + 8.0;
-            let title_color = if focused {
-                PALETTE.text_primary
-            } else {
-                PALETTE.text_muted
-            };
-            let wordmark_galley = clip_painter.layout_no_wrap(
-                "StagePulse".to_owned(),
-                FontId::proportional(12.5),
-                title_color,
-            );
-            let wordmark_w = wordmark_galley.size().x;
-            clip_painter.galley(
-                pos2(title_x, drag_rect.center().y - wordmark_galley.size().y * 0.5),
-                wordmark_galley,
-                title_color,
-            );
+    let title_x = icon_rect.right() + 9.0;
+    let brand_color = if focused {
+        PALETTE.accent
+    } else {
+        PALETTE.accent.lerp_to_gamma(PALETTE.text_muted, 0.45)
+    };
+    let wordmark_galley = clip_painter.layout_no_wrap(
+        "StagePulse".to_owned(),
+        FontId::proportional(17.5),
+        brand_color,
+    );
+    let wordmark_right = title_x + wordmark_galley.size().x;
+    clip_painter.galley(
+        pos2(title_x, drag_rect.center().y - wordmark_galley.size().y * 0.5),
+        wordmark_galley,
+        brand_color,
+    );
 
-            if !chrome.subtitle.is_empty() {
-                let sub_x = title_x + wordmark_w + 7.0;
-                if sub_x + 24.0 < drag_rect.right() {
-                    let sub_color = if focused {
-                        PALETTE.text_muted
-                    } else {
-                        PALETTE.text_muted.gamma_multiply(0.75)
-                    };
-                    clip_painter.text(
-                        pos2(sub_x, drag_rect.center().y),
-                        Align2::LEFT_CENTER,
-                        format!("·  {}", chrome.subtitle),
-                        FontId::proportional(11.5),
-                        sub_color,
-                    );
-                }
-            }
+    // Subtle vertical divider separating status pills from Minimize / Close
+    let divider_x = (min_rect.left() - 6.0).round() + 0.5;
+    if divider_x > wordmark_right + 16.0 {
+        ui.painter().line_segment(
+            [
+                pos2(divider_x, bar_rect.center().y - 9.0),
+                pos2(divider_x, bar_rect.center().y + 9.0),
+            ],
+            Stroke::new(1.0, PALETTE.border_subtle),
+        );
+    }
 
-            // Minimize caption button
-            let min_resp = paint_caption_button(
-                ui,
-                min_rect,
-                ui.scope_id().with("stagepulse_csd_minimize"),
-                CaptionButtonKind::Minimize,
-                focused,
-                active_resize.is_some(),
-                chrome.minimize_tooltip,
-            );
-            if min_resp.clicked() {
-                if chrome.minimize_hides_to_tray {
-                    hide_to_tray = true;
-                } else {
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-                }
-            }
+    // Read-only hardware status pills tucked cleanly between the brand and the caption divider
+    let pills_left = (wordmark_right + 14.0).min(divider_x - 10.0);
+    let pills_right = (divider_x - 10.0).max(pills_left);
+    let pills_rect = Rect::from_min_max(
+        pos2(pills_left, bar_rect.top()),
+        pos2(pills_right, bar_rect.bottom()),
+    );
+    if pills_rect.width() > 40.0 {
+        let mut pills_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(pills_rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        pills_ui.set_clip_rect(pills_rect);
+        pills_ui.spacing_mut().item_spacing.x = 6.0;
+        add_status_pills(&mut pills_ui, bar_rect.width());
+    }
 
-            // Close caption button
-            let close_resp = paint_caption_button(
-                ui,
-                close_rect,
-                ui.scope_id().with("stagepulse_csd_close"),
-                CaptionButtonKind::Close,
-                focused,
-                active_resize.is_some(),
-                chrome.close_tooltip,
-            );
-            if close_resp.clicked() {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
-        });
+    // Minimize caption button
+    let min_resp = paint_caption_button(
+        ui,
+        min_rect,
+        ui.scope_id().with("stagepulse_csd_minimize"),
+        CaptionButtonKind::Minimize,
+        focused,
+        active_resize.is_some(),
+        chrome.minimize_tooltip,
+    );
+    if min_resp.clicked() {
+        if chrome.minimize_hides_to_tray {
+            hide_to_tray = true;
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
+    }
+
+    // Close caption button
+    let close_resp = paint_caption_button(
+        ui,
+        close_rect,
+        ui.scope_id().with("stagepulse_csd_close"),
+        CaptionButtonKind::Close,
+        focused,
+        active_resize.is_some(),
+        chrome.close_tooltip,
+    );
+    if close_resp.clicked() {
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
 
     if chrome.draw_outer_border {
         let border_color = if focused {
@@ -365,10 +377,10 @@ fn paint_caption_button(
     }
 }
 
-/// Vector-painted 16×16 StagePulse telemetry pulse badge matching the taskbar & system tray icon.
+/// Vector-painted StagePulse telemetry pulse badge matching the taskbar & system tray icon.
 fn paint_app_mark(painter: &Painter, rect: Rect, focused: bool) {
     let radius = CornerRadius::same(4);
-    let bg = PALETTE.bg_elevated;
+    let bg = PALETTE.bg_base;
     let rim = if focused {
         PALETTE.border_strong
     } else {
@@ -401,7 +413,7 @@ fn paint_app_mark(painter: &Painter, rect: Rect, focused: bool) {
             )
         })
         .collect();
-    painter.add(egui::Shape::line(screen_pts, Stroke::new(1.35, pulse_color)));
+    painter.add(egui::Shape::line(screen_pts, Stroke::new(1.4, pulse_color)));
 }
 
 #[cfg(test)]
@@ -410,7 +422,7 @@ mod tests {
 
     #[test]
     fn resize_hit_testing_covers_all_edges_and_preserves_caption_buttons() {
-        let rect = Rect::from_min_size(Pos2::ZERO, vec2(1080.0, 772.0));
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(1080.0, 740.0));
 
         // Edges
         assert_eq!(
@@ -418,7 +430,7 @@ mod tests {
             Some(ResizeDirection::North)
         );
         assert_eq!(
-            resize_direction_for_pos(rect, pos2(540.0, 770.0)),
+            resize_direction_for_pos(rect, pos2(540.0, 738.0)),
             Some(ResizeDirection::South)
         );
         assert_eq!(
@@ -440,18 +452,18 @@ mod tests {
             Some(ResizeDirection::NorthEast)
         );
         assert_eq!(
-            resize_direction_for_pos(rect, pos2(2.0, 770.0)),
+            resize_direction_for_pos(rect, pos2(2.0, 738.0)),
             Some(ResizeDirection::SouthWest)
         );
         assert_eq!(
-            resize_direction_for_pos(rect, pos2(1078.0, 770.0)),
+            resize_direction_for_pos(rect, pos2(1078.0, 738.0)),
             Some(ResizeDirection::SouthEast)
         );
 
         // Interior of Close & Minimize buttons must NOT trigger resize
-        assert_eq!(resize_direction_for_pos(rect, pos2(1057.0, 16.0)), None);
-        assert_eq!(resize_direction_for_pos(rect, pos2(1011.0, 16.0)), None);
+        assert_eq!(resize_direction_for_pos(rect, pos2(1057.0, 19.0)), None);
+        assert_eq!(resize_direction_for_pos(rect, pos2(1011.0, 19.0)), None);
         // Interior of title bar drag strip must NOT trigger resize
-        assert_eq!(resize_direction_for_pos(rect, pos2(300.0, 16.0)), None);
+        assert_eq!(resize_direction_for_pos(rect, pos2(300.0, 19.0)), None);
     }
 }

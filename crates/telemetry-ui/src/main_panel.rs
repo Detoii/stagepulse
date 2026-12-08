@@ -1,6 +1,6 @@
 //! 4-tab StagePulse main control panel (pure `egui` + `egui_plot`).
 
-use crate::chrome::{WindowChrome, draw_csd_title_bar};
+use crate::chrome::{WindowChrome, draw_unified_csd_row};
 use crate::hud::{HudAnchor, HudConfig, HudLayout, HudSnapshot, MonitorOption, draw_hud_in_ui, hud_logical_size};
 use crate::theme::{METRICS, PALETTE, mono};
 use crate::widgets::{ButtonVariant, CalloutKind, UiExt};
@@ -126,129 +126,161 @@ pub fn draw_main_panel(
 ) -> Vec<AppAction> {
     let mut actions = Vec::new();
 
-    if let Some(chrome) = &view.window_chrome
-        && draw_csd_title_bar(ui, chrome)
-    {
-        actions.push(AppAction::HideToTray);
-    }
-
     // Top Header & Navigation Bar
-    let header_frame = egui::Frame::side_top_panel(ui.style())
-        .fill(PALETTE.bg_elevated)
-        .stroke(egui::Stroke::new(1.0, PALETTE.border_subtle))
-        .inner_margin(egui::Margin {
-            left: METRICS.pad_lg,
-            right: METRICS.pad_lg,
-            top: METRICS.pad_md,
-            bottom: 0,
-        });
-    egui::Panel::top("stagepulse_header")
-        .frame(header_frame)
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("StagePulse")
-                        .strong()
-                        .size(19.0)
-                        .color(PALETTE.accent),
-                );
-                ui.label(
-                    RichText::new("Works with DSX · Multi-Sim DualSense Haptics")
-                        .small()
-                        .color(PALETTE.text_muted),
-                );
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (hud_label, hud_variant) = if hud_cfg.enabled {
-                        ("HUD Overlay: ON", ButtonVariant::Primary)
-                    } else {
-                        ("HUD Overlay: OFF", ButtonVariant::Secondary)
-                    };
-                    if ui.styled_button(hud_label, hud_variant).clicked() {
-                        hud_cfg.enabled = !hud_cfg.enabled;
-                    }
-
-                    if view.recording_active {
-                        ui.status_pill("REC", PALETTE.danger);
-                    }
-
-                    // RBR Plugin / FFB Bridge status pill (shown when active)
-                    if view.rbr_ffb_source.is_active() {
-                        let col = match view.rbr_ffb_source {
-                            RbrFfbSource::PluginUdp(_) => PALETTE.ok,
-                            RbrFfbSource::ProcessMemory(_) => PALETTE.accent,
-                            RbrFfbSource::Disconnected => PALETTE.text_muted,
-                        };
-                        ui.status_pill(&view.rbr_ffb_source.short_label(), col);
-                    }
-
-                    // Battery pill
-                    if view.controller.backend != ActiveBackend::Disconnected {
-                        ui.status_pill(
-                            &format!("Bat {}%", view.controller.battery_pct),
-                            PALETTE.ok,
-                        );
-                    }
-
-                    // 4-ch Audio status pill
-                    if view.audio_health.connected {
-                        ui.status_pill("4-Ch PCM: Active", PALETTE.accent);
-                    } else {
-                        ui.status_pill("4-Ch PCM: Standby", PALETTE.warn);
-                    }
-
-                    // Controller backend pill
-                    let ctrl_col = match view.controller.backend {
-                        ActiveBackend::Disconnected => PALETTE.danger,
-                        ActiveBackend::NativeBluetoothFallback => PALETTE.warn,
-                        _ => PALETTE.ok,
-                    };
-                    ui.status_pill(view.controller.backend.label(), ctrl_col);
+    if let Some(chrome) = view.window_chrome {
+        // Unified 2-row CSD header (Windows):
+        // Row 1: [badge] StagePulse   [read-only hardware pills]  |  —  ×  (draggable)
+        // Row 2: Tabs                                  Save Config  [HUD Overlay]
+        let header_frame = egui::Frame::NONE
+            .fill(PALETTE.bg_elevated)
+            .inner_margin(egui::Margin::ZERO);
+        egui::Panel::top("stagepulse_header")
+            .frame(header_frame)
+            .show_separator_line(true)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let hide_requested = draw_unified_csd_row(ui, &chrome, |ui, bar_width| {
+                    draw_hardware_status_pills(ui, view, bar_width < 980.0);
                 });
-            });
-
-            ui.add_space(METRICS.gap_xs);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for (tab, label) in [
-                    (MainTab::LiveTelemetry, "Live Telemetry"),
-                    (MainTab::TactileTuning, "Tactile Tuning & Profiles"),
-                    (MainTab::BenchCalibration, "Bench & IMU Calibration"),
-                    (MainTab::OverlayDiagnostics, "Overlay & Diagnostics"),
-                ] {
-                    if ui.tab_button(*active_tab == tab, label).clicked() {
-                        *active_tab = tab;
-                    }
+                if hide_requested {
+                    actions.push(AppAction::HideToTray);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (save_label, save_variant) = if view.has_unsaved_changes {
-                        ("Save Config *", ButtonVariant::Warning)
-                    } else {
-                        ("Save Config", ButtonVariant::Ghost)
-                    };
-                    if ui
-                        .styled_button(save_label, save_variant)
-                        .on_hover_text(
-                            "Persist current haptics, trigger, HUD, and UDP settings to config.toml",
-                        )
-                        .clicked()
-                    {
-                        actions.push(AppAction::SaveConfig);
-                    }
-                    if view.tray_available
-                        && view.tray_cfg.enabled
-                        && ui
-                            .styled_button("Hide to Tray", ButtonVariant::Ghost)
+
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin {
+                        left: METRICS.pad_lg,
+                        right: METRICS.pad_lg,
+                        top: 2,
+                        bottom: 0,
+                    })
+                    .show(ui, |ui| {
+                        let compact_actions = ui.available_width() < 930.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            draw_nav_tabs(ui, active_tab);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = METRICS.gap_sm;
+                                let (hud_label, hud_variant) = match (hud_cfg.enabled, compact_actions) {
+                                    (true, true) => ("HUD: ON", ButtonVariant::Primary),
+                                    (false, true) => ("HUD: OFF", ButtonVariant::Secondary),
+                                    (true, false) => ("HUD Overlay: ON", ButtonVariant::Primary),
+                                    (false, false) => ("HUD Overlay: OFF", ButtonVariant::Secondary),
+                                };
+                                if ui
+                                    .styled_button(hud_label, hud_variant)
+                                    .on_hover_text("Toggle the in-game grip & telemetry HUD overlay")
+                                    .clicked()
+                                {
+                                    hud_cfg.enabled = !hud_cfg.enabled;
+                                }
+
+                                let (save_label, save_variant) = if view.has_unsaved_changes {
+                                    ("Save Config *", ButtonVariant::Warning)
+                                } else {
+                                    ("Save Config", ButtonVariant::Ghost)
+                                };
+                                if ui
+                                    .styled_button(save_label, save_variant)
+                                    .on_hover_text(
+                                        "Persist current haptics, trigger, HUD, and UDP settings to config.toml",
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(AppAction::SaveConfig);
+                                }
+
+                                if !chrome.minimize_hides_to_tray
+                                    && view.tray_available
+                                    && view.tray_cfg.enabled
+                                    && !compact_actions
+                                    && ui
+                                        .styled_button("Hide to Tray", ButtonVariant::Ghost)
+                                        .on_hover_text(
+                                            "Hide window from the taskbar while keeping haptics & HUD active in the system tray",
+                                        )
+                                        .clicked()
+                                {
+                                    actions.push(AppAction::HideToTray);
+                                }
+                            });
+                        });
+                    });
+            });
+    } else {
+        // Standard 2-row header (Linux / compositor-decorated windows)
+        let header_frame = egui::Frame::side_top_panel(ui.style())
+            .fill(PALETTE.bg_elevated)
+            .stroke(egui::Stroke::new(1.0, PALETTE.border_subtle))
+            .inner_margin(egui::Margin {
+                left: METRICS.pad_lg,
+                right: METRICS.pad_lg,
+                top: METRICS.pad_md,
+                bottom: 0,
+            });
+        egui::Panel::top("stagepulse_header")
+            .frame(header_frame)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("StagePulse")
+                            .strong()
+                            .size(19.0)
+                            .color(PALETTE.accent),
+                    );
+                    ui.label(
+                        RichText::new("Works with DSX · Multi-Sim DualSense Haptics")
+                            .small()
+                            .color(PALETTE.text_muted),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (hud_label, hud_variant) = if hud_cfg.enabled {
+                            ("HUD Overlay: ON", ButtonVariant::Primary)
+                        } else {
+                            ("HUD Overlay: OFF", ButtonVariant::Secondary)
+                        };
+                        if ui.styled_button(hud_label, hud_variant).clicked() {
+                            hud_cfg.enabled = !hud_cfg.enabled;
+                        }
+
+                        draw_hardware_status_pills(ui, view, false);
+                    });
+                });
+
+                ui.add_space(METRICS.gap_xs);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    draw_nav_tabs(ui, active_tab);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (save_label, save_variant) = if view.has_unsaved_changes {
+                            ("Save Config *", ButtonVariant::Warning)
+                        } else {
+                            ("Save Config", ButtonVariant::Ghost)
+                        };
+                        if ui
+                            .styled_button(save_label, save_variant)
                             .on_hover_text(
-                                "Hide window from the taskbar while keeping haptics & HUD active in the system tray",
+                                "Persist current haptics, trigger, HUD, and UDP settings to config.toml",
                             )
                             .clicked()
-                    {
-                        actions.push(AppAction::HideToTray);
-                    }
+                        {
+                            actions.push(AppAction::SaveConfig);
+                        }
+                        if view.tray_available
+                            && view.tray_cfg.enabled
+                            && ui
+                                .styled_button("Hide to Tray", ButtonVariant::Ghost)
+                                .on_hover_text(
+                                    "Hide window from the taskbar while keeping haptics & HUD active in the system tray",
+                                )
+                                .clicked()
+                        {
+                            actions.push(AppAction::HideToTray);
+                        }
+                    });
                 });
             });
-        });
+    }
 
     let central_frame = egui::Frame::central_panel(ui.style())
         .inner_margin(egui::Margin::same(METRICS.pad_lg));
@@ -272,6 +304,71 @@ pub fn draw_main_panel(
         });
 
     actions
+}
+
+fn draw_nav_tabs(ui: &mut Ui, active_tab: &mut MainTab) {
+    for (tab, label) in [
+        (MainTab::LiveTelemetry, "Live Telemetry"),
+        (MainTab::TactileTuning, "Tactile Tuning & Profiles"),
+        (MainTab::BenchCalibration, "Bench & IMU Calibration"),
+        (MainTab::OverlayDiagnostics, "Overlay & Diagnostics"),
+    ] {
+        if ui.tab_button(*active_tab == tab, label).clicked() {
+            *active_tab = tab;
+        }
+    }
+}
+
+fn draw_hardware_status_pills(ui: &mut Ui, view: &UiRuntimeView<'_>, compact: bool) {
+    if view.recording_active {
+        ui.status_pill("REC", PALETTE.danger);
+    }
+
+    if view.rbr_ffb_source.is_active() {
+        let col = match view.rbr_ffb_source {
+            RbrFfbSource::PluginUdp(_) => PALETTE.ok,
+            RbrFfbSource::ProcessMemory(_) => PALETTE.accent,
+            RbrFfbSource::Disconnected => PALETTE.text_muted,
+        };
+        ui.status_pill(&view.rbr_ffb_source.short_label(), col);
+    }
+
+    if view.controller.backend != ActiveBackend::Disconnected {
+        ui.status_pill(&format!("Bat {}%", view.controller.battery_pct), PALETTE.ok);
+    }
+
+    let audio_label = match (view.audio_health.connected, compact) {
+        (true, true) => "4-Ch PCM",
+        (false, true) => "PCM Standby",
+        (true, false) => "4-Ch PCM: Active",
+        (false, false) => "4-Ch PCM: Standby",
+    };
+    ui.status_pill(
+        audio_label,
+        if view.audio_health.connected {
+            PALETTE.accent
+        } else {
+            PALETTE.warn
+        },
+    );
+
+    let ctrl_col = match view.controller.backend {
+        ActiveBackend::Disconnected => PALETTE.danger,
+        ActiveBackend::NativeBluetoothFallback => PALETTE.warn,
+        _ => PALETTE.ok,
+    };
+    let ctrl_label = if compact {
+        match view.controller.backend {
+            ActiveBackend::Disconnected => "Disconnected",
+            ActiveBackend::NativeUsb => "Native USB",
+            ActiveBackend::NativeBluetoothFallback => "Native BT",
+            ActiveBackend::DsxV3 => "DSX v3",
+            ActiveBackend::DsxLegacyUdp => "DSX UDP",
+        }
+    } else {
+        view.controller.backend.label()
+    };
+    ui.status_pill(ctrl_label, ctrl_col);
 }
 
 fn draw_live_telemetry_tab(

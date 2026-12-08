@@ -3,8 +3,8 @@ use haptics_dsp::HapticConfig;
 use platform_io::{ActiveBackend, AudioHealth, ControllerConfig, ControllerStatus};
 use sim_telemetry::{BenchState, GameId, RbrFfbSource, ReplayUiState};
 use telemetry_ui::{
-    CSD_TITLE_BAR_HEIGHT, HudConfig, HudLayout, HudSnapshot, MainTab, MonitorOption, PALETTE,
-    TrayConfig, UiRuntimeView, WindowChrome, apply_theme, draw_main_panel,
+    HudConfig, HudLayout, HudSnapshot, MainTab, MonitorOption, PALETTE, TrayConfig, UiRuntimeView,
+    WindowChrome, apply_theme, draw_main_panel,
 };
 
 #[test]
@@ -27,12 +27,9 @@ fn tab_cards_fit_at_minimum_and_default_size() {
     for (size, window_chrome) in [
         (vec2(880.0, 620.0), None),
         (vec2(1080.0, 740.0), None),
+        (vec2(880.0, 620.0), Some(WindowChrome::default())),
         (
-            vec2(880.0, 620.0 + CSD_TITLE_BAR_HEIGHT),
-            Some(WindowChrome::default()),
-        ),
-        (
-            vec2(1080.0, 740.0 + CSD_TITLE_BAR_HEIGHT),
+            vec2(1080.0, 740.0),
             Some(WindowChrome {
                 draw_outer_border: true,
                 ..WindowChrome::default()

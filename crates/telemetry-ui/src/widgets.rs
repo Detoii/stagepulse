@@ -235,7 +235,7 @@ impl UiExt for Ui {
             .show(self, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::empty());
                     ui.painter().circle_filled(r.center(), 4.0, dot_color);
                     ui.label(RichText::new(text).size(11.5).color(PALETTE.text_primary));
                 });

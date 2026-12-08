@@ -594,7 +594,6 @@ impl eframe::App for StagePulseApp {
                     && host.cfg.tray.enabled
                     && host.cfg.tray.close_to_tray;
                 Some(telemetry_ui::WindowChrome {
-                    subtitle: "DualSense Haptics & Grip HUD",
                     minimize_hides_to_tray,
                     minimize_tooltip: if minimize_hides_to_tray {
                         "Minimize to Tray"
@@ -1381,18 +1380,13 @@ fn main() -> eframe::Result<()> {
             continue;
         }
 
-        #[cfg(target_os = "windows")]
-        let csd_extra_h = telemetry_ui::CSD_TITLE_BAR_HEIGHT;
-        #[cfg(not(target_os = "windows"))]
-        let csd_extra_h = 0.0;
-
         let mut viewport = egui::ViewportBuilder::default()
             .with_app_id("stagepulse")
             .with_title("StagePulse — DualSense Haptics & Grip HUD (Works with DSX)")
             .with_icon(std::sync::Arc::clone(&app_icon))
-            .with_inner_size([1080.0, 740.0 + csd_extra_h])
-            .with_min_inner_size([880.0, 620.0 + csd_extra_h])
-            .with_max_inner_size([1360.0, 880.0 + csd_extra_h])
+            .with_inner_size([1080.0, 740.0])
+            .with_min_inner_size([880.0, 620.0])
+            .with_max_inner_size([1360.0, 880.0])
             .with_maximize_button(false)
             .with_visible(visible);
         #[cfg(target_os = "windows")]

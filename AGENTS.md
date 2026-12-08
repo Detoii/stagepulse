@@ -27,17 +27,22 @@ Cross-platform (Linux & Windows) Rust + `egui` procedural 4-ch DualSense / DualS
 - **Proton/Wine HID contention (`crates/platform-io/src/controller.rs`, `crates/app/src/runtime.rs`):** Proton-GE's `winedevice.exe` shares `/dev/hidraw` and periodically sends legacy DS4 rumble `(0, 0)`, which mutes USB audio haptics. Keep `pump_usb_audio_keepalive()` running at `<= 8 ms` with zero flags (`valid_flag0 = 0x00, valid_flag1 = 0x00`) so USB audio haptics stay locked open without disturbing adaptive triggers or LEDs.
 - **Trigger pacing (`crates/platform-io/src/controller.rs`):** Keep vibration-to-vibration parameter updates paced `>= 24 ms` so DualSense firmware does not reset the trigger actuator phase mid-cycle.
 - **Impact peak latching (`AudioMetersAtomic::latch_impacts` / `take_latched_impacts`):** Always latch 720 Hz impact peaks between the engine thread and the audio callback so 1–2 tick rut/curb spikes are never overwritten before synthesis.
+- **Windows deferred HUD viewport (`crates/app/src/overlay_viewport.rs`, `crates/app/src/main.rs`):** Host the Windows/X11 HUD via `show_viewport_deferred` with `StagePulseApp::clear_color` returning `[0.0, 0.0, 0.0, 0.0]`, a `2–6 ms` Windows repaint yield whenever `delay.is_zero()` while the HUD is visible, and a `>= 30 ms` `request_repaint_of(hud_viewport_id())` watchdog (`ui()` + `logic()`). Removing the deferral risks dual-swapchain GPU driver timeouts on high-refresh setups; removing the yield or watchdog lets unthrottled `ROOT` `WM_USER` repaints starve the HUD's Win32 `WM_PAINT` into `eframe`'s `PassMode::LogicOnly`.
+- **Windows runtime log (`crates/app/src/main.rs`):** GUI launches tee logs and panics to `%LOCALAPPDATA%\Detoii\StagePulse\data\stagepulse.log` (`warn,stagepulse=info,platform_io=info,dsx_bridge=info` by default).
 
 ## Verification & HIL Commands
 
 Run `cargo fmt --all` after Rust edits. Before finishing, run the formatting check and validation commands below.
 
+**Test both profiles.** GitHub CI (`.github/workflows/ci.yml`, Debian 12 + Windows) runs `cargo test --locked --workspace` in the **debug** profile, which enables `debug_assertions`. Dependencies such as `egui`/`epaint` panic only under `debug_assertions` (e.g. dropping an unapplied `TexturesDelta` from `ctx.run_ui` — call `output.textures_delta.clear()` in tests instead of `let _ =`). A `--release`-only pass can therefore hide CI failures. Always run **both** the debug and release test passes; do not report green on release alone.
+
 ```bash
 # Formatting, strict compile + unit tests (auto-validates surface classifier against local recordings/*.simrec)
 cargo fmt --all -- --check
 RUSTFLAGS="-D warnings" cargo check --workspace --all-targets
-cargo test --release --workspace
-cargo build --release --bin stagepulse
+cargo test --locked --workspace             # debug profile — exactly what CI runs
+cargo test --locked --release --workspace   # release profile
+cargo build --locked --release --bin stagepulse
 
 # Headless diagnostics & Hardware-in-the-Loop (close GUI first so HID/audio are free)
 stagepulse --self-check

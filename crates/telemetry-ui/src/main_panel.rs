@@ -1459,7 +1459,7 @@ mod tests {
         };
 
         let mut bounds_opt = None;
-        let _ = ctx.run_ui(
+        let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -1472,6 +1472,8 @@ mod tests {
                 bounds_opt = Some(*resp.transform.bounds());
             },
         );
+        // egui panics under `debug_assertions` if a TexturesDelta is dropped unapplied.
+        out.textures_delta.clear();
         let bounds = bounds_opt.expect("plot bounds");
         assert!(
             (bounds.min()[0] - 94.0).abs() < 1e-6,
@@ -1562,7 +1564,7 @@ mod tests {
             window_chrome: None,
         };
 
-        let out = ctx.run_ui(
+        let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -1574,6 +1576,8 @@ mod tests {
                 let _ = draw_live_trace_plot(ui, &view, 240.0);
             },
         );
+        // egui panics under `debug_assertions` if a TexturesDelta is dropped unapplied.
+        out.textures_delta.clear();
 
         fn has_band(shape: &egui::Shape) -> bool {
             match shape {

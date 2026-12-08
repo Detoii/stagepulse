@@ -231,6 +231,11 @@ impl RbrUdpInput {
 /// RAII guard raising Windows timer resolution to 1 ms (`timeBeginPeriod(1)`) so
 /// `NON_RBR_LOOP_SLEEP` (4 ms) and `RbrNgpReceiver`'s 4 ms `SO_RCVTIMEO` wake at
 /// ~250 Hz instead of quantizing to the default 15.6 ms (64 Hz) Windows tick.
+///
+/// Since Windows 10 2004 / Server 2022+ `timeBeginPeriod` is per-process and is
+/// silently ignored for processes without a foreground/visible window (e.g. CI
+/// runners, minimized or occluded HUD hosts), so the guard also opts the process
+/// out of `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`.
 /// No-op on non-Windows targets.
 struct HighResTimerGuard {
     #[cfg(target_os = "windows")]
@@ -246,6 +251,7 @@ impl HighResTimerGuard {
                 fn timeBeginPeriod(u_period: u32) -> u32;
             }
             const TIMERR_NOERROR: u32 = 0;
+            honor_timer_resolution_requests();
             let active = unsafe { timeBeginPeriod(1) } == TIMERR_NOERROR;
             Self { active }
         }
@@ -253,6 +259,51 @@ impl HighResTimerGuard {
         {
             Self {}
         }
+    }
+}
+
+/// Opt the current process out of Windows' "ignore timer resolution" power
+/// throttling so `timeBeginPeriod(1)` is honored even when the process owns no
+/// visible window. Best-effort: failure (e.g. pre-Windows 8) is harmless.
+#[cfg(target_os = "windows")]
+fn honor_timer_resolution_requests() {
+    #[repr(C)]
+    struct ProcessPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn SetProcessInformation(
+            process: *mut core::ffi::c_void,
+            information_class: i32,
+            information: *const core::ffi::c_void,
+            information_size: u32,
+        ) -> i32;
+    }
+    const PROCESS_POWER_THROTTLING: i32 = 4; // ProcessPowerThrottling
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+    // ControlMask bit set + StateMask bit clear = explicitly do NOT ignore timer resolution.
+    let state = ProcessPowerThrottlingState {
+        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        control_mask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        state_mask: 0,
+    };
+    let ok = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            PROCESS_POWER_THROTTLING,
+            &state as *const _ as *const core::ffi::c_void,
+            core::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+        )
+    };
+    if ok == 0 {
+        warn!(
+            "SetProcessInformation(ProcessPowerThrottling) failed; timer resolution may be coarse"
+        );
     }
 }
 

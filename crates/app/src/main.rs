@@ -57,31 +57,38 @@ impl StatusToast {
 mod tests {
     use super::*;
 
+    /// Run one egui frame and clear its 	extures_delta: egui panics under
+    /// debug_assertions if an unapplied TexturesDelta is dropped.
+    fn run_ui_and_clear(ctx: &egui::Context, run_ui: impl FnMut(&mut egui::Ui)) {
+        let mut output = ctx.run_ui(egui::RawInput::default(), run_ui);
+        output.textures_delta.clear();
+    }
+
     #[test]
     fn status_toast_schedules_fade_then_expires() {
         let ctx = egui::Context::default();
         let mut toast = Some(StatusToast::new("Saved config.toml".into(), false));
         let expires_at = toast.as_ref().unwrap().expires_at;
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+        run_ui_and_clear(&ctx, |_| {
             assert_eq!(
                 draw_status_toast(&ctx, &mut toast, expires_at - TOAST_LIFETIME),
                 Some(TOAST_LIFETIME - TOAST_FADE)
             );
         });
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+        run_ui_and_clear(&ctx, |_| {
             assert_eq!(
                 draw_status_toast(&ctx, &mut toast, expires_at - Duration::from_millis(200)),
                 Some(Duration::from_millis(16))
             );
         });
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+        run_ui_and_clear(&ctx, |_| {
             assert_eq!(
                 draw_status_toast(&ctx, &mut toast, expires_at - Duration::from_millis(1)),
                 Some(Duration::from_millis(1))
             );
         });
         assert!(toast.is_some());
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+        run_ui_and_clear(&ctx, |_| {
             assert_eq!(draw_status_toast(&ctx, &mut toast, expires_at), None);
         });
         assert!(toast.is_none());

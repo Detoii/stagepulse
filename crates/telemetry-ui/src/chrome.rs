@@ -503,7 +503,7 @@ mod tests {
     fn title_and_dsx_subtitle_share_exact_typographic_baseline() {
         let ctx = egui::Context::default();
         crate::theme::apply_theme(&ctx);
-        let out = ctx.run_ui(
+        let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080.0, 740.0))),
                 ..Default::default()
@@ -512,6 +512,8 @@ mod tests {
                 let _ = draw_unified_csd_row(ui, &WindowChrome::default(), |_, _| {});
             },
         );
+        // egui panics under `debug_assertions` if a TexturesDelta is dropped unapplied.
+        out.textures_delta.clear();
 
         let mut brand_baseline = None;
         let mut dsx_baseline = None;

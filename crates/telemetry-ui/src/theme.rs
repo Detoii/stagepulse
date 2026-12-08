@@ -521,7 +521,8 @@ mod tests {
             );
 
             // Verify every special symbol used across StagePulse UI resolves without tofu.
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            // egui panics under `debug_assertions` if a TexturesDelta is dropped unapplied.
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let ui_chars = "StagePulse · – — … • Δ × +0.0% km/h";
                 ui.ctx().fonts_mut(|f| {
                     assert!(f.has_glyphs(&FontId::proportional(14.0), ui_chars));
@@ -529,6 +530,7 @@ mod tests {
                     assert!(f.has_glyphs(&mono(13.0), "0.0 km/h FL +0.0% Δ"));
                 });
             });
+            out.textures_delta.clear();
         }
     }
 }

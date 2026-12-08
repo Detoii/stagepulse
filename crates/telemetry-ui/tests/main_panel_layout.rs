@@ -92,7 +92,7 @@ fn tab_cards_fit_at_minimum_and_default_size() {
                 chart_x_max: None,
                 window_chrome,
             };
-            let output = ctx.run_ui(
+            let mut output = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
                     ..Default::default()
@@ -104,6 +104,8 @@ fn tab_cards_fit_at_minimum_and_default_size() {
                     );
                 },
             );
+            // egui panics under `debug_assertions` if a TexturesDelta is dropped unapplied.
+            output.textures_delta.clear();
             let cards: Vec<_> = output
                 .shapes
                 .iter()

@@ -129,42 +129,36 @@ mod tests {
         let t0 = Instant::now();
         // Native refresh rate enabled -> immediate VSync-paced repaint (`Duration::ZERO`)
         assert_eq!(
-            adaptive_repaint_delay(
-                true, false, true, false, true, false, false, None, &mut pacer, t0
-            ),
+            adaptive_repaint_delay(true, false, true, false, true, false, None, &mut pacer, t0),
             Duration::ZERO
         );
         assert_eq!(
-            adaptive_repaint_delay(
-                true, false, false, true, true, false, false, None, &mut pacer, t0
-            ),
+            adaptive_repaint_delay(true, false, false, true, true, false, None, &mut pacer, t0),
             Duration::ZERO
         );
 
         // Base 60 FPS mode (native_refresh_rate = false) uses phase-locked 60 Hz pacing
-        let d0 = adaptive_repaint_delay(
-            true, false, false, true, false, false, false, None, &mut pacer, t0,
-        );
+        let d0 =
+            adaptive_repaint_delay(true, false, false, true, false, false, None, &mut pacer, t0);
         assert!(d0 > Duration::ZERO && d0 <= BASE_60_FPS_PERIOD);
 
         // Unfocused without full_fps_when_unfocused stays throttled even if native_refresh_rate is on
         assert_eq!(
-            adaptive_repaint_delay(
-                true, false, false, false, true, false, false, None, &mut pacer, t0
-            ),
+            adaptive_repaint_delay(true, false, false, false, true, false, None, &mut pacer, t0),
             Duration::from_millis(330)
+        );
+        // An enabled/active viewport HUD does NOT force the unfocused root window to full FPS
+        assert_eq!(
+            adaptive_repaint_delay(true, false, false, false, true, true, None, &mut pacer, t0),
+            Duration::from_millis(250)
         );
         // Minimized or hidden windows stay throttled even if toggles are on
         assert_eq!(
-            adaptive_repaint_delay(
-                true, true, false, true, true, false, false, None, &mut pacer, t0
-            ),
+            adaptive_repaint_delay(true, true, false, true, true, false, None, &mut pacer, t0),
             Duration::from_millis(330)
         );
         assert_eq!(
-            adaptive_repaint_delay(
-                false, false, false, true, true, false, false, None, &mut pacer, t0
-            ),
+            adaptive_repaint_delay(false, false, false, true, true, false, None, &mut pacer, t0),
             Duration::from_millis(500)
         );
     }
@@ -262,7 +256,6 @@ impl HostState {
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
         let saved_cfg_toml = toml::to_string(&cfg).unwrap_or_default();
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut runtime = StagePulseRuntime::spawn(&cfg);
 
         let last_sent_haptics = cfg.haptics;
@@ -280,6 +273,10 @@ impl HostState {
             runtime.hud_rx.take().expect("hud triple_buffer"),
             !start_hidden,
         );
+        #[cfg(target_os = "linux")]
+        let viewport_hud = overlay_viewport::ViewportHudState::default();
+        #[cfg(not(target_os = "linux"))]
+        let viewport_hud = overlay_viewport::ViewportHudState::new(runtime.hud_rx.take());
 
         Self {
             cfg,
@@ -288,7 +285,7 @@ impl HostState {
             runtime,
             #[cfg(target_os = "linux")]
             wl_overlay,
-            viewport_hud: overlay_viewport::ViewportHudState::default(),
+            viewport_hud,
             active_tab: MainTab::LiveTelemetry,
             slip_history: VecDeque::with_capacity(2048),
             vcm_left_history: VecDeque::with_capacity(2048),
@@ -369,6 +366,23 @@ struct StagePulseApp {
 impl StagePulseApp {
     fn new(cc: &eframe::CreationContext<'_>, host: Rc<RefCell<HostState>>) -> Self {
         telemetry_ui::theme::apply_theme(&cc.egui_ctx);
+        if let Some(rs) = cc.wgpu_render_state.as_ref() {
+            let adapter_info = rs.adapter.get_info();
+            info!(
+                "GPU renderer: {} (backend={:?}, type={:?}, driver='{}' '{}')",
+                adapter_info.name,
+                adapter_info.backend,
+                adapter_info.device_type,
+                adapter_info.driver,
+                adapter_info.driver_info
+            );
+            rs.device.on_uncaptured_error(std::sync::Arc::new(|err| {
+                tracing::error!("wgpu uncaptured error: {err}");
+            }));
+            rs.device.set_device_lost_callback(|reason, msg| {
+                tracing::error!("wgpu device lost ({reason:?}): {msg}");
+            });
+        }
         let is_wayland = matches!(
             cc.display_handle().map(|h| h.as_raw()),
             Ok(RawDisplayHandle::Wayland(_))
@@ -460,10 +474,24 @@ impl StagePulseApp {
 }
 
 impl eframe::App for StagePulseApp {
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Deferred secondary viewports (the HUD overlay) clear with app.clear_color().
+        // Root window panels paint opaque backgrounds, while the transparent HUD needs alpha 0.
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let host_rc = Rc::clone(&self.host);
         let host = host_rc.borrow();
         self.maybe_release_main_init(&host);
+        if !host.window_visible
+            && !host.uses_wayland_layer_overlay()
+            && host
+                .viewport_hud
+                .is_hud_overdue(Instant::now(), Duration::from_millis(30))
+        {
+            ctx.request_repaint_of(overlay_viewport::hud_viewport_id());
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -922,7 +950,6 @@ impl eframe::App for StagePulseApp {
                 self.focus_retry_until = None;
             }
         }
-        let viewport_hud_active = !uses_wl_overlay && host.viewport_hud.hud_visible;
         let frame_now = Instant::now();
         let mut delay = adaptive_repaint_delay(
             host.window_visible,
@@ -930,7 +957,6 @@ impl eframe::App for StagePulseApp {
             focused,
             host.cfg.full_fps_when_unfocused,
             host.cfg.native_refresh_rate,
-            viewport_hud_active,
             !uses_wl_overlay && host.cfg.hud.enabled,
             toast_repaint,
             &mut self.frame_pacer,
@@ -939,8 +965,27 @@ impl eframe::App for StagePulseApp {
         if self.focus_retry_until.is_some() || !self.main_init_released {
             delay = delay.min(Duration::from_millis(16));
         }
+        #[cfg(target_os = "windows")]
+        let yield_for_deferred_hud = !uses_wl_overlay && host.viewport_hud.hud_visible;
+        #[cfg(not(target_os = "windows"))]
+        let yield_for_deferred_hud = false;
+
         if delay.is_zero() {
-            ctx.request_repaint();
+            if yield_for_deferred_hud {
+                // Avoid posting Duration::ZERO (WM_USER) inside WM_PAINT while a deferred HUD
+                // viewport is active, which can starve the HUD window's synthesized WM_PAINT.
+                let yield_ms = if host
+                    .viewport_hud
+                    .is_hud_overdue(frame_now, Duration::from_millis(20))
+                {
+                    6
+                } else {
+                    2
+                };
+                ctx.request_repaint_after(Duration::from_millis(yield_ms));
+            } else {
+                ctx.request_repaint();
+            }
         } else {
             ctx.request_repaint_after(delay);
         }
@@ -1004,14 +1049,13 @@ fn adaptive_repaint_delay(
     focused: bool,
     full_fps_when_unfocused: bool,
     native_refresh_rate: bool,
-    viewport_hud_active: bool,
     viewport_hud_enabled: bool,
     toast_repaint: Option<Duration>,
     frame_pacer: &mut FramePacer,
     now: Instant,
 ) -> Duration {
     let active_window = window_visible && !minimized;
-    if (active_window && (focused || full_fps_when_unfocused)) || viewport_hud_active {
+    if active_window && (focused || full_fps_when_unfocused) {
         if native_refresh_rate {
             frame_pacer.reset();
             Duration::ZERO
@@ -1380,6 +1424,47 @@ fn default_recording_output(name: &str) -> String {
     }
 }
 
+fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "warn,stagepulse=info,platform_io=info,dsx_bridge=info".into());
+
+    #[cfg(target_os = "windows")]
+    {
+        use tracing_subscriber::fmt::writer::MakeWriterExt as _;
+
+        let log_file = directories::ProjectDirs::from("io", "Detoii", "StagePulse").and_then(|d| {
+            let dir = d.data_local_dir();
+            std::fs::create_dir_all(dir).ok()?;
+            let path = dir.join("stagepulse.log");
+            let truncate = std::fs::metadata(&path).is_ok_and(|m| m.len() > 512 * 1024);
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(!truncate)
+                .truncate(truncate)
+                .open(path)
+                .ok()
+                .map(std::sync::Mutex::new)
+        });
+
+        if let Some(file) = log_file {
+            let prev_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |panic_info| {
+                tracing::error!("StagePulse panic: {panic_info}");
+                prev_hook(panic_info);
+            }));
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(std::io::stderr.and(file))
+                .init();
+            return;
+        }
+    }
+
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
@@ -1400,12 +1485,7 @@ fn main() -> eframe::Result<()> {
         }
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "stagepulse=info,platform_io=info,dsx_bridge=info".into()),
-        )
-        .init();
+    init_logging();
 
     let cli_backend = parse_cli_backend(&args);
     if args.iter().any(|a| a == "--self-check") {
@@ -1512,8 +1592,28 @@ fn main() -> eframe::Result<()> {
         #[cfg(target_os = "windows")]
         let viewport = viewport.with_decorations(false);
 
+        let mut wgpu_options = eframe::WgpuConfiguration::default();
+        wgpu_options.on_surface_status = std::sync::Arc::new(|status| match status {
+            eframe::wgpu::CurrentSurfaceTexture::Outdated => {
+                tracing::debug!("Surface outdated; reconfiguring");
+                eframe::egui_wgpu::SurfaceErrorAction::Reconfigure
+            }
+            eframe::wgpu::CurrentSurfaceTexture::Lost => {
+                tracing::warn!("Surface lost; recreating swapchain");
+                eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface
+            }
+            eframe::wgpu::CurrentSurfaceTexture::Occluded => {
+                eframe::egui_wgpu::SurfaceErrorAction::SkipFrame
+            }
+            other => {
+                tracing::warn!("Dropped frame with surface status: {other:?}");
+                eframe::egui_wgpu::SurfaceErrorAction::SkipFrame
+            }
+        });
+
         let options = eframe::NativeOptions {
             viewport,
+            wgpu_options,
             ..Default::default()
         };
 

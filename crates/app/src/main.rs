@@ -136,38 +136,94 @@ mod tests {
         let t0 = Instant::now();
         // Native refresh rate enabled -> immediate VSync-paced repaint (`Duration::ZERO`)
         assert_eq!(
-            adaptive_repaint_delay(true, false, true, false, true, false, None, &mut pacer, t0),
+            adaptive_repaint_delay(
+                true, false, false, true, false, true, false, None, &mut pacer, t0
+            ),
             Duration::ZERO
         );
         assert_eq!(
-            adaptive_repaint_delay(true, false, false, true, true, false, None, &mut pacer, t0),
+            adaptive_repaint_delay(
+                true, false, false, false, true, true, false, None, &mut pacer, t0
+            ),
             Duration::ZERO
         );
 
         // Base 60 FPS mode (native_refresh_rate = false) uses phase-locked 60 Hz pacing
-        let d0 =
-            adaptive_repaint_delay(true, false, false, true, false, false, None, &mut pacer, t0);
+        let d0 = adaptive_repaint_delay(
+            true, false, false, false, true, false, false, None, &mut pacer, t0,
+        );
         assert!(d0 > Duration::ZERO && d0 <= BASE_60_FPS_PERIOD);
 
         // Unfocused without full_fps_when_unfocused stays throttled even if native_refresh_rate is on
         assert_eq!(
-            adaptive_repaint_delay(true, false, false, false, true, false, None, &mut pacer, t0),
+            adaptive_repaint_delay(
+                true, false, false, false, false, true, false, None, &mut pacer, t0
+            ),
             Duration::from_millis(330)
         );
         // An enabled/active viewport HUD does NOT force the unfocused root window to full FPS
         assert_eq!(
-            adaptive_repaint_delay(true, false, false, false, true, true, None, &mut pacer, t0),
+            adaptive_repaint_delay(
+                true, false, false, false, false, true, true, None, &mut pacer, t0
+            ),
             Duration::from_millis(250)
         );
-        // Minimized or hidden windows stay throttled even if toggles are on
+        // Minimized, occluded, or hidden windows stay throttled even if toggles are on
         assert_eq!(
-            adaptive_repaint_delay(true, true, false, true, true, false, None, &mut pacer, t0),
+            adaptive_repaint_delay(
+                true, true, false, false, true, true, false, None, &mut pacer, t0
+            ),
             Duration::from_millis(330)
         );
         assert_eq!(
-            adaptive_repaint_delay(false, false, false, true, true, false, None, &mut pacer, t0),
+            adaptive_repaint_delay(
+                true, false, true, false, true, true, false, None, &mut pacer, t0
+            ),
+            Duration::from_millis(330)
+        );
+        assert_eq!(
+            adaptive_repaint_delay(
+                false, false, false, false, true, true, false, None, &mut pacer, t0
+            ),
             Duration::from_millis(500)
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_adapter_rank_prefers_dx12_and_honors_power_preference() {
+        use eframe::wgpu::{Backend, DeviceType, PowerPreference};
+
+        let dx12_dgpu = windows_adapter_rank(
+            Backend::Dx12,
+            DeviceType::DiscreteGpu,
+            PowerPreference::HighPerformance,
+        );
+        let vk_dgpu = windows_adapter_rank(
+            Backend::Vulkan,
+            DeviceType::DiscreteGpu,
+            PowerPreference::HighPerformance,
+        );
+        let dx12_igpu = windows_adapter_rank(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            PowerPreference::HighPerformance,
+        );
+        assert!(dx12_dgpu < vk_dgpu);
+        assert!(dx12_igpu < vk_dgpu);
+        assert!(dx12_dgpu < dx12_igpu);
+
+        let low_igpu = windows_adapter_rank(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            PowerPreference::LowPower,
+        );
+        let low_dgpu = windows_adapter_rank(
+            Backend::Dx12,
+            DeviceType::DiscreteGpu,
+            PowerPreference::LowPower,
+        );
+        assert!(low_igpu < low_dgpu);
     }
 
     #[test]
@@ -925,10 +981,11 @@ impl eframe::App for StagePulseApp {
             );
         }
 
-        // Adaptive repaint discipline: 60 Hz while focused, configured to animate at full
-        // speed while unfocused, or viewport HUD visible; 3–4 Hz in background
+        // Adaptive repaint discipline: 60 Hz (or native refresh) while focused or configured
+        // to animate while unfocused; 3–4 Hz in background or when occluded/minimized
         // (a visible toast keeps repainting so it fades out and clears on time).
         let minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
+        let occluded = ctx.input(|i| i.viewport().occluded) == Some(true);
         let focused = ctx.input(|i| i.focused);
         #[cfg(target_os = "windows")]
         if self.dwm_draws_border
@@ -953,12 +1010,23 @@ impl eframe::App for StagePulseApp {
             }
         }
         let frame_now = Instant::now();
+        #[cfg(target_os = "windows")]
+        let yield_for_deferred_hud = !uses_wl_overlay && host.viewport_hud.hud_visible;
+        #[cfg(not(target_os = "windows"))]
+        let yield_for_deferred_hud = false;
+
+        // While the Windows deferred HUD is active alongside an unfocused root window,
+        // cap the background root window at 60 Hz rather than uncapped native refresh (e.g. 280 Hz)
+        // so it does not compete with RBR or starve the HUD's WM_PAINT loop.
+        let allow_native_refresh =
+            host.cfg.native_refresh_rate && (focused || !yield_for_deferred_hud);
         let mut delay = adaptive_repaint_delay(
             host.window_visible,
             minimized,
+            occluded,
             focused,
             host.cfg.full_fps_when_unfocused,
-            host.cfg.native_refresh_rate,
+            allow_native_refresh,
             !uses_wl_overlay && host.cfg.hud.enabled,
             toast_repaint,
             &mut self.frame_pacer,
@@ -967,10 +1035,6 @@ impl eframe::App for StagePulseApp {
         if self.focus_retry_until.is_some() || !self.main_init_released {
             delay = delay.min(Duration::from_millis(16));
         }
-        #[cfg(target_os = "windows")]
-        let yield_for_deferred_hud = !uses_wl_overlay && host.viewport_hud.hud_visible;
-        #[cfg(not(target_os = "windows"))]
-        let yield_for_deferred_hud = false;
 
         if delay.is_zero() {
             if yield_for_deferred_hud {
@@ -1048,6 +1112,7 @@ fn compute_chart_display_time(engine_t: f64, ui_now_s: f64, prev_display_t: f64)
 fn adaptive_repaint_delay(
     window_visible: bool,
     minimized: bool,
+    occluded: bool,
     focused: bool,
     full_fps_when_unfocused: bool,
     native_refresh_rate: bool,
@@ -1056,7 +1121,7 @@ fn adaptive_repaint_delay(
     frame_pacer: &mut FramePacer,
     now: Instant,
 ) -> Duration {
-    let active_window = window_visible && !minimized;
+    let active_window = window_visible && !minimized && !occluded;
     if active_window && (focused || full_fps_when_unfocused) {
         if native_refresh_rate {
             frame_pacer.reset();
@@ -1600,9 +1665,16 @@ fn main() -> eframe::Result<()> {
             .with_maximize_button(false)
             .with_visible(visible);
         #[cfg(target_os = "windows")]
-        let viewport = viewport.with_decorations(false);
+        let viewport = viewport
+            .with_decorations(false)
+            // Enables `support_transparent_backbuffer` in egui-wgpu so DX12 `DxgiFromVisual`
+            // uses `PreMultiplied` alpha for the transparent deferred HUD viewport while the
+            // root panels paint opaque backgrounds.
+            .with_transparent(true);
 
         let mut wgpu_options = eframe::WgpuConfiguration::default();
+        #[cfg(target_os = "windows")]
+        configure_windows_wgpu(&mut wgpu_options);
         wgpu_options.on_surface_status = std::sync::Arc::new(|status| match status {
             eframe::wgpu::CurrentSurfaceTexture::Outdated => {
                 tracing::debug!("Surface outdated; reconfiguring");
@@ -1651,6 +1723,73 @@ fn main() -> eframe::Result<()> {
 
     host.borrow_mut().shutdown();
     run_result
+}
+
+#[cfg(target_os = "windows")]
+fn windows_adapter_rank(
+    backend: eframe::wgpu::Backend,
+    device_type: eframe::wgpu::DeviceType,
+    power_preference: eframe::wgpu::PowerPreference,
+) -> (u8, u8) {
+    use eframe::wgpu::{Backend, DeviceType, PowerPreference};
+
+    // Prefer DirectX 12 over Vulkan on Windows to avoid AMD Vulkan multi-swapchain
+    // presentation timeouts (LiveKernelEvent 141 TDR) alongside fullscreen/borderless games.
+    let backend_rank = match backend {
+        Backend::Dx12 => 0,
+        Backend::Vulkan => 1,
+        Backend::Gl => 2,
+        _ => 3,
+    };
+    let device_rank = match (power_preference, device_type) {
+        (PowerPreference::LowPower, DeviceType::IntegratedGpu) => 0,
+        (PowerPreference::LowPower, DeviceType::DiscreteGpu) => 1,
+        (_, DeviceType::DiscreteGpu) => 0,
+        (_, DeviceType::IntegratedGpu) => 1,
+        (_, DeviceType::VirtualGpu) => 2,
+        (_, DeviceType::Other) => 3,
+        (_, DeviceType::Cpu) => 4,
+    };
+    (backend_rank, device_rank)
+}
+
+#[cfg(target_os = "windows")]
+fn configure_windows_wgpu(wgpu_options: &mut eframe::egui_wgpu::WgpuConfiguration) {
+    use eframe::wgpu::{Backends, Dx12SwapchainKind, PowerPreference};
+
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut create_new) = wgpu_options.wgpu_setup {
+        if std::env::var_os("WGPU_BACKEND").is_none() {
+            create_new.instance_descriptor.backends =
+                Backends::DX12 | Backends::VULKAN | Backends::GL;
+            let power_pref = create_new.power_preference;
+            create_new.native_adapter_selector =
+                Some(std::sync::Arc::new(move |adapters, compatible_surface| {
+                    let mut best: Option<((u8, u8), &eframe::wgpu::Adapter)> = None;
+                    for adapter in adapters {
+                        if let Some(surface) = compatible_surface
+                            && !adapter.is_surface_supported(surface)
+                        {
+                            continue;
+                        }
+                        let info = adapter.get_info();
+                        let rank = windows_adapter_rank(info.backend, info.device_type, power_pref);
+                        if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+                            best = Some((rank, adapter));
+                        }
+                    }
+                    best.map(|(_, adapter)| adapter.clone()).ok_or_else(|| {
+                        let _ = PowerPreference::HighPerformance;
+                        "No compatible Windows wgpu adapter found".to_owned()
+                    })
+                }));
+        }
+        create_new
+            .instance_descriptor
+            .backend_options
+            .dx12
+            .presentation_system =
+            Dx12SwapchainKind::from_env().unwrap_or(Dx12SwapchainKind::DxgiFromVisual);
+    }
 }
 
 fn is_wayland_env() -> bool {

@@ -491,13 +491,8 @@ impl eframe::App for StagePulseApp {
         let host_rc = Rc::clone(&self.host);
         let host = host_rc.borrow();
         self.maybe_release_main_init(&host);
-        if !host.window_visible
-            && !host.uses_wayland_layer_overlay()
-            && host
-                .viewport_hud
-                .is_hud_overdue(Instant::now(), Duration::from_millis(30))
-        {
-            ctx.request_repaint_of(overlay_viewport::hud_viewport_id());
+        if !host.window_visible && !host.uses_wayland_layer_overlay() {
+            host.viewport_hud.nudge_if_overdue(ctx, Instant::now());
         }
     }
 

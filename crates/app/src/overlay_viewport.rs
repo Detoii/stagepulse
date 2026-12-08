@@ -76,6 +76,8 @@ struct DeferredHudShared {
     last_hud_paint: Option<Instant>,
     hud_paint_count: u64,
     last_stall_warn: Option<Instant>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    last_win32_redraw: Option<Instant>,
 }
 
 impl Default for DeferredHudShared {
@@ -92,6 +94,7 @@ impl Default for DeferredHudShared {
             last_hud_paint: None,
             hud_paint_count: 0,
             last_stall_warn: None,
+            last_win32_redraw: None,
         }
     }
 }
@@ -132,6 +135,36 @@ impl ViewportHudState {
         match shared.last_hud_paint {
             None => true,
             Some(prev) => now.saturating_duration_since(prev) >= threshold,
+        }
+    }
+
+    pub fn nudge_if_overdue(&self, ctx: &egui::Context, now: Instant) {
+        if !self.hud_visible {
+            return;
+        }
+        let (overdue, _try_win32) = {
+            let mut shared = self.shared.lock().expect("hud shared lock");
+            let overdue = match shared.last_hud_paint {
+                None => true,
+                Some(prev) => now.saturating_duration_since(prev) >= Duration::from_millis(30),
+            };
+            if !overdue {
+                return;
+            }
+            let try_win32 = shared.last_win32_redraw.is_none_or(|prev| {
+                now.saturating_duration_since(prev) >= Duration::from_millis(100)
+            });
+            if try_win32 {
+                shared.last_win32_redraw = Some(now);
+            }
+            (true, try_win32)
+        };
+        if overdue {
+            ctx.request_repaint_of(hud_viewport_id());
+            #[cfg(target_os = "windows")]
+            if _try_win32 {
+                crate::win32_window::request_redraw_by_title("StagePulse HUD");
+            }
         }
     }
 }
@@ -192,6 +225,7 @@ pub fn show_viewport_overlay(
             shared.last_passthrough = None;
             shared.last_hud_paint = None;
             shared.last_stall_warn = None;
+            shared.last_win32_redraw = None;
             shared.pacer.reset();
             state.builder_last_placement = None;
             return;
@@ -262,6 +296,7 @@ pub fn show_viewport_overlay(
             let prev_paint = s.last_hud_paint.replace(now);
             s.hud_paint_count = s.hud_paint_count.saturating_add(1);
             s.last_stall_warn = None;
+            s.last_win32_redraw = None;
             if s.hud_paint_count == 1 {
                 tracing::info!("HUD deferred viewport first paint");
             } else if let Some(prev) = prev_paint {
@@ -323,9 +358,7 @@ pub fn show_viewport_overlay(
         }
     });
 
-    if state.is_hud_overdue(now, Duration::from_millis(30)) {
-        ctx.request_repaint_of(hud_id);
-    }
+    state.nudge_if_overdue(ctx, now);
 }
 
 #[cfg(test)]

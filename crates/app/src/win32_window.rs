@@ -19,9 +19,29 @@ const DWMWA_BORDER_COLOR: Dword = 34;
 // DWM_WINDOW_CORNER_PREFERENCE::DWMWCP_ROUND
 const DWMWCP_ROUND: Dword = 2;
 
+const RDW_INTERNALPAINT: Dword = 0x0002;
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn AttachConsole(dw_process_id: Dword) -> Bool;
+    fn GetCurrentProcessId() -> Dword;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn FindWindowExW(
+        hwnd_parent: Hwnd,
+        hwnd_child_after: Hwnd,
+        lpsz_class: *const u16,
+        lpsz_window: *const u16,
+    ) -> Hwnd;
+    fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut Dword) -> Dword;
+    fn RedrawWindow(
+        hwnd: Hwnd,
+        lprc_update: *const c_void,
+        hrgn_update: Hwnd,
+        flags: Dword,
+    ) -> Bool;
 }
 
 #[link(name = "dwmapi")]
@@ -121,6 +141,51 @@ pub fn set_dwm_border_color(hwnd: isize, border_color: Color32) -> bool {
             core::mem::size_of::<Dword>() as Dword,
         ) >= 0
     }
+}
+
+/// Requests an asynchronous Win32 `WM_PAINT` (`RDW_INTERNALPAINT`) on any top-level window
+/// owned by the current process matching `title`.
+///
+/// Used to recover deferred viewports after `eframe`'s `MISSED_REDRAW_TIMEOUT` (`PassMode::LogicOnly`)
+/// drops pending redraws while `egui`'s `repaint_delay == Duration::ZERO` suppresses `request_repaint_of`.
+pub fn request_redraw_by_title(title: &str) -> bool {
+    let title_w: Vec<u16> = title.encode_utf16().chain(core::iter::once(0)).collect();
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let mut prev: Hwnd = core::ptr::null_mut();
+    let mut requested = false;
+
+    loop {
+        let hwnd = unsafe {
+            FindWindowExW(
+                core::ptr::null_mut(),
+                prev,
+                core::ptr::null(),
+                title_w.as_ptr(),
+            )
+        };
+        if hwnd.is_null() {
+            break;
+        }
+        let mut pid: Dword = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid == self_pid
+            && unsafe {
+                RedrawWindow(
+                    hwnd,
+                    core::ptr::null(),
+                    core::ptr::null_mut(),
+                    RDW_INTERNALPAINT,
+                )
+            } != 0
+        {
+            requested = true;
+        }
+        prev = hwnd;
+    }
+
+    requested
 }
 
 #[cfg(test)]

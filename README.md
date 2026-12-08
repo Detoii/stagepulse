@@ -33,3 +33,11 @@ The first-run guide also covers Bluetooth/DSX, sharing telemetry with SimHub, th
 - [RBR NGP Telemetry, Recording Formats & Car/Surface Findings](docs/rbr_telemetry_and_recordings.md)
 - [RBR/NGP FFB Internals & Lateral Dynamics Analysis](docs/rbr_ffb_and_lateral_dynamics.md)
 - [NOTICE](NOTICE) — Apache-2.0 protocol attribution for *DSX by Paliverse*
+
+## License
+
+StagePulse is licensed under the [BSD 3-Clause License](LICENSE).
+Copyright (c) 2026 Detoi.
+
+Third-party dependencies and materials retain their respective licenses. See
+[NOTICE](NOTICE) for DSX protocol attribution.

@@ -1,6 +1,9 @@
 StagePulse — Cross-Platform DualSense Haptics, Adaptive Triggers & Telemetry HUD
 Copyright (c) 2026 Detoi
 
+StagePulse is licensed under the BSD 3-Clause License. See LICENSE.
+Third-party dependencies and materials retain their respective licenses.
+
 Works with DSX.
 This project implements a client for the DSX Mod System protocol (DSX.Mod.v1 and
 Legacy protocol 2 UDP) documented in the DSX repository ("DSX by Paliverse") under

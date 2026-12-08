@@ -22,15 +22,26 @@ env:
 jobs:
   build-linux:
     name: Build & Package (Linux x86_64)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
+    container: debian:12
+    defaults:
+      run:
+        shell: bash
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
+      - name: Install Linux native, cross-compile, and packaging dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl file git pkg-config \
+            libclang-dev libpipewire-0.3-dev libudev-dev libwayland-dev libxkbcommon-dev \
+            gcc-mingw-w64-i686 zsync
+
       - uses: actions/checkout@v4
 
       - name: Determine and validate version
         id: version
-        shell: bash
         run: |
           set -euo pipefail
           CARGO_VER="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' Cargo.toml | head -n 1)"
@@ -52,24 +63,14 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Linux native, cross-compile, and packaging dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libpipewire-0.3-dev \
-            libudev-dev \
-            libwayland-dev \
-            libxkbcommon-dev \
-            pkg-config \
-            libclang-dev \
-            gcc-mingw-w64-i686 \
-            zsync
-
       - name: Run workspace tests
         run: cargo test --locked --workspace
 
       - name: Build Linux release binary
         run: cargo build --locked --release --bin stagepulse
+
+      - name: Check Debian 12 glibc compatibility
+        run: bash packaging/linux/check-glibc-version.sh target/release/stagepulse
 
       - name: Build 32-bit Windows RBR FFB plugin DLL
         run: bash plugins/rbr-stagepulse/build.sh
@@ -88,12 +89,12 @@ jobs:
 
       - name: Build Linux packages (.deb, .rpm, .pkg.tar.zst, .AppImage)
         env:
-          NFPM: ${{ runner.temp }}/pkg-tools/nfpm
-          APPIMAGETOOL: ${{ runner.temp }}/pkg-tools/appimagetool
-          APPIMAGE_RUNTIME_FILE: ${{ runner.temp }}/pkg-tools/runtime-x86_64
           APPIMAGE_EXTRACT_AND_RUN: '1'
           APPIMAGE_UPDATE_INFO: 'gh-releases-zsync|Detoii|StagePulse|latest|StagePulse-*-x86_64.AppImage.zsync'
         run: |
+          export NFPM="${RUNNER_TEMP}/pkg-tools/nfpm"
+          export APPIMAGETOOL="${RUNNER_TEMP}/pkg-tools/appimagetool"
+          export APPIMAGE_RUNTIME_FILE="${RUNNER_TEMP}/pkg-tools/runtime-x86_64"
           bash packaging/linux/build-packages.sh --version "${{ steps.version.outputs.version }}"
 
       - name: Upload RBR plugin DLL for Windows job
@@ -195,8 +196,8 @@ jobs:
           cat > release-notes.md << 'EOF'
           ### Downloads
           - **Windows:** `StagePulse-*-windows-x86_64-setup.exe` (installer with optional RBR plugin copy) or `StagePulse-*-windows-x86_64.zip` (portable).
-          - **Linux (AppImage — Arch / SteamOS / Bazzite / universal):** `StagePulse-*-x86_64.AppImage` — includes embedded GitHub `zsync` update metadata (`.upd_info` + `.zsync`) and `X-AppImage-Version` for automatic delta updates in AppImage managers such as **Gear Lever** (leave **Source** set to **Default**) and **AppImageUpdate**.
-          - **Linux (native packages):** `.deb` (Debian/Ubuntu/Mint/Pop!_OS), `.rpm` (Fedora/Nobara/openSUSE), and `.pkg.tar.zst` (Arch/CachyOS/EndeavourOS via `sudo pacman -U`). Native packages automatically install the DualSense udev rules, desktop entry, and `/usr/share/stagepulse/StagePulse Plugin.dll`.
+          - **Linux (AppImage):** `StagePulse-*-x86_64.AppImage` supports distros such as Arch, SteamOS, and Bazzite. The host baseline is glibc 2.36+ and PipeWire 0.3.50+. It supports automatic delta updates in **Gear Lever** (leave **Source** set to **Default**) and **AppImageUpdate**.
+          - **Linux (native packages):** `.deb` (Debian 12+, Ubuntu 24.04+, Mint 22+, or Pop!_OS 24.04+), `.rpm` (Fedora/Nobara/openSUSE), and `.pkg.tar.zst` (Arch/CachyOS/EndeavourOS via `sudo pacman -U`). Native packages automatically install the DualSense udev rules, desktop entry, and `/usr/share/stagepulse/StagePulse Plugin.dll`.
           - **Optional 32-bit RBR FFB plugin:** `StagePulse Plugin.dll` is bundled in the Windows/Linux packages and also attached standalone above for manual copy into RBR's `Plugins/` folder.
 
           Verify downloads with `SHA256SUMS.txt` or GitHub Artifact Attestations. See [First Run & Troubleshooting](https://github.com/Detoii/StagePulse/blob/main/docs/getting_started.md) for setup instructions.

@@ -19,13 +19,15 @@ archlinux:
 overrides:
   deb:
     depends:
-      - "libpipewire-0.3-0t64 (>= 0.3.49) | libpipewire-0.3-0 (>= 0.3.49)"
+      - "libc6 (>= 2.36)"
+      - "libpipewire-0.3-0t64 (>= 0.3.50) | libpipewire-0.3-0 (>= 0.3.50)"
       - libudev1
     recommends:
       - pipewire
       - xdg-utils
   rpm:
     depends:
+      - "glibc >= 2.36"
       - "libpipewire-0.3.so.0()(64bit)"
       - "libudev.so.1()(64bit)"
     recommends:
@@ -33,7 +35,8 @@ overrides:
       - xdg-utils
   archlinux:
     depends:
-      - libpipewire
+      - "glibc>=2.36"
+      - "libpipewire>=0.3.50"
       - systemd-libs
     recommends:
       - pipewire

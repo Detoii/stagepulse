@@ -7,9 +7,9 @@ StagePulse currently supports **Richard Burns Rally with NGP**, including RallyS
 Download a prebuilt package from [GitHub Releases](https://github.com/Detoii/StagePulse/releases), or build from source using the [Windows build guide](building_windows.md) or [Linux build guide](building_linux.md) (Rust **1.95+** with the current lockfile):
 
 - **Windows:** Run the installer (`StagePulse-*-windows-x86_64-setup.exe`) or extract the portable `.zip` and launch `stagepulse.exe`.
-- **Linux:**
-  - **Universal / Arch / SteamOS / Bazzite (AppImage):** Download `StagePulse-*-x86_64.AppImage`, mark it executable (`chmod +x`), and launch it — or open it with an AppImage manager such as **Gear Lever** or **AppImageUpdate**. The AppImage embeds GitHub `zsync` update metadata (`Default` source in Gear Lever) and `X-AppImage-Version`, so automatic delta updates work out of the box with no manual URL configuration.
-  - **Debian / Ubuntu / Mint / Pop!_OS:** `sudo apt install ./stagepulse_*_amd64.deb` (installs udev rules and desktop entry automatically).
+- **Linux:** The prebuilt release baseline is glibc 2.36+ and PipeWire 0.3.50+.
+  - **AppImage (including Arch, SteamOS, and Bazzite):** Download `StagePulse-*-x86_64.AppImage`, mark it executable (`chmod +x`), and launch it or open it in **Gear Lever** or **AppImageUpdate**. The AppImage embeds GitHub `zsync` update metadata (`Default` source in Gear Lever) and `X-AppImage-Version` for automatic delta updates.
+  - **Debian 12+, Ubuntu 24.04+, Mint 22+, or Pop!_OS 24.04+:** `sudo apt install ./stagepulse_*_amd64.deb` (installs udev rules and desktop entry automatically).
   - **Fedora / Nobara / openSUSE:** `sudo dnf install ./stagepulse-*-1.x86_64.rpm` (or `zypper install`).
   - **Arch / CachyOS / EndeavourOS (native):** `sudo pacman -U ./stagepulse-*-1-x86_64.pkg.tar.zst`.
 

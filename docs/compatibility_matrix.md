@@ -13,7 +13,7 @@ It intentionally separates **measured hardware verification** from **CI/unit cov
 | **HIL Verified** | Verified on physical hardware with recorded IMU/HIL/telemetry evidence (linked below). |
 | **Live Verified** | Verified interactively on real hardware/OS without an automated HIL CSV artifact. |
 | **Live Verified (Partial)** | Core path verified on real hardware/OS, but full HIL characterization or all sub-cases remain open. |
-| **CI / Unit Tested** | Builds and passes automated tests in [ci.yml](../.github/workflows/ci.yml) (`ubuntu-latest` / `windows-latest`), but lacks a recorded physical-hardware acceptance pass. |
+| **CI / Unit Tested** | Automated tests cover the feature in [ci.yml](../.github/workflows/ci.yml) (Debian 12 for Linux and `windows-latest` for Windows). A physical-hardware acceptance pass is pending. |
 | **Untested (Acceptance Required)** | Implemented and advertised; requires a manual physical-hardware pass before signing off a release claiming full coverage. |
 | **Not Supported (By Design)** | Hardware, firmware, or OS protocol limitation (documented fallback applies). |
 
@@ -124,7 +124,7 @@ recordings_dir="${XDG_DATA_HOME:-$HOME/.local/share}/stagepulse/recordings"
 
 | Track | Scope | Result | Recorded Artifact / Reference |
 |---|---|---|---|
-| **CI Matrix** | `ubuntu-latest` + `windows-latest` (`cargo test --workspace` + release build) | **Passing** | [.github/workflows/ci.yml](../.github/workflows/ci.yml) |
+| **CI Jobs** | Debian 12 container and `windows-latest` (`cargo test --locked --workspace` and release build) | [Workflow status](https://github.com/Detoii/StagePulse/actions/workflows/ci.yml) | [.github/workflows/ci.yml](../.github/workflows/ci.yml) |
 | **Linux + Edge + Native USB** | Full HIL characterization (`Q128` + `4 ms` low-FIFO), Proton keepalive, live RBR + `StagePulse Plugin.dll` + Wayland `wlr-layer-shell` | **Accepted (HIL)** | [docs/dualsense_hil_report.md](dualsense_hil_report.md) (`§1–7`) |
 | **Linux + Edge + DSX v3** | `--hil-dsx-verify`, loopback ON/OFF characterization, paired `.simrec` replay (`r = 0.9892`) | **Accepted (HIL, USB passthrough)** | [docs/dualsense_hil_report.md](dualsense_hil_report.md) (`§7`) |
 | **Windows + Edge + Native / DSX 3.2 Beta / DSX `3.1.x`** | WASAPI 4-ch HIL, borderless RBR HUD, `StagePulse Plugin.dll`, unplug/replug, suspend/resume, game restart, exit cleanup | **Open** | Required before Windows release sign-off |

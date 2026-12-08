@@ -4,6 +4,8 @@ StagePulse runs natively on Linux while RBR runs under Wine/Proton. It uses Pipe
 
 ## Dependencies
 
+Debian 12 (Bookworm) is the minimum Linux release target. The supported baseline for prebuilt packages and the AppImage is host glibc 2.36 or newer and PipeWire 0.3.50 or newer. Debian 12 provides glibc 2.36 and PipeWire 0.3.65 in its standard repositories.
+
 Install Rust through [rustup](https://rustup.rs/) and use a stable compiler **1.95 or newer** with the current lockfile:
 
 ```bash
@@ -68,7 +70,7 @@ With `nfpm` and `appimagetool` available (or using `--skip-nfpm` / `--skip-appim
 bash packaging/linux/build-packages.sh --build
 ```
 
-For maximum `glibc` compatibility across distros, CI builds release packages on `ubuntu-22.04` (`glibc 2.35`, `PipeWire >= 0.3.49`) without bundling system PipeWire/udev libraries inside the AppImage. When `zsyncmake` is installed, the AppImage automatically embeds `gh-releases-zsync` update metadata (`.upd_info`) and `X-AppImage-Version` and emits a matching `.AppImage.zsync` file so AppImage managers like **Gear Lever** (`Source: Default`) and **AppImageUpdate** support automatic delta updates out of the box. Tagged releases (`v*.*.*`) are built and attached to a draft GitHub Release automatically by `.github/workflows/release.yml`.
+CI builds and tests the Linux release in a Debian 12 container and checks the binary's glibc symbol requirements before packaging. The AppImage uses the host's PipeWire and udev libraries. When `zsyncmake` is installed, the AppImage embeds `gh-releases-zsync` update metadata (`.upd_info`) and `X-AppImage-Version` and emits a matching `.AppImage.zsync` file for **Gear Lever** (`Source: Default`) and **AppImageUpdate**. The [release workflow](../.github/workflows/release.yml) packages tagged builds (`v*.*.*`).
 
 ## Headless diagnostics and HIL
 

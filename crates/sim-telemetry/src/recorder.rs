@@ -208,7 +208,7 @@ impl SimRecPlayer {
             }
             ReplayControl::Play => {
                 if !self.frames.is_empty() {
-                    if self.state.position_s >= self.state.duration_s - 0.05 {
+                    if self.cursor == self.frames.len() {
                         self.seek_internal(0.0);
                     }
                     self.state.playing = true;
@@ -236,7 +236,8 @@ impl SimRecPlayer {
             .frames
             .partition_point(|f| f.timestamp_ms < target_ms)
             .min(self.frames.len().saturating_sub(1));
-        self.cursor = idx;
+        // The target frame is parsed below while priming; resume with the following packet.
+        self.cursor = idx + 1;
         self.ffb_cursor = 0;
         self.state.position_s = self.frames[idx].timestamp_ms as f64 / 1000.0;
         let surf = self.parser.surface_override;
@@ -261,6 +262,7 @@ impl SimRecPlayer {
     }
 
     /// Advances playback by `dt_s`, feeding every intermediate 720 Hz frame into the NGP parser.
+    /// Returns the final batch before a later call pauses or restarts playback.
     pub fn step(&mut self, dt_s: f64) -> TelemetrySnapshot {
         if self.frames.is_empty() || !self.state.playing {
             let mut s = self.last_snap;
@@ -269,24 +271,19 @@ impl SimRecPlayer {
             return s;
         }
 
-        self.state.position_s += dt_s;
-        if self.state.position_s >= self.state.duration_s {
-            if self.state.looping {
-                self.seek_internal(0.0);
-            } else {
-                self.state.position_s = self.state.duration_s;
-                self.state.playing = false;
-                let mut s = self.last_snap;
-                s.paused = true;
-                s.active = false;
-                return s;
-            }
+        // Defer looping until the previous call has returned the recording's final batch.
+        if self.cursor == self.frames.len() && self.state.looping {
+            self.seek_internal(0.0);
         }
 
+        self.state.position_s = (self.state.position_s + dt_s).min(self.state.duration_s);
+        let reached_end = self.state.position_s >= self.state.duration_s;
         let target_ms = (self.state.position_s * 1000.0) as u64;
         let mut step_peak_impact = [0.0f32; 4];
         let mut step_peak_crash = [0.0f32; 2];
-        while self.cursor < self.frames.len() && self.frames[self.cursor].timestamp_ms <= target_ms
+        // At EOF, drain every remaining packet even if converting seconds to ms rounds down.
+        while self.cursor < self.frames.len()
+            && (reached_end || self.frames[self.cursor].timestamp_ms <= target_ms)
         {
             let mem = self.frames[self.cursor]
                 .payload
@@ -317,6 +314,9 @@ impl SimRecPlayer {
                 self.last_snap.chassis_crash[side].max(step_peak_crash[side]);
         }
 
+        if reached_end && !self.state.looping {
+            self.state.playing = false;
+        }
         self.last_snap
     }
 }
@@ -339,6 +339,127 @@ pub fn list_simrec_files(dir: impl AsRef<Path>) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::games::rbr_ngp::{NGP_PACKET_SIZE, RawTelemetryData};
+    use std::mem::offset_of;
+
+    fn replay_player(timestamps_ms: &[u64], looping: bool) -> SimRecPlayer {
+        let frames = timestamps_ms
+            .iter()
+            .enumerate()
+            .map(|(i, &timestamp_ms)| {
+                let mut payload = vec![0; NGP_PACKET_SIZE];
+                payload[..4].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+                let throttle_offset = offset_of!(RawTelemetryData, control.throttle);
+                let throttle = (i + 1) as f32 / timestamps_ms.len() as f32;
+                payload[throttle_offset..throttle_offset + 4]
+                    .copy_from_slice(&throttle.to_le_bytes());
+                SimRecFrame {
+                    timestamp_ms,
+                    payload,
+                }
+            })
+            .collect();
+        SimRecPlayer {
+            frames,
+            state: ReplayUiState {
+                playing: !timestamps_ms.is_empty(),
+                looping,
+                duration_s: timestamps_ms.last().copied().unwrap_or(0) as f64 / 1000.0,
+                frame_count: timestamps_ms.len(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn replay_returns_final_batch_before_stopping() {
+        for final_dt in [0.002, 0.01] {
+            let mut player = replay_player(&[0, 1, 2, 3, 4], false);
+            // A collision in the final batch must survive even though the last packet is calm.
+            let shock_offset = offset_of!(RawTelemetryData, car.accelerations.sway);
+            player.frames[3].payload[shock_offset..shock_offset + 4]
+                .copy_from_slice(&100.0f32.to_le_bytes());
+            assert_eq!(player.step(0.002).frame_counter, 3);
+
+            let final_snap = player.step(final_dt);
+            assert_eq!(final_snap.frame_counter, 5);
+            assert_eq!(final_snap.throttle, 1.0);
+            assert!(final_snap.active && !final_snap.paused);
+            assert!(final_snap.chassis_crash[0] > 0.0);
+            assert!(final_snap.impact_intensity[0] > 0.0);
+            assert_eq!(player.state.position_s, player.state.duration_s);
+            assert!(!player.state.playing);
+
+            let stopped = player.step(0.004);
+            assert_eq!(stopped.frame_counter, final_snap.frame_counter);
+            assert_eq!(stopped.throttle, final_snap.throttle);
+            assert!(stopped.paused && !stopped.active);
+        }
+    }
+
+    #[test]
+    fn replay_returns_final_batch_before_looping() {
+        for final_dt in [0.002, 0.01] {
+            let mut player = replay_player(&[0, 1, 2, 3, 4], true);
+            assert_eq!(player.step(0.002).frame_counter, 3);
+
+            let final_snap = player.step(final_dt);
+            assert_eq!(final_snap.frame_counter, 5);
+            assert_eq!(final_snap.throttle, 1.0);
+            assert!(final_snap.active && !final_snap.paused);
+            assert_eq!(player.state.position_s, player.state.duration_s);
+            assert!(player.state.playing);
+
+            let restarted = player.step(0.0);
+            assert_eq!(restarted.frame_counter, 1);
+            assert_eq!(restarted.throttle, 0.2);
+            assert!(restarted.active && !restarted.paused);
+            assert_eq!(player.state.position_s, 0.0);
+            assert_eq!(player.step(0.004).frame_counter, 5);
+        }
+    }
+
+    #[test]
+    fn replay_drains_final_timestamp_despite_float_rounding() {
+        let mut player = replay_player(&[0, 1000, 1001], false);
+        let final_snap = player.step(player.state.duration_s);
+        assert_eq!(final_snap.frame_counter, 3);
+        assert_eq!(final_snap.throttle, 1.0);
+    }
+
+    #[test]
+    fn replay_handles_zero_duration_recordings() {
+        for timestamps in [&[0][..], &[0, 0, 0][..]] {
+            for looping in [false, true] {
+                let mut player = replay_player(timestamps, looping);
+                for iteration in 0..2 {
+                    let snap = player.step(0.004);
+                    assert_eq!(snap.frame_counter, timestamps.len() as u64);
+                    assert_eq!(snap.throttle, 1.0);
+                    assert_eq!(snap.active, iteration == 0 || looping);
+                    assert_eq!(snap.paused, iteration > 0 && !looping);
+                    assert_eq!(player.state.playing, looping);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replay_resumes_near_end_without_skipping_remaining_frames() {
+        let mut player = replay_player(&[0, 50, 99, 100], false);
+        assert_eq!(player.step(0.099).frame_counter, 3);
+        player.apply_control(ReplayControl::Pause).unwrap();
+        player.apply_control(ReplayControl::Play).unwrap();
+        assert_eq!(player.state.position_s, 0.099);
+        let final_snap = player.step(0.001);
+        assert_eq!(final_snap.frame_counter, 4);
+        assert_eq!(final_snap.throttle, 1.0);
+
+        player.apply_control(ReplayControl::Play).unwrap();
+        assert_eq!(player.state.position_s, 0.0);
+        assert!(player.step(0.0).active);
+    }
 
     #[test]
     fn replay_discovery_only_lists_files_in_selected_directory() {

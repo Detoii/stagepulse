@@ -143,4 +143,4 @@ For a text diagnostic report, quit StagePulse first and run `--self-check` from 
 ./target/release/stagepulse --self-check
 ```
 
-This reports controller/audio availability and DSX/overlay detection. HIL commands in the platform guides drive the controller and are intended for hardware characterization after the basic setup works.
+This reports controller/audio availability and DSX/overlay detection. On Windows, GUI launches also write diagnostic logs and panic traces to `%LOCALAPPDATA%\Detoii\StagePulse\data\stagepulse.log`. HIL commands in the platform guides drive the controller and are intended for hardware characterization after the basic setup works.

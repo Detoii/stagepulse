@@ -8,6 +8,7 @@ mod overlay_viewport;
 #[cfg(target_os = "linux")]
 mod overlay_wayland;
 mod rbr_window;
+mod recordings;
 mod runtime;
 mod single_instance;
 mod tray;
@@ -218,6 +219,7 @@ mod tests {
 /// Wayland layer-shell HUD, and system tray survive hide-to-tray window close/reopen cycles.
 struct HostState {
     cfg: AppConfig,
+    recordings_dir_input: String,
     saved_cfg_toml: String,
     runtime: StagePulseRuntime,
     #[cfg(target_os = "linux")]
@@ -243,6 +245,9 @@ struct HostState {
 impl HostState {
     fn new(single_instance: Option<SingleInstanceGuard>) -> Self {
         let cfg = AppConfig::load();
+        let recordings_dir_input = cfg.recordings_dir.as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let saved_cfg_toml = toml::to_string(&cfg).unwrap_or_default();
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut runtime = StagePulseRuntime::spawn(&cfg);
@@ -265,6 +270,7 @@ impl HostState {
 
         Self {
             cfg,
+            recordings_dir_input,
             saved_cfg_toml,
             runtime,
             #[cfg(target_os = "linux")]
@@ -611,6 +617,9 @@ impl eframe::App for StagePulseApp {
             #[cfg(not(target_os = "windows"))]
             let window_chrome = None;
 
+            let recordings_dir_label = host.cfg.recordings_dir()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|e| e);
             let actions = {
                 let mut view = UiRuntimeView {
                     hud_snap: &snap.hud,
@@ -635,6 +644,8 @@ impl eframe::App for StagePulseApp {
                     rbr_udp_error: snap.rbr_udp_error.as_deref(),
                     recording_active: snap.recording_active,
                     auto_record_live: &mut host.cfg.auto_record_live,
+                    recordings_dir_input: &mut host.recordings_dir_input,
+                    recordings_dir_label: &recordings_dir_label,
                     rbr_ffb_source: snap.rbr_ffb_source,
                     has_unsaved_changes,
                     overlay_backend_label: overlay_label,
@@ -694,6 +705,39 @@ impl eframe::App for StagePulseApp {
                             .runtime
                             .cmd_tx
                             .try_send(RuntimeCommand::RefreshRecordings);
+                    }
+                    AppAction::SetRecordingsDirectory(input) => {
+                        let mut candidate = host.cfg.clone();
+                        candidate.recordings_dir = if input.trim().is_empty() {
+                            None
+                        } else {
+                            Some(std::path::PathBuf::from(input))
+                        };
+                        let result = candidate.prepare_recordings_dir().and_then(|path| {
+                            host.runtime.cmd_tx
+                                .try_send(RuntimeCommand::SetRecordingsDirectory(path))
+                                .map_err(|e| format!("Cannot apply recordings directory: {e}"))
+                        });
+                        match result {
+                            Ok(()) => {
+                                host.cfg.recordings_dir = candidate.recordings_dir;
+                                host.recordings_dir_input = host.cfg.recordings_dir.as_ref()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                self.status_toast = Some(StatusToast::new(
+                                    "Recordings folder applied. Save Config to keep it.".into(),
+                                    false,
+                                ));
+                            }
+                            Err(e) => self.status_toast = Some(StatusToast::new(e, true)),
+                        }
+                    }
+                    AppAction::OpenRecordingsFolder => {
+                        if let Err(e) = host.cfg.prepare_recordings_dir()
+                            .and_then(|path| recordings::open_folder(&path))
+                        {
+                            self.status_toast = Some(StatusToast::new(e, true));
+                        }
                     }
                     AppAction::SelectGameSource(g) => {
                         let _ = host.runtime.cmd_tx.try_send(RuntimeCommand::SetSource(g));
@@ -1294,6 +1338,17 @@ fn parse_cli_backend(args: &[String]) -> Option<platform_io::BackendPreference> 
     }
 }
 
+/// Used only when a HIL command omits its explicit output path.
+fn default_recording_output(name: &str) -> String {
+    match AppConfig::load().prepare_recordings_dir() {
+        Ok(directory) => directory.join(name).to_string_lossy().into_owned(),
+        Err(e) => {
+            eprintln!("Cannot select HIL output directory: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
@@ -1330,18 +1385,18 @@ fn main() -> eframe::Result<()> {
         let out_csv = args
             .get(pos + 1)
             .filter(|a| !a.starts_with("--"))
-            .map(String::as_str)
-            .unwrap_or("recordings/hil_dsx_verify.csv");
-        hil_lab::run_dsx_verification_suite(out_csv);
+            .cloned()
+            .unwrap_or_else(|| default_recording_output("hil_dsx_verify.csv"));
+        hil_lab::run_dsx_verification_suite(&out_csv);
         return Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--hil-characterize") {
         let out_dir = args
             .get(pos + 1)
             .filter(|a| !a.starts_with("--"))
-            .map(String::as_str)
-            .unwrap_or("recordings/hil_lab");
-        hil_lab::run_characterization_suite(out_dir, cli_backend);
+            .cloned()
+            .unwrap_or_else(|| default_recording_output("hil_lab"));
+        hil_lab::run_characterization_suite(&out_dir, cli_backend);
         return Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--hil-fifo-probe") {
@@ -1351,9 +1406,9 @@ fn main() -> eframe::Result<()> {
             .unwrap_or(20);
         let out_csv = args
             .get(pos + 2)
-            .map(String::as_str)
-            .unwrap_or("recordings/hil_fifo_reopen.csv");
-        hil_lab::run_fifo_reopen_probe(opens, out_csv);
+            .cloned()
+            .unwrap_or_else(|| default_recording_output("hil_fifo_reopen.csv"));
+        hil_lab::run_fifo_reopen_probe(opens, &out_csv);
         return Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--hil-fifo-stability") {
@@ -1367,9 +1422,9 @@ fn main() -> eframe::Result<()> {
             .unwrap_or(12);
         let out_csv = args
             .get(pos + 3)
-            .map(String::as_str)
-            .unwrap_or("recordings/hil_fifo_stability.csv");
-        hil_lab::run_fifo_bounce_stability_test(trials, sleep_ms, out_csv);
+            .cloned()
+            .unwrap_or_else(|| default_recording_output("hil_fifo_stability.csv"));
+        hil_lab::run_fifo_bounce_stability_test(trials, sleep_ms, &out_csv);
         return Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--hil-replay") {

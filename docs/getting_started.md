@@ -6,7 +6,7 @@ StagePulse currently supports **Richard Burns Rally with NGP**, including RallyS
 
 Follow the [Windows build guide](building_windows.md) or [Linux build guide](building_linux.md). Source builds require Rust **1.95+** with the current lockfile.
 
-Run from a writable checkout so session files consistently land in its `recordings/` directory:
+Launch the built application (recordings are stored in your user data directory, independently of the launch directory):
 
 ```powershell
 # Windows PowerShell, from the StagePulse checkout
@@ -64,7 +64,16 @@ Return to **Live Telemetry**, select **Richard Burns Rally (NGP)** as the source
 
 Enable **HUD Overlay** if desired. On Windows/X11, use borderless or windowed RBR. Linux compositors with `wlr-layer-shell` use the native overlay; GNOME uses the viewport fallback, whose fullscreen placement/click-through behavior depends on the desktop. If the HUD is hidden, check RBR detection and **Hide When No RBR** in the overlay settings.
 
-Click **Save Config** to persist your choices. Settings live in the OS user config directory; the save confirmation shows the exact path. Linux normally uses `~/.config/stagepulse/config.toml`. Recording is optional: enable **Auto-record live RBR runs** or use **Record .simrec Session** to save sessions under the launch directory's `recordings/` folder.
+Click **Save Config** to persist your choices. Settings live in the OS user config directory; the save confirmation shows the exact path. Linux normally uses `~/.config/stagepulse/config.toml`. Recording is optional: under **Overlay & Diagnostics → Recording & Replay**, enable **Auto-record live RBR runs** or use **Record .simrec Session**. Sessions and their `.imu.csv` / `.ffb.csv` sidecars use these default folders:
+
+| OS | Default recordings directory |
+|---|---|
+| Linux | `$XDG_DATA_HOME/stagepulse/recordings`, or `~/.local/share/stagepulse/recordings` when unset |
+| Windows | `%LOCALAPPDATA%\Detoii\StagePulse\data\recordings` |
+
+Enter an absolute path in **Recordings directory**, click **Apply Folder**, then **Save Config** to persist the override (`recordings_dir` in `config.toml`). **Use Default** restores the standard location; **Open recordings folder** opens the current folder in your file manager. Changing the folder refreshes replay discovery immediately; an active session finishes in its original folder. Existing files are not moved automatically: copy older recordings and their sidecars from the checkout's `recordings/` folder into the new folder, or select the old folder by its absolute path.
+
+HIL commands that omit an optional output path also use the configured recordings folder. Explicit CLI paths are used as supplied.
 
 Closing the window normally hides StagePulse to the tray. Use **Quit StagePulse** in the app or tray menu to stop it and release controller/audio resources.
 
@@ -95,7 +104,7 @@ Build it using the [Windows commands](building_windows.md#rebuilding-the-plugin-
 | Another telemetry app stops working | Give that app its own port and relay to it from StagePulse. |
 | Haptics stop when starting RBR | Check Steam Input/DS4Windows/DSX ownership and audio-device status; try **Apply / Reconnect Audio**. |
 | HUD absent | Check **HUD Overlay**, RBR detection, monitor selection, and windowed/borderless mode on viewport backends. |
-| Recordings absent | Enable recording and launch from the same writable checkout each time. |
+| Recordings absent | Enable recording, check the current folder in **Recording & Replay**, and use **Open recordings folder**. For older sessions, copy them into that folder or apply their existing folder. |
 
 For a text diagnostic report, quit StagePulse first and run `--self-check` from a terminal:
 

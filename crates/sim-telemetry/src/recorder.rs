@@ -315,16 +315,14 @@ impl SimRecPlayer {
     }
 }
 
-/// Lists available `.simrec` files inside `recordings/` (or current directory).
-pub fn list_simrec_files() -> Vec<PathBuf> {
+/// Lists available `.simrec` files in the supplied recording directory.
+pub fn list_simrec_files(dir: impl AsRef<Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for dir in [Path::new("recordings"), Path::new(".")] {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.extension().is_some_and(|ext| ext == "simrec") {
-                    out.push(p);
-                }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file() && p.extension().is_some_and(|ext| ext == "simrec") {
+                out.push(p);
             }
         }
     }
@@ -335,6 +333,23 @@ pub fn list_simrec_files() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_discovery_only_lists_files_in_selected_directory() {
+        let root = std::env::temp_dir().join(format!("stagepulse_discovery_{}", std::process::id()));
+        let selected = root.join("custom recordings");
+        std::fs::create_dir_all(selected.join("directory.simrec")).unwrap();
+        File::create(root.join("outside.simrec")).unwrap();
+        File::create(selected.join("b.simrec")).unwrap();
+        File::create(selected.join("a.simrec")).unwrap();
+        File::create(selected.join("a.imu.csv")).unwrap();
+        assert_eq!(
+            list_simrec_files(&selected),
+            vec![selected.join("a.simrec"), selected.join("b.simrec")]
+        );
+        assert!(list_simrec_files(root.join("missing")).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn simrec_roundtrip() {

@@ -19,7 +19,10 @@ pub struct AppConfig {
     pub preferred_audio_device: String,
     pub rbr_udp_port: u16,
     pub udp_relay_csv: String,
-    /// When true, automatically records each live RBR stage run into `recordings/*.simrec`
+    /// Optional absolute recording directory. None uses the OS local application data directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recordings_dir: Option<PathBuf>,
+    /// When true, automatically records each live RBR stage run into the recording directory
     /// and splits cleanly on stage change or >5s idle. Defaults to `false`.
     pub auto_record_live: bool,
     /// When true, keep the main GUI animating at full speed even while unfocused
@@ -40,6 +43,7 @@ impl Default for AppConfig {
             preferred_audio_device: String::new(),
             rbr_udp_port: DEFAULT_RBR_PORT,
             udp_relay_csv: String::new(),
+            recordings_dir: None,
             auto_record_live: false,
             full_fps_when_unfocused: false,
             native_refresh_rate: false,
@@ -48,6 +52,25 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn recordings_dir(&self) -> Result<PathBuf, String> {
+        if let Some(path) = &self.recordings_dir {
+            if !path.is_absolute() {
+                return Err("Recordings directory must be an absolute path".to_string());
+            }
+            return Ok(path.clone());
+        }
+        ProjectDirs::from("io", "Detoii", "StagePulse")
+            .map(|dirs| dirs.data_local_dir().join("recordings"))
+            .ok_or_else(|| "Unable to determine recordings directory".to_string())
+    }
+
+    pub fn prepare_recordings_dir(&self) -> Result<PathBuf, String> {
+        let path = self.recordings_dir()?;
+        std::fs::create_dir_all(&path)
+            .map_err(|e| format!("Cannot create {}: {e}", path.display()))?;
+        Ok(path)
+    }
+
     pub fn config_path() -> Option<PathBuf> {
         ProjectDirs::from("io", "Detoii", "StagePulse")
             .map(|d| d.config_dir().join("config.toml"))
@@ -98,5 +121,44 @@ layout = "TuningExpanded"
         assert!(!cfg.tray.start_in_tray);
         assert!(!cfg.full_fps_when_unfocused);
         assert!(!cfg.native_refresh_rate);
+        assert!(cfg.recordings_dir.is_none());
+    }
+
+    #[test]
+    fn recordings_default_to_local_application_data() {
+        let expected = ProjectDirs::from("io", "Detoii", "StagePulse")
+            .unwrap()
+            .data_local_dir()
+            .join("recordings");
+        let cfg: AppConfig = toml::from_str("auto_record_live = true").unwrap();
+        assert_eq!(cfg.recordings_dir().unwrap(), expected);
+        assert!(cfg.auto_record_live);
+        #[cfg(target_os = "linux")]
+        assert!(expected.ends_with("stagepulse/recordings"));
+        #[cfg(target_os = "windows")]
+        assert!(expected.ends_with(r"Detoii\StagePulse\data\recordings"));
+    }
+
+    #[test]
+    fn custom_recordings_directory_survives_config_roundtrip() {
+        let path = std::env::temp_dir().join("StagePulse recordings Україна");
+        let cfg = AppConfig {
+            recordings_dir: Some(path.clone()),
+            auto_record_live: true,
+            ..Default::default()
+        };
+        let encoded = toml::to_string(&cfg).unwrap();
+        let decoded: AppConfig = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.recordings_dir().unwrap(), path);
+        assert!(decoded.auto_record_live);
+    }
+
+    #[test]
+    fn relative_recordings_directory_is_rejected() {
+        let cfg = AppConfig {
+            recordings_dir: Some(PathBuf::from("recordings")),
+            ..Default::default()
+        };
+        assert!(cfg.recordings_dir().unwrap_err().contains("absolute"));
     }
 }

@@ -13,9 +13,10 @@ Cross-platform (Linux & Windows) Rust + `egui` procedural 4-ch DualSense / DualS
 - **Never edit game files:** Do not modify `<RBR>/RichardBurnsRally.ini`.
 - **Keep local data untracked:** `recordings/`, `*.simrec`, `*.imu.csv`, `*.ffb.csv`, and `Linux handoff/` are gitignored and must never be committed.
 - **User-installed launcher & config (Linux):**
-  - Launcher script: `~/.local/bin/stagepulse` (invokes `target/release/stagepulse` from `<repo-root>` so relative `recordings/` always resolves cleanly).
+  - Launcher script: `~/.local/bin/stagepulse` (invokes `target/release/stagepulse` from `<repo-root>`; recordings resolve independently of the launch directory).
   - Desktop entry: `~/.local/share/applications/stagepulse.desktop`.
   - Live config: `~/.config/stagepulse/config.toml` (keep `auto_record_live = true` unless the user asks to disable auto-recording).
+  - Recordings: `$XDG_DATA_HOME/stagepulse/recordings` (normally `~/.local/share/stagepulse/recordings`), or the absolute `recordings_dir` override in config. Windows defaults to `%LOCALAPPDATA%\Detoii\StagePulse\data\recordings`.
 
 ## Critical Hardware & Runtime Invariants
 - **PipeWire low-latency sizing (`crates/platform-io/src/audio.rs`):** Always use `buffer.requested()` (`pipewire` feature `v0_3_49`) so the callback writes 1 quantum (`5.33 ms` @ 256/48k) instead of overfilling the full buffer (`42.7 ms`).

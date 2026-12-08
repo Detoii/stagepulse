@@ -32,7 +32,7 @@ cargo build --locked --release --bin stagepulse
 ./target/release/stagepulse
 ```
 
-Keep launching from this writable checkout so relative `recordings/` paths resolve consistently. Some additional regression checks use local, ignored recordings and skip when those files are absent.
+Recordings default to `$XDG_DATA_HOME/stagepulse/recordings` (normally `~/.local/share/stagepulse/recordings`), regardless of the launch directory. Change the folder under **Overlay & Diagnostics → Recording & Replay**. Some additional regression checks use local, ignored recordings in the checkout and skip when those files are absent.
 
 ## Controller access
 

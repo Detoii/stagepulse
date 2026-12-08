@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -30,6 +30,7 @@ pub enum RuntimeCommand {
     Bench(BenchControl),
     Replay(ReplayControl),
     RefreshRecordings,
+    SetRecordingsDirectory(PathBuf),
     UpdateHapticConfig(HapticConfig),
     UpdateControllerConfig(ControllerConfig),
     ReconnectAudio(Option<String>),
@@ -264,6 +265,11 @@ impl Drop for HighResTimerGuard {
     }
 }
 
+/// No directory means recording was disabled because path resolution failed.
+fn list_recordings(directory: Option<&Path>) -> Vec<PathBuf> {
+    directory.map(list_simrec_files).unwrap_or_default()
+}
+
 fn run_engine_loop(
     init_cfg: AppConfig,
     cmd_rx: Receiver<RuntimeCommand>,
@@ -274,13 +280,16 @@ fn run_engine_loop(
     shutdown: Arc<AtomicBool>,
 ) {
     let _timer_guard = HighResTimerGuard::acquire_1ms();
+    let mut recordings_dir = init_cfg.recordings_dir()
+        .inspect_err(|e| warn!("Recording unavailable: {e}"))
+        .ok();
     let mut haptic_cfg = init_cfg.haptics;
     let mut ctrl_cfg = init_cfg.controller;
     let mut active_source = GameId::RbrNgp;
     let mut auto_record_live = init_cfg.auto_record_live;
     let mut bench = SyntheticBenchSource::default();
     let mut replay = SimRecPlayer::default();
-    let mut replay_files = Arc::new(list_simrec_files());
+    let mut replay_files = Arc::new(list_recordings(recordings_dir.as_deref()));
     let mut sweep = VcmSweepGenerator::default();
     let mut sweep_results = Arc::new(sweep.results.clone());
 
@@ -302,7 +311,7 @@ fn run_engine_loop(
     struct ActiveRecording {
         writer: SimRecWriter,
         imu_writer: Option<BufWriter<File>>,
-        ffb_path: String,
+        ffb_path: PathBuf,
         ffb_writer: Option<BufWriter<File>>,
         started_at: Instant,
         last_pkt_at: Instant,
@@ -311,15 +320,21 @@ fn run_engine_loop(
     }
     impl ActiveRecording {
         fn open(
-            simrec_path: &str,
+            directory: Option<&Path>,
+            filename: &str,
             now: Instant,
             stage_car: Option<(i32, i32)>,
             is_auto: bool,
         ) -> Result<Self, String> {
-            let writer = SimRecWriter::create(simrec_path).map_err(|e| e.to_string())?;
-            let base = simrec_path.strip_suffix(".simrec").unwrap_or(simrec_path);
-            let imu_path = format!("{base}.imu.csv");
-            let ffb_path = format!("{base}.ffb.csv");
+            let directory = directory.ok_or(
+                "Recordings directory unavailable; set an absolute path in Diagnostics",
+            )?;
+            std::fs::create_dir_all(directory)
+                .map_err(|e| format!("Cannot create {}: {e}", directory.display()))?;
+            let simrec_path = directory.join(filename);
+            let writer = SimRecWriter::create(&simrec_path).map_err(|e| e.to_string())?;
+            let imu_path = simrec_path.with_extension("imu.csv");
+            let ffb_path = simrec_path.with_extension("ffb.csv");
             let imu_writer = File::create(&imu_path).ok().map(|f| {
                 let mut bw = BufWriter::new(f);
                 let _ = writeln!(
@@ -366,7 +381,10 @@ fn run_engine_loop(
                 self.ffb_writer = File::create(&self.ffb_path).ok().map(|f| {
                     let mut bw = BufWriter::new(f);
                     let _ = writeln!(bw, "{FFB_CSV_HEADER}");
-                    info!("Recording synced RBR FFB/wheel sidecar to {}", self.ffb_path);
+                    info!(
+                        "Recording synced RBR FFB/wheel sidecar to {}",
+                        self.ffb_path.display()
+                    );
                     bw
                 });
             }
@@ -432,7 +450,12 @@ fn run_engine_loop(
                     }
                 }
                 RuntimeCommand::RefreshRecordings => {
-                    replay_files = Arc::new(list_simrec_files());
+                    replay_files = Arc::new(list_recordings(recordings_dir.as_deref()));
+                }
+                RuntimeCommand::SetRecordingsDirectory(path) => {
+                    // Open writers retain their original paths until the session ends.
+                    recordings_dir = Some(path);
+                    replay_files = Arc::new(list_recordings(recordings_dir.as_deref()));
                 }
                 RuntimeCommand::UpdateHapticConfig(cfg) => {
                     haptic_cfg = cfg;
@@ -468,16 +491,21 @@ fn run_engine_loop(
                 RuntimeCommand::ToggleRecording => {
                     if let Some(mut rec) = recorder.take() {
                         rec.flush();
-                        replay_files = Arc::new(list_simrec_files());
+                        replay_files = Arc::new(list_recordings(recordings_dir.as_deref()));
                         info!("Stopped .simrec + .imu.csv recording");
                     } else {
-                        let _ = std::fs::create_dir_all("recordings");
                         let ts = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs())
                             .unwrap_or_else(|_| start_time.elapsed().as_secs());
-                        let fname = format!("recordings/stagepulse_session_{ts}.simrec");
-                        match ActiveRecording::open(&fname, Instant::now(), None, false) {
+                        let fname = format!("stagepulse_session_{ts}.simrec");
+                        match ActiveRecording::open(
+                            recordings_dir.as_deref(),
+                            &fname,
+                            Instant::now(),
+                            None,
+                            false,
+                        ) {
                             Ok(rec) => {
                                 info!("Started manual recording to {fname} (+ .imu.csv)");
                                 recorder = Some(rec);
@@ -491,7 +519,7 @@ fn run_engine_loop(
                     if !enabled && recorder.as_ref().is_some_and(|r| r.is_auto) {
                         if let Some(mut rec) = recorder.take() {
                             rec.flush();
-                            replay_files = Arc::new(list_simrec_files());
+                            replay_files = Arc::new(list_recordings(recordings_dir.as_deref()));
                             info!("Stopped auto .simrec + .imu.csv recording");
                         }
                     }
@@ -552,16 +580,16 @@ fn run_engine_loop(
                                 if need_new {
                                     if let Some(mut old) = recorder.take() {
                                         old.flush();
-                                        replay_files = Arc::new(list_simrec_files());
+                                        replay_files = Arc::new(list_recordings(recordings_dir.as_deref()));
                                         info!("Auto-split .simrec + .imu.csv recording on stage/car change");
                                     }
-                                    let _ = std::fs::create_dir_all("recordings");
                                     let ts = std::time::SystemTime::now()
                                         .duration_since(std::time::UNIX_EPOCH)
                                         .map(|d| d.as_secs())
                                         .unwrap_or_else(|_| start_time.elapsed().as_secs());
-                                    let fname = format!("recordings/rbr_stage{stage_id}_car{car_id}_{ts}.simrec");
+                                    let fname = format!("rbr_stage{stage_id}_car{car_id}_{ts}.simrec");
                                     match ActiveRecording::open(
+                                        recordings_dir.as_deref(),
                                         &fname,
                                         now,
                                         Some((stage_id, car_id)),
@@ -597,7 +625,7 @@ fn run_engine_loop(
                     {
                         if let Some(mut rec) = recorder.take() {
                             rec.flush();
-                            replay_files = Arc::new(list_simrec_files());
+                            replay_files = Arc::new(list_recordings(recordings_dir.as_deref()));
                             info!("Auto-saved .simrec + .imu.csv recording after 5s idle");
                         }
                     }

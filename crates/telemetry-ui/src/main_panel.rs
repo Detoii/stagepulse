@@ -57,6 +57,8 @@ pub enum AppAction {
     Bench(BenchControl),
     Replay(ReplayControl),
     RefreshRecordings,
+    SetRecordingsDirectory(String),
+    OpenRecordingsFolder,
     SelectGameSource(GameId),
     SetStageSurface(Option<SurfaceType>),
     ReconnectAudio(Option<String>),
@@ -103,6 +105,8 @@ pub struct UiRuntimeView<'a> {
     pub rbr_udp_error: Option<&'a str>,
     pub recording_active: bool,
     pub auto_record_live: &'a mut bool,
+    pub recordings_dir_input: &'a mut String,
+    pub recordings_dir_label: &'a str,
     pub rbr_ffb_source: RbrFfbSource,
     pub has_unsaved_changes: bool,
     pub overlay_backend_label: &'a str,
@@ -1310,6 +1314,38 @@ fn draw_diagnostics_tab(
                         relay_csv: view.udp_relay_csv.clone(),
                     });
                 }
+            });
+            ui.muted_label(&format!(
+                "FFB / Wheel-Omega Bridge: {} (drop StagePulse Plugin.dll in RBR/Plugins/ for zero-latency omega + raw FFB on :6777)",
+                view.rbr_ffb_source.short_label()
+            ));
+        });
+
+        right.space_group();
+        right.card("Recording & Replay", |ui| {
+            ui.label("Recordings directory");
+            ui.add(
+                egui::TextEdit::singleline(view.recordings_dir_input)
+                    .hint_text("Default (leave empty), or enter an absolute folder path")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.muted_label(&format!("Current folder: {}", view.recordings_dir_label));
+            ui.horizontal_wrapped(|ui| {
+                if ui.styled_button("Apply Folder", ButtonVariant::Secondary).clicked() {
+                    actions.push(AppAction::SetRecordingsDirectory(
+                        view.recordings_dir_input.clone(),
+                    ));
+                }
+                if ui.button("Use Default").clicked() {
+                    actions.push(AppAction::SetRecordingsDirectory(String::new()));
+                }
+                if ui.button("Open recordings folder").clicked() {
+                    actions.push(AppAction::OpenRecordingsFolder);
+                }
+            });
+            ui.muted_label("Apply changes, then Save Config to keep them. Active recordings finish in their original folder.");
+            ui.space_group();
+            ui.horizontal_wrapped(|ui| {
                 let (rec_label, rec_variant) = if view.recording_active {
                     ("Stop .simrec Recording", ButtonVariant::Danger)
                 } else {
@@ -1323,16 +1359,12 @@ fn draw_diagnostics_tab(
             if ui
                 .toggle_switch(
                     view.auto_record_live,
-                    "Auto-record live RBR runs into recordings/ (splits on stage change / 5s idle)",
+                    "Auto-record live RBR runs (splits on stage change / 5s idle)",
                 )
                 .changed()
             {
                 actions.push(AppAction::SetAutoRecord(*view.auto_record_live));
             }
-            ui.muted_label(&format!(
-                "FFB / Wheel-Omega Bridge: {} (drop StagePulse Plugin.dll in RBR/Plugins/ for zero-latency omega + raw FFB on :6777)",
-                view.rbr_ffb_source.short_label()
-            ));
         });
 
         if !view.controller.diagnostics.is_empty() {
@@ -1395,6 +1427,8 @@ mod tests {
             rbr_udp_error: None,
             recording_active: false,
             auto_record_live: &mut auto_record,
+            recordings_dir_input: &mut String::new(),
+            recordings_dir_label: "Default recordings folder",
             rbr_ffb_source: RbrFfbSource::Disconnected,
             has_unsaved_changes: false,
             overlay_backend_label: "test",
@@ -1480,6 +1514,8 @@ mod tests {
             rbr_udp_error: None,
             recording_active: false,
             auto_record_live: &mut auto_record,
+            recordings_dir_input: &mut String::new(),
+            recordings_dir_label: "Default recordings folder",
             rbr_ffb_source: RbrFfbSource::Disconnected,
             has_unsaved_changes: false,
             overlay_backend_label: "test",

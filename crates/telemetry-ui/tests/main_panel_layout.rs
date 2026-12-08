@@ -75,6 +75,8 @@ fn tab_cards_fit_at_minimum_and_default_size() {
                 rbr_udp_error: None,
                 recording_active: true,
                 auto_record_live: &mut true,
+                recordings_dir_input: &mut String::new(),
+                recordings_dir_label: "Default recordings folder",
                 rbr_ffb_source: RbrFfbSource::PluginUdp(6777),
                 has_unsaved_changes: true,
                 overlay_backend_label: "Native Wayland wlr-layer-shell (Layer::Overlay Click-Through)",

@@ -27,8 +27,9 @@ pub struct SimRecWriter {
 }
 
 impl SimRecWriter {
+    /// Creates a new recording, failing if the path already exists.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, RecorderError> {
-        let mut writer = BufWriter::new(File::create(path)?);
+        let mut writer = BufWriter::new(File::create_new(path)?);
         writer.write_all(MAGIC)?;
         writer.write_all(&VERSION.to_le_bytes())?;
         Ok(Self { writer })
@@ -336,7 +337,8 @@ mod tests {
 
     #[test]
     fn replay_discovery_only_lists_files_in_selected_directory() {
-        let root = std::env::temp_dir().join(format!("stagepulse_discovery_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("stagepulse_discovery_{}", std::process::id()));
         let selected = root.join("custom recordings");
         std::fs::create_dir_all(selected.join("directory.simrec")).unwrap();
         File::create(root.join("outside.simrec")).unwrap();
@@ -353,13 +355,24 @@ mod tests {
 
     #[test]
     fn simrec_roundtrip() {
-        let path = std::env::temp_dir().join("stagepulse_test_roundtrip.simrec");
+        let path = std::env::temp_dir().join(format!(
+            "stagepulse_test_roundtrip_{}_{}.simrec",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         {
             let mut w = SimRecWriter::create(&path).unwrap();
             w.write_frame(100, &[1, 2, 3, 4]).unwrap();
             w.write_frame(116, &[9, 8, 7]).unwrap();
             w.flush().unwrap();
         }
+        assert!(matches!(
+            SimRecWriter::create(&path),
+            Err(RecorderError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists
+        ));
         let frames = SimRecReader::open(&path).unwrap().read_all().unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(frames.len(), 2);

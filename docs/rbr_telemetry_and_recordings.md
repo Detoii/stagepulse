@@ -17,6 +17,8 @@ An absolute `recordings_dir` override in `config.toml` applies to both manual an
 
 When `auto_record_live = true` (or manual Record is active), StagePulse writes a paired `.simrec` + `.imu.csv` into the selected folder using a shared monotonic millisecond clock (`started_at.elapsed().as_millis()`). Live auto-recordings split on stage/car change and flush and close after **5 s** of UDP idle. They are named `rbr_stage<stage_id>_car<car_id>_<timestamp>.simrec` + `.imu.csv`; manual recordings use `stagepulse_session_<timestamp>.simrec` + `.imu.csv`. A `.ffb.csv` sidecar is created when FFB samples are available (see §1.3). Keep matching files together under their shared base filename so replay can load the FFB sidecar.
 
+If a capture or sidecar already uses that basename, StagePulse appends `_1`, `_2`, etc. before the extension and uses the reserved basename for every sidecar. Same-second starts preserve earlier captures; recording files are created exclusively and never truncated.
+
 ### 1.1 Binary `.simrec` Format (`crates/sim-telemetry/src/recorder.rs`)
 
 All integers are **little-endian**.

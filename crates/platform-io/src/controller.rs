@@ -136,6 +136,62 @@ enum ConnectedBackend {
 }
 
 const MAX_UDP_TIMEOUTS_BEFORE_DISCONNECT: u8 = 10;
+const DSX_IDLE_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const DSX_STARTUP_RESYNC_DELAYS_MS: [u64; 2] = [800, 2200];
+const DSX_ATTACH_RESYNC_DELAY_MS: u64 = 1200;
+
+#[derive(Debug, Clone, Default)]
+struct DsxSyncState {
+    controller_ready: bool,
+    device_sig: Option<(i32, String, String)>,
+    saw_dsx_unavailable: bool,
+    bust_frame_pending: bool,
+    resync_deadlines: Vec<Instant>,
+    last_status_poll: Option<Instant>,
+}
+
+impl DsxSyncState {
+    fn clear_connection(&mut self) {
+        self.controller_ready = false;
+        self.device_sig = None;
+        self.bust_frame_pending = false;
+        self.resync_deadlines.clear();
+        self.last_status_poll = None;
+    }
+
+    fn reset_all(&mut self) {
+        self.clear_connection();
+        self.saw_dsx_unavailable = false;
+    }
+
+    fn on_connected(&mut self, resp: &ServerResponse, now: Instant) {
+        self.controller_ready = dsx_resp_has_controller(resp);
+        self.device_sig = dsx_device_signature(resp);
+        self.bust_frame_pending = false;
+        self.resync_deadlines.clear();
+        self.last_status_poll = Some(now);
+        if self.saw_dsx_unavailable && self.controller_ready {
+            self.resync_deadlines = DSX_STARTUP_RESYNC_DELAYS_MS
+                .iter()
+                .map(|&ms| now + Duration::from_millis(ms))
+                .collect();
+        }
+    }
+
+    fn status_poll_due(&self, now: Instant) -> bool {
+        self.last_status_poll
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= DSX_IDLE_STATUS_POLL_INTERVAL)
+    }
+
+    fn pop_due_resync(&mut self, now: Instant) -> bool {
+        let mut due = false;
+        while self.resync_deadlines.first().is_some_and(|&d| now >= d) {
+            self.resync_deadlines.remove(0);
+            due = true;
+        }
+        due
+    }
+}
 
 pub struct ControllerRuntime {
     backend: ConnectedBackend,
@@ -153,6 +209,7 @@ pub struct ControllerRuntime {
     dsx_player_leds_owned: bool,
     dsx_udp_controller_index: i32,
     consecutive_udp_timeouts: u8,
+    dsx_sync: DsxSyncState,
     pub status: ControllerStatus,
 }
 
@@ -175,6 +232,7 @@ impl Default for ControllerRuntime {
             dsx_player_leds_owned: false,
             dsx_udp_controller_index: 0,
             consecutive_udp_timeouts: 0,
+            dsx_sync: DsxSyncState::default(),
             status: ControllerStatus::default(),
         }
     }
@@ -232,6 +290,7 @@ impl ControllerRuntime {
         self.dsx_player_leds_owned = false;
         self.dsx_udp_controller_index = 0;
         self.consecutive_udp_timeouts = 0;
+        self.dsx_sync.reset_all();
     }
 
     /// Non-blocking drain of all queued HID Input Reports (`0x01`/`0x31`) so high-rate IMU
@@ -303,6 +362,12 @@ impl ControllerRuntime {
     ) {
         if self.last_dsx_probe.elapsed() >= Duration::from_secs(2) {
             self.refresh_dsx_detection();
+            if ctrl_cfg.preference == BackendPreference::Auto
+                && matches!(self.backend, ConnectedBackend::Native(_))
+                && self.status.dsx_active()
+            {
+                self.try_upgrade_native_to_dsx(ctrl_cfg);
+            }
         }
 
         if self.current_pref != ctrl_cfg.preference {
@@ -391,18 +456,31 @@ impl ControllerRuntime {
             }
 
             ConnectedBackend::DsxV3(client) => {
-                if let Some(tap) = &self.imu_tap
-                    && let Some(fb) = read_latest_feedback(&tap.device, tap.bus)
-                {
-                    if self.status.battery_pct == 0 {
-                        self.status.battery_pct = fb.battery_pct;
+                poll_imu_tap(&self.imu_tap, &mut self.status);
+
+                if !self.dsx_sync.controller_ready {
+                    let now = Instant::now();
+                    if self.dsx_sync.status_poll_due(now) {
+                        self.dsx_sync.last_status_poll = Some(now);
+                        match client.get_status() {
+                            Ok(resp) => {
+                                self.apply_dsx_response(&resp, "DSX", "DSX v3", false);
+                            }
+                            Err(e) => {
+                                warn!("DSX.Mod.v1 connection lost: {e}");
+                                self.mark_disconnected(vec![format!("DSX v3 disconnected: {e}")]);
+                            }
+                        }
                     }
-                    self.status.charging = fb.charging;
-                    self.status.latest_imu_mag = Some(fb.accel_magnitude());
+                    return;
                 }
 
+                if self.dsx_sync.pop_due_resync(Instant::now()) {
+                    self.dsx_sync.bust_frame_pending = true;
+                }
                 let need_keepalive = client.needs_keepalive();
-                let send_triggers_leds = changed || heartbeat_due || need_keepalive;
+                let bust_leds = self.dsx_sync.bust_frame_pending;
+                let send_triggers_leds = changed || heartbeat_due || need_keepalive || bust_leds;
                 let can_send_haptic = client.can_send_haptic_or_rumble();
                 let instrs = build_dsx_instructions(
                     &mut self.last_dsx_haptic_active,
@@ -410,6 +488,7 @@ impl ControllerRuntime {
                     -1,
                     send_triggers_leds,
                     need_keepalive,
+                    bust_leds,
                     l2,
                     r2,
                     rgb,
@@ -422,6 +501,9 @@ impl ControllerRuntime {
                 );
 
                 if !instrs.is_empty() {
+                    if send_triggers_leds {
+                        self.dsx_sync.bust_frame_pending = false;
+                    }
                     match client.send_instructions(instrs) {
                         Ok(resp) => {
                             self.apply_dsx_response(&resp, "DSX", "DSX v3", false);
@@ -440,18 +522,55 @@ impl ControllerRuntime {
             }
 
             ConnectedBackend::DsxLegacyUdp(client) => {
-                if let Some(tap) = &self.imu_tap
-                    && let Some(fb) = read_latest_feedback(&tap.device, tap.bus)
-                {
-                    if self.status.battery_pct == 0 {
-                        self.status.battery_pct = fb.battery_pct;
+                poll_imu_tap(&self.imu_tap, &mut self.status);
+
+                if !self.dsx_sync.controller_ready {
+                    let now = Instant::now();
+                    if self.dsx_sync.status_poll_due(now) {
+                        self.dsx_sync.last_status_poll = Some(now);
+                        let target = client.target().to_string();
+                        match client.get_status() {
+                            Ok(Some(resp)) => {
+                                self.consecutive_udp_timeouts = 0;
+                                if let Some(idx) = self.apply_dsx_response(
+                                    &resp,
+                                    "DSX UDP",
+                                    &format!("DSX UDP ({target})"),
+                                    false,
+                                ) {
+                                    self.dsx_udp_controller_index = idx;
+                                }
+                            }
+                            Ok(None) => {
+                                self.consecutive_udp_timeouts =
+                                    self.consecutive_udp_timeouts.saturating_add(1);
+                                if self.consecutive_udp_timeouts
+                                    >= MAX_UDP_TIMEOUTS_BEFORE_DISCONNECT
+                                {
+                                    warn!(
+                                        "DSX Legacy UDP ({target}) timed out {} consecutive times; disconnecting",
+                                        self.consecutive_udp_timeouts
+                                    );
+                                    self.mark_disconnected(vec![format!(
+                                        "DSX UDP disconnected: no response from {target}"
+                                    )]);
+                                }
+                            }
+                            Err(e) => {
+                                warn!("DSX Legacy UDP ({target}) connection lost: {e}");
+                                self.mark_disconnected(vec![format!("DSX UDP disconnected: {e}")]);
+                            }
+                        }
                     }
-                    self.status.charging = fb.charging;
-                    self.status.latest_imu_mag = Some(fb.accel_magnitude());
+                    return;
                 }
 
+                if self.dsx_sync.pop_due_resync(Instant::now()) {
+                    self.dsx_sync.bust_frame_pending = true;
+                }
                 let need_keepalive = client.needs_keepalive();
-                let send_triggers_leds = changed || heartbeat_due || need_keepalive;
+                let bust_leds = self.dsx_sync.bust_frame_pending;
+                let send_triggers_leds = changed || heartbeat_due || need_keepalive || bust_leds;
                 let can_send_haptic = client.can_send_haptic_or_rumble();
                 let ctrl_idx = self.dsx_udp_controller_index;
                 let instrs = build_dsx_instructions(
@@ -460,6 +579,7 @@ impl ControllerRuntime {
                     ctrl_idx,
                     send_triggers_leds,
                     need_keepalive,
+                    bust_leds,
                     l2,
                     r2,
                     rgb,
@@ -472,6 +592,9 @@ impl ControllerRuntime {
                 );
 
                 if !instrs.is_empty() {
+                    if send_triggers_leds {
+                        self.dsx_sync.bust_frame_pending = false;
+                    }
                     let target = client.target().to_string();
                     match client.send_instructions(instrs) {
                         Ok(Some(resp)) => {
@@ -549,7 +672,7 @@ impl ControllerRuntime {
             if !resp.is_controller_connected {
                 self.status.is_bluetooth = false;
                 self.status.model_name = format!("{backend_tag} (No controller)");
-            } else if is_initial_connect {
+            } else if is_initial_connect || self.status.model_name.ends_with("(No controller)") {
                 self.status.is_bluetooth = false;
                 self.status.model_name = fallback_connected_label.to_string();
             }
@@ -557,6 +680,38 @@ impl ControllerRuntime {
         };
 
         self.status.diagnostics = resp.diagnostics.iter().map(|d| d.user_hint()).collect();
+
+        if !is_initial_connect {
+            let now_ready = dsx_resp_has_controller(resp);
+            let new_sig = dsx_device_signature(resp);
+            let attached = !self.dsx_sync.controller_ready && now_ready;
+            let device_changed = matches!(
+                (&self.dsx_sync.device_sig, &new_sig),
+                (Some(old), Some(new)) if old != new
+            );
+            if attached || device_changed {
+                let now = Instant::now();
+                self.dsx_sync.bust_frame_pending = true;
+                self.dsx_sync.resync_deadlines =
+                    vec![now + Duration::from_millis(DSX_ATTACH_RESYNC_DELAY_MS)];
+                self.last_output_sent = now - Duration::from_secs(10);
+                if self.imu_tap.is_none() {
+                    self.imu_tap = open_imu_tap();
+                    if self.imu_tap.is_some() {
+                        info!("Attached read-only HID IMU tap alongside {backend_tag}");
+                    }
+                }
+            }
+            self.dsx_sync.controller_ready = now_ready;
+            if new_sig.is_some() {
+                self.dsx_sync.device_sig = new_sig;
+            }
+            if !now_ready {
+                self.dsx_sync.bust_frame_pending = false;
+                self.dsx_sync.resync_deadlines.clear();
+            }
+        }
+
         dev_index
     }
 
@@ -568,6 +723,10 @@ impl ControllerRuntime {
     }
 
     fn mark_disconnected(&mut self, diagnostics: Vec<String>) {
+        let was_dsx = matches!(
+            self.backend,
+            ConnectedBackend::DsxV3(_) | ConnectedBackend::DsxLegacyUdp(_)
+        );
         self.backend = ConnectedBackend::None;
         self.imu_tap = None;
         self.status.backend = ActiveBackend::Disconnected;
@@ -580,6 +739,10 @@ impl ControllerRuntime {
         self.dsx_player_leds_owned = false;
         self.dsx_udp_controller_index = 0;
         self.consecutive_udp_timeouts = 0;
+        self.dsx_sync.clear_connection();
+        if was_dsx {
+            self.dsx_sync.saw_dsx_unavailable = true;
+        }
     }
 
     fn try_connect(&mut self, cfg: &ControllerConfig) {
@@ -627,28 +790,67 @@ impl ControllerRuntime {
         }
     }
 
+    fn try_upgrade_native_to_dsx(&mut self, cfg: &ControllerConfig) {
+        if self.status.dsx_socket_detected
+            && let Ok(mut client) = DsxV3Client::connect_default()
+        {
+            match client.get_status() {
+                Ok(resp) => {
+                    self.disconnect_cleanly();
+                    self.dsx_sync.saw_dsx_unavailable = true;
+                    self.finish_dsx_v3_connect(client, resp);
+                    return;
+                }
+                Err(e) => {
+                    warn!("DSX.Mod.v1 status probe failed during Auto switch: {e}");
+                }
+            }
+        }
+
+        if self.status.dsx_process_detected {
+            let ports = candidate_dsx_udp_ports(cfg.dsx_udp_port);
+            if let Ok((client, resp, port)) = probe_dsx_legacy_udp_ports(&cfg.dsx_udp_host, &ports)
+            {
+                self.disconnect_cleanly();
+                self.dsx_sync.saw_dsx_unavailable = true;
+                self.finish_dsx_legacy_udp_connect(client, resp, &cfg.dsx_udp_host, port);
+            }
+        }
+    }
+
     fn try_connect_dsx_v3(&mut self) -> bool {
         match DsxV3Client::connect_default() {
             Ok(mut client) => match client.get_status() {
                 Ok(resp) => {
-                    info!("Connected to DSX.Mod.v1 ({})", resp.status);
-                    self.apply_dsx_response(&resp, "DSX", "DSX v3", true);
-                    self.imu_tap = open_imu_tap();
-                    if self.imu_tap.is_some() {
-                        info!("Attached read-only HID IMU tap alongside DSX v3");
-                    }
-                    self.status.backend = ActiveBackend::DsxV3;
-                    self.backend = ConnectedBackend::DsxV3(client);
-                    self.last_dsx_haptic_active = false;
+                    self.finish_dsx_v3_connect(client, resp);
                     true
                 }
                 Err(e) => {
                     warn!("DSX.Mod.v1 status probe failed: {e}");
+                    self.dsx_sync.saw_dsx_unavailable = true;
                     false
                 }
             },
-            Err(_) => false,
+            Err(_) => {
+                self.dsx_sync.saw_dsx_unavailable = true;
+                false
+            }
         }
+    }
+
+    fn finish_dsx_v3_connect(&mut self, client: DsxV3Client, resp: ServerResponse) {
+        info!("Connected to DSX.Mod.v1 ({})", resp.status);
+        let now = Instant::now();
+        self.apply_dsx_response(&resp, "DSX", "DSX v3", true);
+        self.dsx_sync.on_connected(&resp, now);
+        self.last_output_sent = now - Duration::from_secs(10);
+        self.imu_tap = open_imu_tap();
+        if self.imu_tap.is_some() {
+            info!("Attached read-only HID IMU tap alongside DSX v3");
+        }
+        self.status.backend = ActiveBackend::DsxV3;
+        self.backend = ConnectedBackend::DsxV3(client);
+        self.last_dsx_haptic_active = false;
     }
 
     fn try_connect_dsx_legacy_udp(&mut self, cfg: &ControllerConfig) -> Result<(), String> {
@@ -661,32 +863,37 @@ impl ControllerRuntime {
         host: &str,
         ports: &[u16],
     ) -> Result<(), String> {
-        let mut last_err = String::from("no candidate UDP ports");
-        for &port in ports {
-            match DsxLegacyUdpClient::connect_and_probe(host, port) {
-                Ok((client, resp)) => {
-                    info!("Connected to DSX Legacy UDP ({host}:{port})");
-                    self.dsx_udp_controller_index = self
-                        .apply_dsx_response(
-                            &resp,
-                            "DSX UDP",
-                            &format!("DSX UDP ({host}:{port})"),
-                            true,
-                        )
-                        .unwrap_or(0);
-                    self.status.backend = ActiveBackend::DsxLegacyUdp;
-                    self.backend = ConnectedBackend::DsxLegacyUdp(client);
-                    self.imu_tap = open_imu_tap();
-                    self.consecutive_udp_timeouts = 0;
-                    self.last_dsx_haptic_active = false;
-                    return Ok(());
-                }
-                Err(e) => {
-                    last_err = format!("{host}:{port}: {e}");
-                }
+        match probe_dsx_legacy_udp_ports(host, ports) {
+            Ok((client, resp, port)) => {
+                self.finish_dsx_legacy_udp_connect(client, resp, host, port);
+                Ok(())
+            }
+            Err(err) => {
+                self.dsx_sync.saw_dsx_unavailable = true;
+                Err(err)
             }
         }
-        Err(last_err)
+    }
+
+    fn finish_dsx_legacy_udp_connect(
+        &mut self,
+        client: DsxLegacyUdpClient,
+        resp: ServerResponse,
+        host: &str,
+        port: u16,
+    ) {
+        info!("Connected to DSX Legacy UDP ({host}:{port})");
+        let now = Instant::now();
+        self.dsx_udp_controller_index = self
+            .apply_dsx_response(&resp, "DSX UDP", &format!("DSX UDP ({host}:{port})"), true)
+            .unwrap_or(0);
+        self.dsx_sync.on_connected(&resp, now);
+        self.last_output_sent = now - Duration::from_secs(10);
+        self.status.backend = ActiveBackend::DsxLegacyUdp;
+        self.backend = ConnectedBackend::DsxLegacyUdp(client);
+        self.imu_tap = open_imu_tap();
+        self.consecutive_udp_timeouts = 0;
+        self.last_dsx_haptic_active = false;
     }
 
     fn try_connect_native(&mut self) -> bool {
@@ -786,6 +993,51 @@ fn update_native_dsx_diagnostics(
     diagnostics.push(msg.to_string());
 }
 
+fn dsx_resp_has_controller(resp: &ServerResponse) -> bool {
+    resp.is_controller_connected || !resp.devices.is_empty()
+}
+
+fn dsx_device_signature(resp: &ServerResponse) -> Option<(i32, String, String)> {
+    resp.devices
+        .first()
+        .map(|d| (d.index, d.mac_address.clone(), d.connection_type.clone()))
+}
+
+fn bust_player_leds(target: PlayerLeds) -> PlayerLeds {
+    match target {
+        PlayerLeds::Off => PlayerLeds::One,
+        _ => PlayerLeds::Off,
+    }
+}
+
+fn poll_imu_tap(imu_tap: &Option<ImuTap>, status: &mut ControllerStatus) {
+    if let Some(tap) = imu_tap
+        && let Some(fb) = read_latest_feedback(&tap.device, tap.bus)
+    {
+        if status.battery_pct == 0 {
+            status.battery_pct = fb.battery_pct;
+        }
+        status.charging = fb.charging;
+        status.latest_imu_mag = Some(fb.accel_magnitude());
+    }
+}
+
+fn probe_dsx_legacy_udp_ports(
+    host: &str,
+    ports: &[u16],
+) -> Result<(DsxLegacyUdpClient, ServerResponse, u16), String> {
+    let mut last_err = String::from("no candidate UDP ports");
+    for &port in ports {
+        match DsxLegacyUdpClient::connect_and_probe(host, port) {
+            Ok((client, resp)) => return Ok((client, resp, port)),
+            Err(e) => {
+                last_err = format!("{host}:{port}: {e}");
+            }
+        }
+    }
+    Err(last_err)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_dsx_instructions(
     last_dsx_haptic_active: &mut bool,
@@ -793,6 +1045,7 @@ fn build_dsx_instructions(
     ctrl_idx: i32,
     send_triggers_leds: bool,
     send_status: bool,
+    bust_leds: bool,
     l2: TriggerEffect,
     r2: TriggerEffect,
     rgb: RgbColor,
@@ -816,9 +1069,15 @@ fn build_dsx_instructions(
                 1 => 140,
                 _ => 60,
             };
-            instrs.push(build_rgb(ctrl_idx, rgb, bright));
+            let effective_bright = if bust_leds { bright ^ 1 } else { bright };
+            instrs.push(build_rgb(ctrl_idx, rgb, effective_bright));
             if ctrl_cfg.leds.player_leds_rpm_bar {
-                instrs.push(build_player_led(ctrl_idx, player_leds));
+                let effective_player_leds = if bust_leds {
+                    bust_player_leds(player_leds)
+                } else {
+                    player_leds
+                };
+                instrs.push(build_player_led(ctrl_idx, effective_player_leds));
                 *dsx_player_leds_owned = true;
             } else if *dsx_player_leds_owned {
                 instrs.push(build_player_led(ctrl_idx, PlayerLeds::Off));
@@ -1186,5 +1445,271 @@ mod tests {
 
         update_native_dsx_diagnostics(&mut diags, false, false);
         assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn dsx_waits_for_controller_attach_before_sending_leds_and_resyncs_on_attach() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let port = server.local_addr().unwrap().port();
+
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop_server);
+        let controller_attached = Arc::new(AtomicBool::new(false));
+        let attached_flag = Arc::clone(&controller_attached);
+        let recorded_types = Arc::new(std::sync::Mutex::new(Vec::<(bool, u8, Vec<i64>)>::new()));
+        let recorded_srv = Arc::clone(&recorded_types);
+
+        let srv_handle = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while !stop_flag.load(Ordering::Relaxed) {
+                if let Ok((n, peer)) = server.recv_from(&mut buf) {
+                    let pkt = Packet::from_json_slice(&buf[..n]).unwrap();
+                    let attached = attached_flag.load(Ordering::SeqCst);
+                    {
+                        let mut guard = recorded_srv.lock().unwrap();
+                        for instr in &pkt.instructions {
+                            let params = instr
+                                .parameters
+                                .iter()
+                                .filter_map(|v| v.as_i64())
+                                .collect::<Vec<_>>();
+                            guard.push((attached, instr.instruction_type, params));
+                        }
+                    }
+                    let reply = if attached {
+                        br#"{
+                          "Status": "DSX Received Instructions",
+                          "isControllerConnected": true,
+                          "BatteryLevel": 88,
+                          "Devices": [{
+                            "Index": 0,
+                            "DeviceType": "DualSenseEdge",
+                            "ConnectionType": "USB",
+                            "BatteryLevel": 88,
+                            "IsSupportAT": true,
+                            "IsSupportLightBar": true,
+                            "IsSupportPlayerLED": true
+                          }],
+                          "Diagnostics": []
+                        }"#
+                        .as_slice()
+                    } else {
+                        br#"{
+                          "Status": "DSX Received Instructions",
+                          "isControllerConnected": false,
+                          "BatteryLevel": 0,
+                          "Devices": [],
+                          "Diagnostics": []
+                        }"#
+                        .as_slice()
+                    };
+                    let _ = server.send_to(reply, peer);
+                }
+            }
+        });
+
+        let mut runtime = ControllerRuntime::default();
+        let cfg = ControllerConfig {
+            preference: BackendPreference::DsxLegacyUdp,
+            dsx_udp_host: "127.0.0.1".to_string(),
+            dsx_udp_port: port,
+            ..Default::default()
+        };
+        let telem = TelemetrySnapshot::default();
+        let haptic_cfg = HapticConfig::default();
+
+        // 1. Connect while DSX reports no controller attached yet.
+        runtime.current_pref = cfg.preference;
+        runtime
+            .try_connect_dsx_legacy_udp_ports(&cfg.dsx_udp_host, &[port])
+            .expect("connect to DSX UDP while controller absent");
+        assert!(!runtime.dsx_sync.controller_ready);
+
+        // Tick across idle poll interval; must only emit GetDsxStatus (Type=0), no RGB/PlayerLED/Triggers.
+        for _ in 0..3 {
+            thread::sleep(Duration::from_millis(100));
+            runtime.tick(&telem, &cfg, &haptic_cfg, false, false);
+        }
+        {
+            let guard = recorded_types.lock().unwrap();
+            assert!(
+                guard.iter().all(
+                    |(attached, ty, _)| !attached && *ty == InstructionType::GetDsxStatus as u8
+                ),
+                "must not send LED/trigger commands before DSX attaches a controller: {guard:?}"
+            );
+        }
+
+        // 2. Controller finishes attaching inside DSX.
+        controller_attached.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(260));
+        runtime.tick(&telem, &cfg, &haptic_cfg, false, false);
+        assert!(runtime.dsx_sync.controller_ready);
+
+        // Next tick emits the cache-busting LED frame immediately; 45 ms later restores exact target LEDs.
+        runtime.tick(&telem, &cfg, &haptic_cfg, false, false);
+        thread::sleep(Duration::from_millis(45));
+        runtime.tick(&telem, &cfg, &haptic_cfg, false, false);
+
+        stop_server.store(true, Ordering::SeqCst);
+        srv_handle.join().unwrap();
+
+        let guard = recorded_types.lock().unwrap();
+        let rgb_frames: Vec<_> = guard
+            .iter()
+            .filter(|(attached, ty, _)| *attached && *ty == InstructionType::RgbUpdate as u8)
+            .map(|(_, _, p)| p.clone())
+            .collect();
+        let pled_frames: Vec<_> = guard
+            .iter()
+            .filter(|(attached, ty, _)| {
+                *attached && *ty == InstructionType::PlayerLedNewRevision as u8
+            })
+            .map(|(_, _, p)| p.clone())
+            .collect();
+
+        assert!(
+            rgb_frames.len() >= 2,
+            "expected bust + normal RGB frames after attach, got {rgb_frames:?}"
+        );
+        assert_eq!(rgb_frames[0][4], 254, "attach frame must bust RGB cache");
+        assert_eq!(
+            rgb_frames[1][4], 255,
+            "follow-up frame restores full brightness"
+        );
+        assert!(
+            pled_frames.len() >= 2,
+            "expected bust + normal PlayerLED frames after attach, got {pled_frames:?}"
+        );
+        assert_eq!(
+            pled_frames[0][1],
+            dsx_bridge::PlayerLedMode::One as i64,
+            "attach frame must bust PlayerLED cache"
+        );
+        assert_eq!(
+            pled_frames[1][1],
+            dsx_bridge::PlayerLedMode::AllOff as i64,
+            "follow-up frame restores PlayerLeds::Off"
+        );
+    }
+
+    #[test]
+    fn dsx_startup_after_stagepulse_schedules_post_startup_led_resync() {
+        let closed_port = {
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            sock.local_addr().unwrap().port()
+        };
+
+        let mut runtime = ControllerRuntime::default();
+        let mut cfg = ControllerConfig {
+            preference: BackendPreference::DsxLegacyUdp,
+            dsx_udp_host: "127.0.0.1".to_string(),
+            dsx_udp_port: closed_port,
+            ..Default::default()
+        };
+        let telem = TelemetrySnapshot::default();
+        let haptic_cfg = HapticConfig::default();
+
+        // 1. StagePulse opens before DSX is running -> records saw_dsx_unavailable.
+        runtime.current_pref = cfg.preference;
+        assert!(
+            runtime
+                .try_connect_dsx_legacy_udp_ports(&cfg.dsx_udp_host, &[closed_port])
+                .is_err()
+        );
+        assert_eq!(runtime.status.backend, ActiveBackend::Disconnected);
+        assert!(runtime.dsx_sync.saw_dsx_unavailable);
+
+        // 2. DSX starts afterward and already reports controller connected.
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let port = server.local_addr().unwrap().port();
+        cfg.dsx_udp_port = port;
+
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop_server);
+        let rgb_brightnesses = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
+        let rgb_srv = Arc::clone(&rgb_brightnesses);
+
+        let srv_handle = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while !stop_flag.load(Ordering::Relaxed) {
+                if let Ok((n, peer)) = server.recv_from(&mut buf) {
+                    let pkt = Packet::from_json_slice(&buf[..n]).unwrap();
+                    for instr in &pkt.instructions {
+                        if instr.instruction_type == InstructionType::RgbUpdate as u8
+                            && let Some(bright) = instr.parameters.get(4).and_then(|v| v.as_i64())
+                        {
+                            rgb_srv.lock().unwrap().push(bright);
+                        }
+                    }
+                    let reply = br#"{
+                      "Status": "DSX Received Instructions",
+                      "isControllerConnected": true,
+                      "BatteryLevel": 95,
+                      "Devices": [{
+                        "Index": 0,
+                        "DeviceType": "DualSenseEdge",
+                        "ConnectionType": "USB",
+                        "BatteryLevel": 95,
+                        "IsSupportAT": true,
+                        "IsSupportLightBar": true,
+                        "IsSupportPlayerLED": true
+                      }],
+                      "Diagnostics": []
+                    }"#;
+                    let _ = server.send_to(reply, peer);
+                }
+            }
+        });
+
+        runtime
+            .try_connect_dsx_legacy_udp_ports(&cfg.dsx_udp_host, &[port])
+            .expect("connect after DSX starts");
+        runtime.tick(&telem, &cfg, &haptic_cfg, false, false);
+        assert_eq!(runtime.status.backend, ActiveBackend::DsxLegacyUdp);
+        assert_eq!(runtime.dsx_sync.resync_deadlines.len(), 2);
+
+        // First resync deadline elapses -> bust frame sent -> normal brightness restored on next heartbeat.
+        runtime.dsx_sync.resync_deadlines[0] = Instant::now() - Duration::from_millis(1);
+        runtime.tick(&telem, &cfg, &haptic_cfg, false, false);
+        thread::sleep(Duration::from_millis(45));
+        runtime.tick(&telem, &cfg, &haptic_cfg, false, false);
+
+        stop_server.store(true, Ordering::SeqCst);
+        srv_handle.join().unwrap();
+
+        let brights = rgb_brightnesses.lock().unwrap();
+        assert_eq!(brights.first().copied(), Some(255));
+        assert!(
+            brights.contains(&254),
+            "expected resync bust frame: {brights:?}"
+        );
+        assert_eq!(brights.last().copied(), Some(255));
+    }
+
+    #[test]
+    fn dsx_sync_state_only_schedules_startup_resync_when_dsx_was_absent() {
+        let mut attached_resp = ServerResponse::default();
+        attached_resp.is_controller_connected = true;
+
+        let now = Instant::now();
+        let mut already_open = DsxSyncState::default();
+        already_open.on_connected(&attached_resp, now);
+        assert!(already_open.controller_ready);
+        assert!(already_open.resync_deadlines.is_empty());
+
+        let mut started_later = DsxSyncState {
+            saw_dsx_unavailable: true,
+            ..Default::default()
+        };
+        started_later.on_connected(&attached_resp, now);
+        assert!(started_later.controller_ready);
+        assert_eq!(started_later.resync_deadlines.len(), 2);
     }
 }

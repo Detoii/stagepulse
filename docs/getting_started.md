@@ -113,7 +113,14 @@ Closing the window normally hides StagePulse to the tray. Use **Quit StagePulse*
 | DSX v3 | Procedural PCM when a suitable audio endpoint is exposed; otherwise DSX haptic preset fallback | Windows DSX **3.2 Beta, 3.2.0.13+**, with **Mod system / use_mod_pipe** enabled; or a compatible DSX Linux socket |
 | DSX Legacy UDP | USB PCM when available; DSX fallback otherwise | Older Windows DSX **3.1.x**: enable **Incoming UDP / use_incoming_udp** (default port `6969`) |
 
-For DSX, select **Auto**, **DSX v3**, or **DSX Legacy UDP** as appropriate. Keep **Use DSX Type=10 Haptics when 4-ch USB audio is unavailable (BT)** enabled for preset fallback; DSX Bluetooth haptics depend on DSX/DSX+ capabilities. Check the controller status for the backend actually selected. Disable DSX **Audio-to-Haptics** loopback — besides preventing desktop music/browser audio from mixing into the controller, HIL testing on Linux confirmed that keeping `DSX_Persistent` loopback active blocks the PipeWire low-FIFO bounce and adds `+28–30 ms` of latency (`64 ms` vs `35–36 ms`). DSX manages virtual-controller emulation and game bindings separately. For current hardware/OS/DSX test coverage, see the [Tested Compatibility Matrix](compatibility_matrix.md).
+For DSX, select **Auto**, **DSX v3**, or **DSX Legacy UDP** as appropriate (you can start StagePulse first in **Auto** or **DSX v3** and launch DSX afterward). Keep **Use DSX Type=10 Haptics when 4-ch USB audio is unavailable (BT)** enabled for preset fallback; DSX Bluetooth haptics depend on DSX/DSX+ capabilities. Check the controller status for the backend actually selected. Disable DSX **Audio-to-Haptics** loopback — besides preventing desktop music/browser audio from mixing into the controller, HIL testing on Linux confirmed that keeping `DSX_Persistent` loopback active blocks the PipeWire low-FIFO bounce and adds `+28–30 ms` of latency (`64 ms` vs `35–36 ms`). DSX manages virtual-controller emulation and game bindings separately.
+
+On Windows **DSX 3.2 Beta (`3.2.0.13+`)**, set DSX's virtual controller mode to **Xbox 360** or **DualShock 4** for full `DSX.Mod.v1` adaptive triggers, LEDs, and WASAPI 4-ch VCMs:
+- **DSX `Native mode` (`Output off`):** DSX does not forward `DSX.Mod.v1` triggers or LEDs (only WASAPI 4-ch VCMs work). Close DSX for **Native Direct**, or switch DSX to **Xbox 360 / DualShock 4**.
+- **DSX `Virtual DualSense`:** `DSX.Mod.v1` overrides do not apply in DSX `3.2.0.13`, and DSX audio conflicts with StagePulse's WASAPI Exclusive stream (`AudioDeviceExclusiveLock`).
+- **Avoid `Native Direct` while DSX is emulating:** StagePulse pauses Native LEDs whenever DSX is open (unless *Yield Native LEDs to DSX* is unchecked), and DSX emulation writes overwrite Native trigger effects (`SlopeFeedback` chatters/vibrates).
+
+For current hardware/OS/DSX test coverage, see the [Tested Compatibility Matrix](compatibility_matrix.md).
 
 ## 6. Optional FFB/wheel bridge
 

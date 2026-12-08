@@ -1,5 +1,7 @@
 //! StagePulse — Cross-Platform Sim DualSense Haptics, Adaptive Triggers & Grip HUD.
 
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
+
 mod config;
 mod hil_lab;
 mod overlay_viewport;
@@ -9,6 +11,8 @@ mod rbr_window;
 mod runtime;
 mod single_instance;
 mod tray;
+#[cfg(target_os = "windows")]
+mod win32_window;
 
 use config::AppConfig;
 use eframe::egui;
@@ -335,6 +339,12 @@ struct StagePulseApp {
     focus_retry_until: Option<Instant>,
     startup_settle_frames: u8,
     main_init_released: bool,
+    #[cfg(target_os = "windows")]
+    win32_hwnd: Option<isize>,
+    #[cfg(target_os = "windows")]
+    dwm_draws_border: bool,
+    #[cfg(target_os = "windows")]
+    last_dwm_focused: Option<bool>,
 }
 
 impl StagePulseApp {
@@ -344,6 +354,17 @@ impl StagePulseApp {
             cc.display_handle().map(|h| h.as_raw()),
             Ok(RawDisplayHandle::Wayland(_))
         );
+        #[cfg(target_os = "windows")]
+        let (win32_hwnd, dwm_draws_border) = {
+            use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+            let hwnd = cc.window_handle().ok().and_then(|h| match h.as_raw() {
+                RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+                _ => None,
+            });
+            let dwm_ok = hwnd
+                .is_some_and(|h| win32_window::configure_dwm_chrome(h, PALETTE.border_strong));
+            (hwnd, dwm_ok)
+        };
         {
             let mut h = host.borrow_mut();
             h.is_wayland_runtime = is_wayland;
@@ -366,6 +387,12 @@ impl StagePulseApp {
             focus_retry_until: None,
             startup_settle_frames: 0,
             main_init_released: false,
+            #[cfg(target_os = "windows")]
+            win32_hwnd,
+            #[cfg(target_os = "windows")]
+            dwm_draws_border,
+            #[cfg(target_os = "windows")]
+            last_dwm_focused: None,
         }
     }
 
@@ -558,6 +585,32 @@ impl eframe::App for StagePulseApp {
             let overlay_active_monitor = "";
             let has_unsaved_changes =
                 toml::to_string(&host.cfg).unwrap_or_default() != host.saved_cfg_toml;
+            #[cfg(target_os = "windows")]
+            let window_chrome = {
+                let minimize_hides_to_tray = tray_available
+                    && host.cfg.tray.enabled
+                    && host.cfg.tray.minimize_to_tray;
+                let close_hides_to_tray = tray_available
+                    && host.cfg.tray.enabled
+                    && host.cfg.tray.close_to_tray;
+                Some(telemetry_ui::WindowChrome {
+                    subtitle: "DualSense Haptics & Grip HUD",
+                    minimize_hides_to_tray,
+                    minimize_tooltip: if minimize_hides_to_tray {
+                        "Minimize to Tray"
+                    } else {
+                        "Minimize"
+                    },
+                    close_tooltip: if close_hides_to_tray {
+                        "Close to Tray"
+                    } else {
+                        "Close"
+                    },
+                    draw_outer_border: !self.dwm_draws_border,
+                })
+            };
+            #[cfg(not(target_os = "windows"))]
+            let window_chrome = None;
 
             let actions = {
                 let mut view = UiRuntimeView {
@@ -613,6 +666,7 @@ impl eframe::App for StagePulseApp {
                     full_fps_when_unfocused: &mut host.cfg.full_fps_when_unfocused,
                     native_refresh_rate: &mut host.cfg.native_refresh_rate,
                     chart_x_max: Some(chart_x_max),
+                    window_chrome,
                 };
 
                 draw_main_panel(
@@ -769,6 +823,19 @@ impl eframe::App for StagePulseApp {
         // (a visible toast keeps repainting so it fades out and clears on time).
         let minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
         let focused = ctx.input(|i| i.focused);
+        #[cfg(target_os = "windows")]
+        if self.dwm_draws_border
+            && let Some(hwnd) = self.win32_hwnd
+            && self.last_dwm_focused != Some(focused)
+        {
+            let border = if focused {
+                PALETTE.border_strong
+            } else {
+                PALETTE.border_subtle
+            };
+            win32_window::set_dwm_border_color(hwnd, border);
+            self.last_dwm_focused = Some(focused);
+        }
         if focused {
             self.focus_retry_until = None;
         } else if let Some(until) = self.focus_retry_until {
@@ -1206,6 +1273,11 @@ fn run_hil_replay(simrec_path: &str, start_s: f64, dur_s: f64, out_csv: &str) {
 }
 
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+
+    #[cfg(target_os = "windows")]
+    win32_window::attach_parent_console_if_needed(&args);
+
     #[cfg(target_os = "linux")]
     if std::env::var_os("ZOOLANDER_WSI").is_some()
         && std::env::var_os("ZOOLANDER_WSI_DISABLE").is_none()
@@ -1227,7 +1299,6 @@ fn main() -> eframe::Result<()> {
         )
         .init();
 
-    let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--self-check") {
         run_self_check();
         return Ok(());
@@ -1310,16 +1381,27 @@ fn main() -> eframe::Result<()> {
             continue;
         }
 
+        #[cfg(target_os = "windows")]
+        let csd_extra_h = telemetry_ui::CSD_TITLE_BAR_HEIGHT;
+        #[cfg(not(target_os = "windows"))]
+        let csd_extra_h = 0.0;
+
+        let mut viewport = egui::ViewportBuilder::default()
+            .with_app_id("stagepulse")
+            .with_title("StagePulse — DualSense Haptics & Grip HUD (Works with DSX)")
+            .with_icon(std::sync::Arc::clone(&app_icon))
+            .with_inner_size([1080.0, 740.0 + csd_extra_h])
+            .with_min_inner_size([880.0, 620.0 + csd_extra_h])
+            .with_max_inner_size([1360.0, 880.0 + csd_extra_h])
+            .with_maximize_button(false)
+            .with_visible(visible);
+        #[cfg(target_os = "windows")]
+        {
+            viewport = viewport.with_decorations(false);
+        }
+
         let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_app_id("stagepulse")
-                .with_title("StagePulse — DualSense Haptics & Grip HUD (Works with DSX)")
-                .with_icon(std::sync::Arc::clone(&app_icon))
-                .with_inner_size([1080.0, 740.0])
-                .with_min_inner_size([880.0, 620.0])
-                .with_max_inner_size([1360.0, 880.0])
-                .with_maximize_button(false)
-                .with_visible(visible),
+            viewport,
             ..Default::default()
         };
 

@@ -1,5 +1,6 @@
 //! 4-tab StagePulse main control panel (pure `egui` + `egui_plot`).
 
+use crate::chrome::{WindowChrome, draw_csd_title_bar};
 use crate::hud::{HudAnchor, HudConfig, HudLayout, HudSnapshot, MonitorOption, draw_hud_in_ui, hud_logical_size};
 use crate::theme::{METRICS, PALETTE, mono};
 use crate::widgets::{ButtonVariant, CalloutKind, UiExt};
@@ -112,6 +113,7 @@ pub struct UiRuntimeView<'a> {
     pub full_fps_when_unfocused: &'a mut bool,
     pub native_refresh_rate: &'a mut bool,
     pub chart_x_max: Option<f64>,
+    pub window_chrome: Option<WindowChrome>,
 }
 
 pub fn draw_main_panel(
@@ -123,6 +125,12 @@ pub fn draw_main_panel(
     view: &mut UiRuntimeView<'_>,
 ) -> Vec<AppAction> {
     let mut actions = Vec::new();
+
+    if let Some(chrome) = &view.window_chrome
+        && draw_csd_title_bar(ui, chrome)
+    {
+        actions.push(AppAction::HideToTray);
+    }
 
     // Top Header & Navigation Bar
     let header_frame = egui::Frame::side_top_panel(ui.style())
@@ -1282,6 +1290,7 @@ mod tests {
             full_fps_when_unfocused: &mut full_fps,
             native_refresh_rate: &mut false,
             chart_x_max: None,
+            window_chrome: None,
         };
 
         let mut bounds_opt = None;
@@ -1364,6 +1373,7 @@ mod tests {
             full_fps_when_unfocused: &mut full_fps,
             native_refresh_rate: &mut false,
             chart_x_max: None,
+            window_chrome: None,
         };
 
         let out = ctx.run_ui(

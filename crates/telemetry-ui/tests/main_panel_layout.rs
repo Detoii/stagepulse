@@ -3,8 +3,8 @@ use haptics_dsp::HapticConfig;
 use platform_io::{ActiveBackend, AudioHealth, ControllerConfig, ControllerStatus};
 use sim_telemetry::{BenchState, GameId, RbrFfbSource, ReplayUiState};
 use telemetry_ui::{
-    HudConfig, HudLayout, HudSnapshot, MainTab, MonitorOption, PALETTE, TrayConfig, UiRuntimeView,
-    apply_theme, draw_main_panel,
+    CSD_TITLE_BAR_HEIGHT, HudConfig, HudLayout, HudSnapshot, MainTab, MonitorOption, PALETTE,
+    TrayConfig, UiRuntimeView, WindowChrome, apply_theme, draw_main_panel,
 };
 
 #[test]
@@ -24,7 +24,21 @@ fn tab_cards_fit_at_minimum_and_default_size() {
     }];
     let mut failures = Vec::new();
 
-    for size in [vec2(880.0, 620.0), vec2(1080.0, 740.0)] {
+    for (size, window_chrome) in [
+        (vec2(880.0, 620.0), None),
+        (vec2(1080.0, 740.0), None),
+        (
+            vec2(880.0, 620.0 + CSD_TITLE_BAR_HEIGHT),
+            Some(WindowChrome::default()),
+        ),
+        (
+            vec2(1080.0, 740.0 + CSD_TITLE_BAR_HEIGHT),
+            Some(WindowChrome {
+                draw_outer_border: true,
+                ..WindowChrome::default()
+            }),
+        ),
+    ] {
         for mut tab in [
             MainTab::LiveTelemetry,
             MainTab::TactileTuning,
@@ -74,6 +88,7 @@ fn tab_cards_fit_at_minimum_and_default_size() {
                 full_fps_when_unfocused: &mut false,
                 native_refresh_rate: &mut false,
                 chart_x_max: None,
+                window_chrome,
             };
             let output = ctx.run_ui(
                 RawInput {

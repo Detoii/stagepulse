@@ -4,13 +4,12 @@
 //! - DSX v3 (`DSX.Mod.v1` Named Pipe / Unix Socket) + DSX `Type=10` BT Haptics fallback
 //! - Legacy DSX v2 UDP (`:6969`)
 
-use crate::trigger_policy::{
-    LedConfig, TriggerConfig, compute_led_state, compute_triggers,
-};
+use crate::trigger_policy::{LedConfig, TriggerConfig, compute_led_state, compute_triggers};
 use dsx_bridge::{
-    DsxLegacyUdpClient, DsxV3Client, Instruction, ServerResponse, TriggerSide, build_haptics_preset,
-    build_haptics_stop, build_player_led, build_rgb, build_status, build_trigger_effect,
-    candidate_dsx_udp_ports, detect_dsx_endpoint_available, detect_dsx_proxy_active,
+    DsxLegacyUdpClient, DsxV3Client, Instruction, ServerResponse, TriggerSide,
+    build_haptics_preset, build_haptics_stop, build_player_led, build_rgb, build_status,
+    build_trigger_effect, candidate_dsx_udp_ports, detect_dsx_endpoint_available,
+    detect_dsx_proxy_active,
 };
 use dualsense_proto::{
     BusType, ControllerModel, InputFeedback, OutputState, PlayerLeds, RgbColor, SONY_VID,
@@ -195,9 +194,8 @@ impl ControllerRuntime {
             }
             ConnectedBackend::DsxLegacyUdp(c) => {
                 if self.last_dsx_haptic_active {
-                    let _ = c.send_instructions(vec![build_haptics_stop(
-                        self.dsx_udp_controller_index,
-                    )]);
+                    let _ = c
+                        .send_instructions(vec![build_haptics_stop(self.dsx_udp_controller_index)]);
                 }
                 let _ = c.reset_to_user_settings(self.dsx_udp_controller_index);
             }
@@ -457,8 +455,7 @@ impl ControllerRuntime {
                         Ok(None) => {
                             self.consecutive_udp_timeouts =
                                 self.consecutive_udp_timeouts.saturating_add(1);
-                            if self.consecutive_udp_timeouts >= MAX_UDP_TIMEOUTS_BEFORE_DISCONNECT
-                            {
+                            if self.consecutive_udp_timeouts >= MAX_UDP_TIMEOUTS_BEFORE_DISCONNECT {
                                 warn!(
                                     "DSX Legacy UDP ({target}) timed out {} consecutive times; disconnecting",
                                     self.consecutive_udp_timeouts

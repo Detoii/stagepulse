@@ -117,7 +117,11 @@ impl VcmSweepGenerator {
         let front_ref = self
             .results
             .iter()
-            .min_by(|a, b| (a.freq_hz - 115.0).abs().total_cmp(&(b.freq_hz - 115.0).abs()))
+            .min_by(|a, b| {
+                (a.freq_hz - 115.0)
+                    .abs()
+                    .total_cmp(&(b.freq_hz - 115.0).abs())
+            })
             .map(|p| p.accel_std)
             .unwrap_or(peak.accel_std * 0.5);
 
@@ -136,6 +140,10 @@ fn compute_std_dev(samples: &[f32]) -> f32 {
     }
     let n = samples.len() as f32;
     let mean = samples.iter().sum::<f32>() / n;
-    let var = samples.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / n;
+    let var = samples
+        .iter()
+        .map(|&v| (v - mean) * (v - mean))
+        .sum::<f32>()
+        / n;
     var.sqrt()
 }

@@ -136,7 +136,11 @@ pub struct ServerResponse {
     pub status: String,
     #[serde(rename = "TimeReceived", default)]
     pub time_received: String,
-    #[serde(rename = "isControllerConnected", alias = "IsControllerConnected", default)]
+    #[serde(
+        rename = "isControllerConnected",
+        alias = "IsControllerConnected",
+        default
+    )]
     pub is_controller_connected: bool,
     #[serde(rename = "BatteryLevel", default)]
     pub battery_level: i32,
@@ -152,9 +156,17 @@ pub struct DsxDevice {
     pub index: i32,
     #[serde(rename = "MacAddress", default)]
     pub mac_address: String,
-    #[serde(rename = "DeviceType", default, deserialize_with = "deserialize_string_or_int")]
+    #[serde(
+        rename = "DeviceType",
+        default,
+        deserialize_with = "deserialize_string_or_int"
+    )]
     pub device_type: String,
-    #[serde(rename = "ConnectionType", default, deserialize_with = "deserialize_string_or_int")]
+    #[serde(
+        rename = "ConnectionType",
+        default,
+        deserialize_with = "deserialize_string_or_int"
+    )]
     pub connection_type: String,
     #[serde(rename = "BatteryLevel", default)]
     pub battery_level: i32,
@@ -201,7 +213,9 @@ impl Diagnostic {
                 "DSX license/DSX+ required for this output ({}).",
                 self.message
             ),
-            "RateLimited" => "Rate-limited by DSX (50 Hz cap on rumble/haptics); backing off.".to_string(),
+            "RateLimited" => {
+                "Rate-limited by DSX (50 Hz cap on rumble/haptics); backing off.".to_string()
+            }
             "NoController" => "No active controller selected/connected in DSX.".to_string(),
             _ => format!("[{}] {}", self.code, self.message),
         }

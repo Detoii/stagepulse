@@ -5,7 +5,7 @@
 
 use haptics_dsp::HapticConfig;
 use sim_telemetry::TelemetrySnapshot;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -56,7 +56,10 @@ impl StreamWatchdog {
 
 #[derive(Debug, PartialEq, Eq)]
 enum WatchdogVerdict {
-    Healthy { process_count: u64, progressed: bool },
+    Healthy {
+        process_count: u64,
+        progressed: bool,
+    },
     Faulted(String),
 }
 
@@ -488,9 +491,7 @@ mod backend {
             if !is_alsa_closed(c) {
                 let _ = suspend_node(&target.name);
                 let t0 = std::time::Instant::now();
-                while !is_alsa_closed(c)
-                    && t0.elapsed() < std::time::Duration::from_millis(400)
-                {
+                while !is_alsa_closed(c) && t0.elapsed() < std::time::Duration::from_millis(400) {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(220));
@@ -1232,7 +1233,12 @@ impl AudioEngine {
         telem_rx: triple_buffer::Output<TelemetrySnapshot>,
         cfg_rx: triple_buffer::Output<HapticConfig>,
     ) -> Result<(), AudioError> {
-        self.start_with_bounce(preferred_name, telem_rx, cfg_rx, Self::DEFAULT_LOW_FIFO_BOUNCE_MS)
+        self.start_with_bounce(
+            preferred_name,
+            telem_rx,
+            cfg_rx,
+            Self::DEFAULT_LOW_FIFO_BOUNCE_MS,
+        )
     }
 
     pub fn start_raw(

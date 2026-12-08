@@ -105,7 +105,11 @@ fn detect_rbr_window_windows() -> bool {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn OpenProcess(dw_desired_access: Dword, b_inherit_handle: Bool, dw_process_id: Dword) -> Handle;
+        fn OpenProcess(
+            dw_desired_access: Dword,
+            b_inherit_handle: Bool,
+            dw_process_id: Dword,
+        ) -> Handle;
         fn QueryFullProcessImageNameW(
             h_process: Handle,
             dw_flags: Dword,
@@ -124,14 +128,12 @@ fn detect_rbr_window_windows() -> bool {
         unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
         let mut exe_name: Option<String> = None;
         if pid != 0 {
-            let proc_handle =
-                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
             if !proc_handle.is_null() {
                 let mut buf = [0u16; 512];
                 let mut len = buf.len() as Dword;
-                if unsafe {
-                    QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len)
-                } != 0
+                if unsafe { QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len) }
+                    != 0
                 {
                     exe_name = Some(String::from_utf16_lossy(&buf[..len as usize]));
                 }
@@ -143,9 +145,7 @@ fn detect_rbr_window_windows() -> bool {
             is_rbr_game_window(&exe, "")
         } else {
             let mut title_buf = [0u16; 256];
-            let n = unsafe {
-                GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32)
-            };
+            let n = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
             if n > 0 {
                 let title = String::from_utf16_lossy(&title_buf[..n as usize]);
                 is_rbr_game_window("", &title)
@@ -179,7 +179,10 @@ mod tests {
             "richardburnsrally_sse.exe",
             "Richard Burns Rally - DirectX9"
         ));
-        assert!(is_rbr_game_window("steam_app_default", "Richard Burns Rally - DirectX9"));
+        assert!(is_rbr_game_window(
+            "steam_app_default",
+            "Richard Burns Rally - DirectX9"
+        ));
         assert!(is_rbr_game_window(
             "C:\\Games\\RBR\\RichardBurnsRally_SSE.exe",
             ""

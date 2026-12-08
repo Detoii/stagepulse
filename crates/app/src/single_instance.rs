@@ -188,12 +188,8 @@ mod unix {
                     let (tx, rx) = unbounded::<()>();
                     let egui_ctx = Arc::new(Mutex::new(None));
                     let stop = Arc::new(AtomicBool::new(false));
-                    let handle = spawn_unix_listener(
-                        listener,
-                        tx,
-                        Arc::clone(&egui_ctx),
-                        Arc::clone(&stop),
-                    );
+                    let handle =
+                        spawn_unix_listener(listener, tx, Arc::clone(&egui_ctx), Arc::clone(&stop));
                     return Ok(AcquireOutcome::Primary(SingleInstanceGuard {
                         rx,
                         egui_ctx,
@@ -408,7 +404,10 @@ mod windows {
                     CreateNamedPipeW(
                         pipe_name.as_ptr(),
                         PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                        PIPE_TYPE_BYTE
+                            | PIPE_READMODE_BYTE
+                            | PIPE_WAIT
+                            | PIPE_REJECT_REMOTE_CLIENTS,
                         1,
                         256,
                         256,
@@ -499,7 +498,8 @@ mod windows {
                 )
             } != 0;
 
-            if !stop.load(Ordering::Acquire) && ok && buf[..read_len as usize].starts_with(b"SHOW") {
+            if !stop.load(Ordering::Acquire) && ok && buf[..read_len as usize].starts_with(b"SHOW")
+            {
                 let _ = tx.send(());
                 wake_egui(&egui_ctx);
                 let ack = b"OK\n";

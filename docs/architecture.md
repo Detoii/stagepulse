@@ -256,8 +256,6 @@ stagepulse/
    - When `/run/dsx-proxy/active` exists, DSX hides the raw physical DualSense (`MODE="0600"`) and exposes its own virtual `uhid` DualSense proxy.
    - **Startup UX:** Detect `$XDG_RUNTIME_DIR/dsx-linux/DSX.Mod.v1.sock` + `/run/dsx-proxy/active` automatically and default to **DSX v3 Mode** when DSX is active, or **Native Direct Mode** when DSX is not running.
 
-
-
 ---
 
 # HUD & Tactile Physics Specification

@@ -216,10 +216,8 @@ pub fn compute_triggers(
         }
 
         TriggerPhilosophy::DynamicLoadAware => {
-            let front_load =
-                0.5 * (telem.susp_deflection_norm[0] + telem.susp_deflection_norm[1]);
-            let rear_load =
-                0.5 * (telem.susp_deflection_norm[2] + telem.susp_deflection_norm[3]);
+            let front_load = 0.5 * (telem.susp_deflection_norm[0] + telem.susp_deflection_norm[1]);
+            let rear_load = 0.5 * (telem.susp_deflection_norm[2] + telem.susp_deflection_norm[3]);
             let front_air = telem.wheel_airborne[0] && telem.wheel_airborne[1];
             let rear_air = telem.wheel_airborne[2] && telem.wheel_airborne[3];
 
@@ -431,7 +429,10 @@ mod tests {
             philosophy: TriggerPhilosophy::DynamicLoadAware,
             ..Default::default()
         };
-        assert_eq!(compute_triggers(&snap, &cfg), (TriggerEffect::Off, TriggerEffect::Off));
+        assert_eq!(
+            compute_triggers(&snap, &cfg),
+            (TriggerEffect::Off, TriggerEffect::Off)
+        );
     }
 
     #[test]
@@ -449,7 +450,11 @@ mod tests {
         };
         let (l2, r2) = compute_triggers(&snap, &cfg);
         assert!(matches!(l2, TriggerEffect::Vibration { .. }));
-        assert_eq!(r2, TriggerEffect::Off, "rear slip must stay in palms, not R2");
+        assert_eq!(
+            r2,
+            TriggerEffect::Off,
+            "rear slip must stay in palms, not R2"
+        );
     }
 
     #[test]

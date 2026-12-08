@@ -217,10 +217,7 @@ impl WaylandLayerOverlay {
     }
 
     pub fn status(&self) -> OverlayStatus {
-        self.status
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default()
+        self.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
     pub fn shutdown(&mut self) {
@@ -414,11 +411,9 @@ pub fn focus_stagepulse_window() {
     let _ = event_queue.roundtrip(&mut state);
 
     for tl in state.toplevels.values() {
-        let is_stagepulse = tl.app_id.eq_ignore_ascii_case("stagepulse")
-            || tl.title.starts_with("StagePulse");
-        if is_stagepulse
-            && let Some(handle) = &tl.handle
-        {
+        let is_stagepulse =
+            tl.app_id.eq_ignore_ascii_case("stagepulse") || tl.title.starts_with("StagePulse");
+        if is_stagepulse && let Some(handle) = &tl.handle {
             handle.activate(&seat);
         }
     }
@@ -518,14 +513,7 @@ impl CompositorHandler for WaylandAppState {
     ) {
     }
 
-    fn frame(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_surface::WlSurface,
-        _: u32,
-    ) {
-    }
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
 
     fn surface_enter(
         &mut self,
@@ -562,7 +550,12 @@ impl OutputHandler for WaylandAppState {
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
         self.topology_dirty = true;
     }
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+    fn output_destroyed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
         let oid = output.id();
         if self.current_surface_output.as_ref() == Some(&oid) {
             self.current_surface_output = None;
@@ -709,7 +702,13 @@ fn parse_toplevel_state(raw: &[u8]) -> (bool, bool, bool) {
 
 /// Scores a Wayland toplevel window as a candidate Richard Burns Rally game or launcher window.
 /// Returns `None` for unrelated windows.
-fn score_rbr_toplevel(app_id: &str, title: &str, minimized: bool, activated: bool, fullscreen: bool) -> Option<i32> {
+fn score_rbr_toplevel(
+    app_id: &str,
+    title: &str,
+    minimized: bool,
+    activated: bool,
+    fullscreen: bool,
+) -> Option<i32> {
     let app = app_id.to_ascii_lowercase();
     let ttl = title.to_ascii_lowercase();
 
@@ -834,7 +833,10 @@ struct ZoolanderRbrInfo {
 fn query_zoolander_rbr_info() -> Option<ZoolanderRbrInfo> {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
     let wayland_display = std::env::var("WAYLAND_DISPLAY").ok()?;
-    let display_name = wayland_display.rsplit('/').next().unwrap_or(&wayland_display);
+    let display_name = wayland_display
+        .rsplit('/')
+        .next()
+        .unwrap_or(&wayland_display);
     let sock_path = PathBuf::from(runtime_dir).join(format!("zoolander-{display_name}.sock"));
     let mut stream = UnixStream::connect(&sock_path).ok()?;
     let timeout = Some(Duration::from_millis(120));
@@ -858,9 +860,15 @@ fn parse_zoolander_clients_rbr_info(reply: &str) -> Option<ZoolanderRbrInfo> {
         let class = c.get("class").and_then(|v| v.as_str()).unwrap_or("");
         let instance = c.get("instance").and_then(|v| v.as_str()).unwrap_or("");
         let title = c.get("title").and_then(|v| v.as_str()).unwrap_or("");
-        let minimized = c.get("minimized").and_then(|v| v.as_bool()).unwrap_or(false);
+        let minimized = c
+            .get("minimized")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let focused = c.get("focused").and_then(|v| v.as_bool()).unwrap_or(false);
-        let fullscreen = c.get("fullscreen").and_then(|v| v.as_bool()).unwrap_or(false);
+        let fullscreen = c
+            .get("fullscreen")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         if is_rbr_game_window(app_id, title)
             || is_rbr_game_window(class, "")
@@ -1098,7 +1106,8 @@ fn run_wayland_overlay(
         let cfg = cfg_rx.read().clone();
         // Refresh compositor IPC cache on topology changes or every 500 ms when HUD is active / Auto mode
         if (cfg.enabled || cfg.target_monitor.is_empty())
-            && (state.topology_dirty || now.saturating_duration_since(last_ipc_poll) >= Duration::from_millis(500))
+            && (state.topology_dirty
+                || now.saturating_duration_since(last_ipc_poll) >= Duration::from_millis(500))
         {
             cached_ipc_rbr = query_zoolander_rbr_info();
             last_ipc_poll = now;
@@ -1264,15 +1273,14 @@ fn run_wayland_overlay(
             let gpu_ref = match gpu.as_ref() {
                 Some(existing) => existing,
                 None => {
-                    let adapter = pollster_block_on(instance.request_adapter(
-                        &wgpu::RequestAdapterOptions {
+                    let adapter =
+                        pollster_block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                             power_preference: wgpu::PowerPreference::LowPower,
                             compatible_surface: Some(&surface),
                             force_fallback_adapter: false,
                             ..Default::default()
-                        },
-                    ))
-                    .map_err(|e| format!("wgpu adapter: {e}"))?;
+                        }))
+                        .map_err(|e| format!("wgpu adapter: {e}"))?;
 
                     let (device, queue) = pollster_block_on(
                         adapter.request_device(&wgpu::DeviceDescriptor::default()),
@@ -1419,17 +1427,17 @@ fn run_wayland_overlay(
             }
 
             if let wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) =
-                act.surface.get_current_texture()
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) = act.surface.get_current_texture()
             {
                 let view = frame
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
-                let mut encoder = gpu_ref
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("stagepulse-wl-hud"),
-                    });
+                let mut encoder =
+                    gpu_ref
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("stagepulse-wl-hud"),
+                        });
 
                 act.renderer.update_buffers(
                     &gpu_ref.device,

@@ -74,7 +74,12 @@ pub fn decode_spfb_packet(buf: &[u8]) -> Option<RbrMemSample> {
     let mut wheels = [RbrWheelMemSample::default(); 4];
     for i in 0..4 {
         let o = 24 + i * 4;
-        wheels[i].omega = sanitize_f32(f32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]));
+        wheels[i].omega = sanitize_f32(f32::from_le_bytes([
+            buf[o],
+            buf[o + 1],
+            buf[o + 2],
+            buf[o + 3],
+        ]));
         wheels[i].in_contact = u8::from(buf[40 + i] != 0);
         wheels[i].surface_type = if version >= 2 && buf.len() >= SPFB_PACKET_SIZE {
             buf[44 + i]
@@ -453,7 +458,10 @@ pub fn load_ffb_csv(path: impl AsRef<Path>) -> std::io::Result<Vec<(u32, RbrMemS
                 omega: p_f32(b),
                 in_contact: p_u8(b + 1),
                 surface_type: if cols.len() >= 41 {
-                    cols[37 + w].trim().parse::<u8>().unwrap_or(RBR_SURFACE_UNKNOWN)
+                    cols[37 + w]
+                        .trim()
+                        .parse::<u8>()
+                        .unwrap_or(RBR_SURFACE_UNKNOWN)
                 } else {
                     RBR_SURFACE_UNKNOWN
                 },
@@ -538,7 +546,9 @@ impl RbrMemReader {
             Ok(None) => {
                 // Process is readable, but car pointer is NULL (menus/loading screen).
                 if self.status != RbrMemStatus::Attached(pid) {
-                    info!("Attached read-only RBR FFB/wheel memory tap (pid={pid}, waiting for stage)");
+                    info!(
+                        "Attached read-only RBR FFB/wheel memory tap (pid={pid}, waiting for stage)"
+                    );
                     self.status = RbrMemStatus::Attached(pid);
                     self.eperm_logged = false;
                 }
@@ -811,9 +821,24 @@ fn read_rbr_sample_linux(pid: i32) -> Result<Option<RbrMemSample>, i32> {
                 if sample.wheels[i].in_contact == 0 {
                     continue;
                 }
-                let mat1 = u32::from_le_bytes([mat_raw[i][0], mat_raw[i][1], mat_raw[i][2], mat_raw[i][3]]);
-                let mat2 = u32::from_le_bytes([mat_raw[i][4], mat_raw[i][5], mat_raw[i][6], mat_raw[i][7]]);
-                let blend = f32::from_le_bytes([mat_raw[i][8], mat_raw[i][9], mat_raw[i][10], mat_raw[i][11]]);
+                let mat1 = u32::from_le_bytes([
+                    mat_raw[i][0],
+                    mat_raw[i][1],
+                    mat_raw[i][2],
+                    mat_raw[i][3],
+                ]);
+                let mat2 = u32::from_le_bytes([
+                    mat_raw[i][4],
+                    mat_raw[i][5],
+                    mat_raw[i][6],
+                    mat_raw[i][7],
+                ]);
+                let blend = f32::from_le_bytes([
+                    mat_raw[i][8],
+                    mat_raw[i][9],
+                    mat_raw[i][10],
+                    mat_raw[i][11],
+                ]);
                 let dom_id = if mat1 != 0 && mat2 != 0 {
                     if blend >= 0.5 { mat1 } else { mat2 }
                 } else if mat1 != 0 {

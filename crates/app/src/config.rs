@@ -72,8 +72,7 @@ impl AppConfig {
     }
 
     pub fn config_path() -> Option<PathBuf> {
-        ProjectDirs::from("io", "Detoii", "StagePulse")
-            .map(|d| d.config_dir().join("config.toml"))
+        ProjectDirs::from("io", "Detoii", "StagePulse").map(|d| d.config_dir().join("config.toml"))
     }
 
     pub fn load() -> Self {
@@ -90,7 +89,8 @@ impl AppConfig {
     }
 
     pub fn save(&self) -> Result<PathBuf, String> {
-        let path = Self::config_path().ok_or_else(|| "Unable to determine config dir".to_string())?;
+        let path =
+            Self::config_path().ok_or_else(|| "Unable to determine config dir".to_string())?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }

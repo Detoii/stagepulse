@@ -37,6 +37,10 @@ Recordings use your user data directory: `~/.local/share/stagepulse/recordings` 
 - [RBR/NGP FFB Internals & Lateral Dynamics Analysis](docs/rbr_ffb_and_lateral_dynamics.md)
 - [NOTICE](NOTICE) — Apache-2.0 protocol attribution for *DSX by Paliverse*
 
+## Development checks
+
+After Rust edits, run `cargo fmt --all`, then verify with `cargo fmt --all -- --check`. CI and release workflows enforce this check on Linux and Windows. Follow [AGENTS.md](AGENTS.md#verification--hil-commands) and the platform build guides for the remaining validation commands.
+
 ## License
 
 StagePulse is licensed under the [BSD 3-Clause License](LICENSE).

@@ -16,7 +16,11 @@ pub const DEFAULT_DSX_UDP_PORT: u16 = 6969;
 /// Returns the path to DSX's auto-written UDP port file (`%LOCALAPPDATA%\DSX\DSX_UDP_PortNumber.txt`).
 pub fn dsx_udp_port_file_path() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
-    Some(PathBuf::from(base).join("DSX").join("DSX_UDP_PortNumber.txt"))
+    Some(
+        PathBuf::from(base)
+            .join("DSX")
+            .join("DSX_UDP_PortNumber.txt"),
+    )
 }
 
 /// Parses a DSX UDP port file's text contents (tolerates whitespace and optional UTF-8 BOM).
@@ -210,7 +214,10 @@ mod tests {
 
     #[test]
     fn builds_ordered_candidate_port_list() {
-        assert_eq!(candidate_dsx_udp_ports_with_override(6969, None), vec![6969]);
+        assert_eq!(
+            candidate_dsx_udp_ports_with_override(6969, None),
+            vec![6969]
+        );
         assert_eq!(
             candidate_dsx_udp_ports_with_override(6969, Some(6970)),
             vec![6970, 6969]

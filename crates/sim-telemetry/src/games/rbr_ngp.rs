@@ -362,7 +362,8 @@ impl NgpTelemetryState {
         let surge_mps = sanitize(raw.car.velocities.surge);
         let sway_mps = sanitize(raw.car.velocities.sway);
         let heave_mps = sanitize(raw.car.velocities.heave);
-        let ground_speed_mps = (surge_mps * surge_mps + sway_mps * sway_mps + heave_mps * heave_mps).sqrt();
+        let ground_speed_mps =
+            (surge_mps * surge_mps + sway_mps * sway_mps + heave_mps * heave_mps).sqrt();
         let ground_speed_kmh = (ground_speed_mps * 3.6).min(360.0);
 
         // Adaptive per-car RPM normalization
@@ -697,7 +698,8 @@ impl NgpTelemetryState {
                     && steer_rate < 2.2
                     && ayaw_aligned < 75.0
                 {
-                    let ratio = (self.ffb_torque_ema / steering.abs()) / self.ffb_stiff_ref.max(60.0);
+                    let ratio =
+                        (self.ffb_torque_ema / steering.abs()) / self.ffb_stiff_ref.max(60.0);
                     ((0.66 - ratio) / 0.40).clamp(0.0, 1.0)
                 } else {
                     0.0
@@ -799,7 +801,11 @@ impl NgpTelemetryState {
             w.prev_pv = pist_v;
             if !paused && !airborne && ground_speed_kmh > 20.0 {
                 // Smooth over ~0.35 s so left/right shoulder drops react crisply without flickering
-                let j_alpha = if dt > 0.0 { 1.0 - (-dt / 0.35).exp() } else { 0.004 };
+                let j_alpha = if dt > 0.0 {
+                    1.0 - (-dt / 0.35).exp()
+                } else {
+                    0.004
+                };
                 w.pv_jerk_ema += j_alpha * (jerk.min(0.12) - w.pv_jerk_ema);
             }
             surface_roughness[i] = ((w.pv_jerk_ema - 0.002) / 0.022).clamp(0.0, 1.0);
@@ -1336,7 +1342,10 @@ mod tests {
 
         let snap = st.update(&to_bytes(&raw)).unwrap();
         assert!(snap.wheel_airborne[0], "FL droop should be airborne");
-        assert!(!snap.wheel_airborne[2], "LB compressed hit must be grounded");
+        assert!(
+            !snap.wheel_airborne[2],
+            "LB compressed hit must be grounded"
+        );
         assert!(
             snap.susp_deflection_norm[2] > 0.85,
             "LB compression expected >0.85, got {}",
@@ -1577,8 +1586,12 @@ mod tests {
                     assert!(s.ground_speed_kmh.is_finite());
                     assert!(s.slip_pct.iter().all(|v| v.is_finite()));
                     assert!(s.impact_intensity.iter().all(|v| v.is_finite()));
-                    assert!(s.front_understeer.is_finite() && (0.0..=1.0).contains(&s.front_understeer));
-                    assert!(s.rear_oversteer.is_finite() && (0.0..=1.0).contains(&s.rear_oversteer));
+                    assert!(
+                        s.front_understeer.is_finite() && (0.0..=1.0).contains(&s.front_understeer)
+                    );
+                    assert!(
+                        s.rear_oversteer.is_finite() && (0.0..=1.0).contains(&s.rear_oversteer)
+                    );
                     assert!(s.lateral_g.is_finite());
                     if s.ground_speed_kmh > 35.0 && !s.is_all_airborne() {
                         let idx = match s.dominant_surface() {
@@ -1779,10 +1792,26 @@ mod tests {
                 ffb_sens: 165.0,
                 ffb_norm: 0.0,
                 wheels: [
-                    RbrWheelMemSample { omega, in_contact: 1, ..Default::default() },
-                    RbrWheelMemSample { omega: -omega, in_contact: 1, ..Default::default() },
-                    RbrWheelMemSample { omega, in_contact: 1, ..Default::default() },
-                    RbrWheelMemSample { omega: -omega, in_contact: 1, ..Default::default() },
+                    RbrWheelMemSample {
+                        omega,
+                        in_contact: 1,
+                        ..Default::default()
+                    },
+                    RbrWheelMemSample {
+                        omega: -omega,
+                        in_contact: 1,
+                        ..Default::default()
+                    },
+                    RbrWheelMemSample {
+                        omega,
+                        in_contact: 1,
+                        ..Default::default()
+                    },
+                    RbrWheelMemSample {
+                        omega: -omega,
+                        in_contact: 1,
+                        ..Default::default()
+                    },
                 ],
             };
             let bytes = to_bytes(&raw);
@@ -1812,10 +1841,26 @@ mod tests {
                 ffb_sens: 165.0,
                 ffb_norm: 0.0,
                 wheels: [
-                    RbrWheelMemSample { omega: omega_fl, in_contact: 1, ..Default::default() },
-                    RbrWheelMemSample { omega: -omega_ok, in_contact: 1, ..Default::default() },
-                    RbrWheelMemSample { omega: omega_ok, in_contact: 1, ..Default::default() },
-                    RbrWheelMemSample { omega: -omega_ok, in_contact: 1, ..Default::default() },
+                    RbrWheelMemSample {
+                        omega: omega_fl,
+                        in_contact: 1,
+                        ..Default::default()
+                    },
+                    RbrWheelMemSample {
+                        omega: -omega_ok,
+                        in_contact: 1,
+                        ..Default::default()
+                    },
+                    RbrWheelMemSample {
+                        omega: omega_ok,
+                        in_contact: 1,
+                        ..Default::default()
+                    },
+                    RbrWheelMemSample {
+                        omega: -omega_ok,
+                        in_contact: 1,
+                        ..Default::default()
+                    },
                 ],
             };
             let bytes = to_bytes(&raw);
@@ -1864,10 +1909,26 @@ mod tests {
             ffb_sens: 165.0,
             ffb_norm: 0.0,
             wheels: [
-                RbrWheelMemSample { omega, in_contact: 1, ..Default::default() },
-                RbrWheelMemSample { omega: -omega, in_contact: 1, ..Default::default() },
-                RbrWheelMemSample { omega, in_contact: 1, ..Default::default() },
-                RbrWheelMemSample { omega: -omega, in_contact: 1, ..Default::default() },
+                RbrWheelMemSample {
+                    omega,
+                    in_contact: 1,
+                    ..Default::default()
+                },
+                RbrWheelMemSample {
+                    omega: -omega,
+                    in_contact: 1,
+                    ..Default::default()
+                },
+                RbrWheelMemSample {
+                    omega,
+                    in_contact: 1,
+                    ..Default::default()
+                },
+                RbrWheelMemSample {
+                    omega: -omega,
+                    in_contact: 1,
+                    ..Default::default()
+                },
             ],
         };
 
@@ -1936,12 +1997,8 @@ mod tests {
             let mut fused_us_frames = 0usize;
             let mut moving_frames = 0usize;
             for f in &frames {
-                let steps = u32::from_le_bytes([
-                    f.payload[0],
-                    f.payload[1],
-                    f.payload[2],
-                    f.payload[3],
-                ]);
+                let steps =
+                    u32::from_le_bytes([f.payload[0], f.payload[1], f.payload[2], f.payload[3]]);
                 while fi + 1 < ffb_rows.len() && ffb_rows[fi + 1].0 <= steps {
                     fi += 1;
                 }
@@ -2008,10 +2065,30 @@ mod tests {
             ffb_sens: 165.0,
             ffb_norm: 0.0,
             wheels: [
-                RbrWheelMemSample { omega, in_contact: 1, surface_type: 2, ..Default::default() }, // FL Tarmac
-                RbrWheelMemSample { omega: -omega, in_contact: 1, surface_type: 5, ..Default::default() }, // FR Grass
-                RbrWheelMemSample { omega, in_contact: 1, surface_type: 3, ..Default::default() }, // RL Snow/Ice
-                RbrWheelMemSample { omega: -omega, in_contact: 1, surface_type: 1, ..Default::default() }, // RR Gravel
+                RbrWheelMemSample {
+                    omega,
+                    in_contact: 1,
+                    surface_type: 2,
+                    ..Default::default()
+                }, // FL Tarmac
+                RbrWheelMemSample {
+                    omega: -omega,
+                    in_contact: 1,
+                    surface_type: 5,
+                    ..Default::default()
+                }, // FR Grass
+                RbrWheelMemSample {
+                    omega,
+                    in_contact: 1,
+                    surface_type: 3,
+                    ..Default::default()
+                }, // RL Snow/Ice
+                RbrWheelMemSample {
+                    omega: -omega,
+                    in_contact: 1,
+                    surface_type: 1,
+                    ..Default::default()
+                }, // RR Gravel
             ],
         };
 
@@ -2041,7 +2118,11 @@ mod tests {
             s2.impact_intensity[0],
             s2.impact_intensity[1]
         );
-        assert_eq!(s2.surface[1], SurfaceType::Tarmac, "0xFF should fall back to heuristic");
+        assert_eq!(
+            s2.surface[1],
+            SurfaceType::Tarmac,
+            "0xFF should fall back to heuristic"
+        );
 
         // Tick 3: rapid stick flick (steer jumps +0.55 in 1 tick -> steer_rate >> 2.2) must NOT
         // trigger a false lateral FFB kick on FR!

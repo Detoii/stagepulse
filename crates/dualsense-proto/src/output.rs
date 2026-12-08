@@ -193,10 +193,19 @@ mod tests {
         };
         let r = build_usb_report(&state);
         assert_eq!(r[0], 0x02);
-        assert_eq!(r[1], 0xFC, "valid_flag0 must clear bits 0..1 for USB audio haptics");
+        assert_eq!(
+            r[1], 0xFC,
+            "valid_flag0 must clear bits 0..1 for USB audio haptics"
+        );
         assert_eq!(r[2], 0x57);
-        assert_eq!(r[3], 0, "legacy right motor suppressed in audio haptics mode");
-        assert_eq!(r[4], 0, "legacy left motor suppressed in audio haptics mode");
+        assert_eq!(
+            r[3], 0,
+            "legacy right motor suppressed in audio haptics mode"
+        );
+        assert_eq!(
+            r[4], 0,
+            "legacy left motor suppressed in audio haptics mode"
+        );
         assert_eq!(r[5], 124);
         assert_eq!(r[6], 100);
         assert_eq!(r[7], 80);

@@ -507,22 +507,46 @@ impl SyntheticBenchSource {
             QuickPulseTarget::CrashLeft => {
                 let fresh = self.pulse_remaining_s > 0.72;
                 snap.ground_speed_kmh = 0.0;
-                snap.susp_deflection_norm = if fresh { [0.98, 0.35, 0.95, 0.35] } else { [0.5; 4] };
-                snap.impact_intensity = if fresh { [1.0, 0.30, 1.0, 0.30] } else { [0.0; 4] };
+                snap.susp_deflection_norm = if fresh {
+                    [0.98, 0.35, 0.95, 0.35]
+                } else {
+                    [0.5; 4]
+                };
+                snap.impact_intensity = if fresh {
+                    [1.0, 0.30, 1.0, 0.30]
+                } else {
+                    [0.0; 4]
+                };
                 snap.chassis_crash = if fresh { [1.0, 0.30] } else { [0.0; 2] };
             }
             QuickPulseTarget::CrashRight => {
                 let fresh = self.pulse_remaining_s > 0.72;
                 snap.ground_speed_kmh = 0.0;
-                snap.susp_deflection_norm = if fresh { [0.35, 0.98, 0.35, 0.95] } else { [0.5; 4] };
-                snap.impact_intensity = if fresh { [0.30, 1.0, 0.30, 1.0] } else { [0.0; 4] };
+                snap.susp_deflection_norm = if fresh {
+                    [0.35, 0.98, 0.35, 0.95]
+                } else {
+                    [0.5; 4]
+                };
+                snap.impact_intensity = if fresh {
+                    [0.30, 1.0, 0.30, 1.0]
+                } else {
+                    [0.0; 4]
+                };
                 snap.chassis_crash = if fresh { [0.30, 1.0] } else { [0.0; 2] };
             }
             QuickPulseTarget::CrashHeadOn => {
                 let fresh = self.pulse_remaining_s > 0.72;
                 snap.ground_speed_kmh = 0.0;
-                snap.susp_deflection_norm = if fresh { [1.0, 1.0, 0.75, 0.75] } else { [0.5; 4] };
-                snap.impact_intensity = if fresh { [1.0, 1.0, 0.75, 0.75] } else { [0.0; 4] };
+                snap.susp_deflection_norm = if fresh {
+                    [1.0, 1.0, 0.75, 0.75]
+                } else {
+                    [0.5; 4]
+                };
+                snap.impact_intensity = if fresh {
+                    [1.0, 1.0, 0.75, 0.75]
+                } else {
+                    [0.0; 4]
+                };
                 snap.chassis_crash = if fresh { [1.0, 1.0] } else { [0.0; 2] };
             }
             QuickPulseTarget::JumpLanding => {

@@ -27,8 +27,12 @@ Cross-platform (Linux & Windows) Rust + `egui` procedural 4-ch DualSense / DualS
 - **Impact peak latching (`AudioMetersAtomic::latch_impacts` / `take_latched_impacts`):** Always latch 720 Hz impact peaks between the engine thread and the audio callback so 1–2 tick rut/curb spikes are never overwritten before synthesis.
 
 ## Verification & HIL Commands
+
+Run `cargo fmt --all` after Rust edits. Before finishing, run the formatting check and validation commands below.
+
 ```bash
-# Strict compile + unit tests (auto-validates surface classifier against local recordings/*.simrec)
+# Formatting, strict compile + unit tests (auto-validates surface classifier against local recordings/*.simrec)
+cargo fmt --all -- --check
 RUSTFLAGS="-D warnings" cargo check --workspace --all-targets
 cargo test --release --workspace
 cargo build --release --bin stagepulse

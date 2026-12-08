@@ -235,10 +235,7 @@ impl DualSenseHapticSynth {
             return meters;
         }
 
-        let engine_active = cfg.enabled
-            && !telem.paused
-            && telem.active
-            && cfg.master_gain > 0.001;
+        let engine_active = cfg.enabled && !telem.paused && telem.active && cfg.master_gain > 0.001;
         // Slip is active while moving OR during 0-3 km/h clutch-dump launches / ditch wheelspin
         let slip_active = engine_active && (telem.ground_speed_kmh > 3.0 || telem.throttle > 0.15);
         // Road surface texture only plays while actually rolling over the ground
@@ -721,7 +718,10 @@ mod tests {
         let mut buf = vec![0.0f32; 4 * 1024];
         let meters = synth.process(&mut buf, &snap, &cfg);
         assert!(meters.left_peak > 0.2);
-        assert!(meters.right_peak < 1e-5, "right grip should be silent on FL-only slip");
+        assert!(
+            meters.right_peak < 1e-5,
+            "right grip should be silent on FL-only slip"
+        );
     }
 
     #[test]
@@ -737,8 +737,16 @@ mod tests {
             synth.process(&mut buf, &snap, &cfg);
         }
         let meters = synth.process(&mut buf, &snap, &cfg);
-        assert!(meters.left_peak < 0.01, "airborne left peak={}", meters.left_peak);
-        assert!(meters.right_peak < 0.01, "airborne right peak={}", meters.right_peak);
+        assert!(
+            meters.left_peak < 0.01,
+            "airborne left peak={}",
+            meters.left_peak
+        );
+        assert!(
+            meters.right_peak < 0.01,
+            "airborne right peak={}",
+            meters.right_peak
+        );
     }
 
     #[test]
@@ -880,14 +888,8 @@ mod tests {
         // Check every rolling 16 ms window (3 quanta >= 1 full 50 Hz half-cycle) across first 100 ms
         let min_16ms_peak = (0..=16)
             .map(|i| {
-                let lp = q_peaks[i..i + 3]
-                    .iter()
-                    .map(|p| p.0)
-                    .fold(0.0f32, f32::max);
-                let rp = q_peaks[i..i + 3]
-                    .iter()
-                    .map(|p| p.1)
-                    .fold(0.0f32, f32::max);
+                let lp = q_peaks[i..i + 3].iter().map(|p| p.0).fold(0.0f32, f32::max);
+                let rp = q_peaks[i..i + 3].iter().map(|p| p.1).fold(0.0f32, f32::max);
                 lp.min(rp)
             })
             .fold(1.0f32, f32::min);
@@ -955,8 +957,14 @@ mod tests {
             }
         }
         assert!(!crash_window_peaks.is_empty());
-        let max_l = crash_window_peaks.iter().map(|x| x.1).fold(0.0f32, f32::max);
-        let max_r = crash_window_peaks.iter().map(|x| x.2).fold(0.0f32, f32::max);
+        let max_l = crash_window_peaks
+            .iter()
+            .map(|x| x.1)
+            .fold(0.0f32, f32::max);
+        let max_r = crash_window_peaks
+            .iter()
+            .map(|x| x.2)
+            .fold(0.0f32, f32::max);
         let first_100: Vec<_> = crash_window_peaks
             .iter()
             .filter(|x| x.0 >= 38_938.0 && x.0 <= 39_040.0)

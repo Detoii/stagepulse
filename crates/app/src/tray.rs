@@ -150,7 +150,9 @@ impl TrayController {
         }
 
         if let Some(active) = &self.active {
-            active.show_hide_item.set_text(show_hide_label(window_visible));
+            active
+                .show_hide_item
+                .set_text(show_hide_label(window_visible));
             active.hud_item.set_checked(hud_enabled);
         }
     }
@@ -353,7 +355,10 @@ mod tests {
         let center_idx = (16 * 32 + 16) * 4;
         assert!(rgba[center_idx + 3] > 200);
         // At least some bright orange pulse pixels exist
-        assert!(rgba.chunks_exact(4).any(|px| px[0] > 230 && px[1] > 100 && px[3] > 200));
+        assert!(
+            rgba.chunks_exact(4)
+                .any(|px| px[0] > 230 && px[1] > 100 && px[3] > 200)
+        );
     }
 
     #[test]

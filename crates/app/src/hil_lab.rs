@@ -229,7 +229,9 @@ pub fn run_characterization_suite(out_dir: &str, backend_override: Option<Backen
         )
         .unwrap();
 
-        println!("[Exp 2/4] End-to-End Latency & Rise/Ring-Down (10x 65Hz step + 10x 120Hz 16ms click)...");
+        println!(
+            "[Exp 2/4] End-to-End Latency & Rise/Ring-Down (10x 65Hz step + 10x 120Hz 16ms click)..."
+        );
         rig.silence(200);
 
         for (kind, hz, on_ms, off_ms) in [
@@ -244,7 +246,13 @@ pub fn run_characterization_suite(out_dir: &str, backend_override: Option<Backen
                     let _ = writeln!(
                         bw,
                         "{kind},{trial},0,{t_us},{},{},{},{:.2},{},{:.4},{:.4}",
-                        fb.accel[0], fb.accel[1], fb.accel[2], fb.accel_magnitude(), fb.gyro[2], lv, rv
+                        fb.accel[0],
+                        fb.accel[1],
+                        fb.accel[2],
+                        fb.accel_magnitude(),
+                        fb.gyro[2],
+                        lv,
+                        rv
                     );
                 });
                 // Command ON at t ~ 30_000 us
@@ -253,7 +261,13 @@ pub fn run_characterization_suite(out_dir: &str, backend_override: Option<Backen
                     let _ = writeln!(
                         bw,
                         "{kind},{trial},1,{t_us},{},{},{},{:.2},{},{:.4},{:.4}",
-                        fb.accel[0], fb.accel[1], fb.accel[2], fb.accel_magnitude(), fb.gyro[2], lv, rv
+                        fb.accel[0],
+                        fb.accel[1],
+                        fb.accel[2],
+                        fb.accel_magnitude(),
+                        fb.gyro[2],
+                        lv,
+                        rv
                     );
                 });
                 // Command OFF -> observe mechanical ring-down
@@ -262,7 +276,13 @@ pub fn run_characterization_suite(out_dir: &str, backend_override: Option<Backen
                     let _ = writeln!(
                         bw,
                         "{kind},{trial},0,{t_us},{},{},{},{:.2},{},{:.4},{:.4}",
-                        fb.accel[0], fb.accel[1], fb.accel[2], fb.accel_magnitude(), fb.gyro[2], lv, rv
+                        fb.accel[0],
+                        fb.accel[1],
+                        fb.accel[2],
+                        fb.accel_magnitude(),
+                        fb.gyro[2],
+                        lv,
+                        rv
                     );
                 });
             }
@@ -279,7 +299,9 @@ pub fn run_characterization_suite(out_dir: &str, backend_override: Option<Backen
         let mut bw = BufWriter::new(File::create(&path).expect("linearity.csv"));
         writeln!(bw, "hz,amp,t_us,accel_mag,gyro_z").unwrap();
 
-        let amps = [0.00f32, 0.03, 0.06, 0.10, 0.15, 0.22, 0.30, 0.42, 0.55, 0.70, 0.82, 0.94];
+        let amps = [
+            0.00f32, 0.03, 0.06, 0.10, 0.15, 0.22, 0.30, 0.42, 0.55, 0.70, 0.82, 0.94,
+        ];
         println!("[Exp 3/4] Amplitude Linearity & Stiction Deadzone (65 Hz & 120 Hz)...");
         rig.silence(200);
 
@@ -341,32 +363,52 @@ pub fn run_characterization_suite(out_dir: &str, backend_override: Option<Backen
             let ep = Instant::now();
             rig.dsp_telem_tx.write(base);
             rig.capture_window(120, ep, |t_us, fb, lv, rv| {
-                let _ = writeln!(bw, "{label},{t_us},0.00,{:.2},{lv:.4},{rv:.4}", fb.accel_magnitude());
+                let _ = writeln!(
+                    bw,
+                    "{label},{t_us},0.00,{:.2},{lv:.4},{rv:.4}",
+                    fb.accel_magnitude()
+                );
             });
             // Tap 1 (imp=0.80 on FL)
             base.impact_intensity = [0.80, 0.0, 0.0, 0.0];
             rig.meters.latch_impacts(base.impact_intensity);
             rig.dsp_telem_tx.write(base);
             rig.capture_window(12, ep, |t_us, fb, lv, rv| {
-                let _ = writeln!(bw, "{label},{t_us},0.80,{:.2},{lv:.4},{rv:.4}", fb.accel_magnitude());
+                let _ = writeln!(
+                    bw,
+                    "{label},{t_us},0.80,{:.2},{lv:.4},{rv:.4}",
+                    fb.accel_magnitude()
+                );
             });
             // Gap
             base.impact_intensity = [0.0; 4];
             rig.dsp_telem_tx.write(base);
             rig.capture_window(gap_ms.saturating_sub(12).max(8), ep, |t_us, fb, lv, rv| {
-                let _ = writeln!(bw, "{label},{t_us},0.00,{:.2},{lv:.4},{rv:.4}", fb.accel_magnitude());
+                let _ = writeln!(
+                    bw,
+                    "{label},{t_us},0.00,{:.2},{lv:.4},{rv:.4}",
+                    fb.accel_magnitude()
+                );
             });
             // Tap 2 (imp=0.80 on FL)
             base.impact_intensity = [0.80, 0.0, 0.0, 0.0];
             rig.meters.latch_impacts(base.impact_intensity);
             rig.dsp_telem_tx.write(base);
             rig.capture_window(12, ep, |t_us, fb, lv, rv| {
-                let _ = writeln!(bw, "{label},{t_us},0.80,{:.2},{lv:.4},{rv:.4}", fb.accel_magnitude());
+                let _ = writeln!(
+                    bw,
+                    "{label},{t_us},0.80,{:.2},{lv:.4},{rv:.4}",
+                    fb.accel_magnitude()
+                );
             });
             base.impact_intensity = [0.0; 4];
             rig.dsp_telem_tx.write(base);
             rig.capture_window(220, ep, |t_us, fb, lv, rv| {
-                let _ = writeln!(bw, "{label},{t_us},0.00,{:.2},{lv:.4},{rv:.4}", fb.accel_magnitude());
+                let _ = writeln!(
+                    bw,
+                    "{label},{t_us},0.00,{:.2},{lv:.4},{rv:.4}",
+                    fb.accel_magnitude()
+                );
             });
         }
 
@@ -389,31 +431,51 @@ pub fn run_characterization_suite(out_dir: &str, backend_override: Option<Backen
             let ep = Instant::now();
             rig.dsp_telem_tx.write(base);
             rig.capture_window(220, ep, |t_us, fb, lv, rv| {
-                let _ = writeln!(bw, "{label},{t_us},0.00,{:.2},{lv:.4},{rv:.4}", fb.accel_magnitude());
+                let _ = writeln!(
+                    bw,
+                    "{label},{t_us},0.00,{:.2},{lv:.4},{rv:.4}",
+                    fb.accel_magnitude()
+                );
             });
             // Fire medium rut (0.65)
             base.impact_intensity = [0.65, 0.0, 0.65, 0.0];
             rig.meters.latch_impacts(base.impact_intensity);
             rig.dsp_telem_tx.write(base);
             rig.capture_window(16, ep, |t_us, fb, lv, rv| {
-                let _ = writeln!(bw, "{label},{t_us},0.65,{:.2},{lv:.4},{rv:.4}", fb.accel_magnitude());
+                let _ = writeln!(
+                    bw,
+                    "{label},{t_us},0.65,{:.2},{lv:.4},{rv:.4}",
+                    fb.accel_magnitude()
+                );
             });
             base.impact_intensity = [0.0; 4];
             rig.dsp_telem_tx.write(base);
             rig.capture_window(220, ep, |t_us, fb, lv, rv| {
-                let _ = writeln!(bw, "{label},{t_us},0.00,{:.2},{lv:.4},{rv:.4}", fb.accel_magnitude());
+                let _ = writeln!(
+                    bw,
+                    "{label},{t_us},0.00,{:.2},{lv:.4},{rv:.4}",
+                    fb.accel_magnitude()
+                );
             });
             // Fire hard slam (1.00)
             base.impact_intensity = [1.0, 1.0, 0.85, 0.85];
             rig.meters.latch_impacts(base.impact_intensity);
             rig.dsp_telem_tx.write(base);
             rig.capture_window(16, ep, |t_us, fb, lv, rv| {
-                let _ = writeln!(bw, "{label},{t_us},1.00,{:.2},{lv:.4},{rv:.4}", fb.accel_magnitude());
+                let _ = writeln!(
+                    bw,
+                    "{label},{t_us},1.00,{:.2},{lv:.4},{rv:.4}",
+                    fb.accel_magnitude()
+                );
             });
             base.impact_intensity = [0.0; 4];
             rig.dsp_telem_tx.write(base);
             rig.capture_window(250, ep, |t_us, fb, lv, rv| {
-                let _ = writeln!(bw, "{label},{t_us},0.00,{:.2},{lv:.4},{rv:.4}", fb.accel_magnitude());
+                let _ = writeln!(
+                    bw,
+                    "{label},{t_us},0.00,{:.2},{lv:.4},{rv:.4}",
+                    fb.accel_magnitude()
+                );
             });
         }
 
@@ -660,12 +722,17 @@ pub fn run_fifo_bounce_stability_test(trials: usize, pre_suspend_sleep_ms: u64, 
                 first10.join(" ")
             );
         }
-        (t_aud, asound_delay_ms, st.avail_frames, t_mech, peak_delta, resid)
+        (
+            t_aud,
+            asound_delay_ms,
+            st.avail_frames,
+            t_mech,
+            peak_delta,
+            resid,
+        )
     };
 
-    println!(
-        "\n--- Part 1: {trials}x Production Start (bounce={pre_suspend_sleep_ms}ms) ---"
-    );
+    println!("\n--- Part 1: {trials}x Production Start (bounce={pre_suspend_sleep_ms}ms) ---");
 
     let mut hit_safe_low = 0usize;
     let mut last_running: Option<(
@@ -833,9 +900,7 @@ pub fn run_fifo_reopen_probe(opens: usize, out_csv: &str) {
     cfg.controller.triggers.enabled = false;
 
     let alsa_card = find_dualsense_alsa_card();
-    println!(
-        "HIL FIFO Reopen Probe: opens={opens}, out={out_csv}, alsa_card={alsa_card:?}"
-    );
+    println!("HIL FIFO Reopen Probe: opens={opens}, out={out_csv}, alsa_card={alsa_card:?}");
 
     // Connect controller HID once and keep triggers OFF + USB keepalive running.
     let mut controller = ControllerRuntime::default();
@@ -868,7 +933,16 @@ pub fn run_fifo_reopen_probe(opens: usize, out_csv: &str) {
 
     println!(
         "{:>4} {:>5} | {:>7} {:>8} {:>6} | {:>9} {:>9} {:>7} | {:>8} | {:>7}",
-        "open", "probe", "t_aud", "asound", "avail", "t_m(150)", "t_m(10%)", "pk_lsb", "resid", "susp_ms"
+        "open",
+        "probe",
+        "t_aud",
+        "asound",
+        "avail",
+        "t_m(150)",
+        "t_m(10%)",
+        "pk_lsb",
+        "resid",
+        "susp_ms"
     );
 
     let mut open_means: Vec<(usize, f64, f64, f64)> = Vec::new();
@@ -1090,7 +1164,10 @@ pub fn run_fifo_reopen_probe(opens: usize, out_csv: &str) {
         if !probe_resids.is_empty() {
             let mean_r = probe_resids.iter().sum::<f64>() / probe_resids.len() as f64;
             let mean_m = probe_tmechs.iter().sum::<f64>() / probe_tmechs.len() as f64;
-            let spread_r = probe_resids.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            let spread_r = probe_resids
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max)
                 - probe_resids.iter().copied().fold(f64::INFINITY, f64::min);
             open_means.push((open_idx, mean_m, mean_r, spread_r));
         }
@@ -1106,13 +1183,19 @@ pub fn run_fifo_reopen_probe(opens: usize, out_csv: &str) {
 
     // Summary histogram
     let low: Vec<_> = open_means.iter().filter(|(_, _, r, _)| *r < 32.0).collect();
-    let high: Vec<_> = open_means.iter().filter(|(_, _, r, _)| *r >= 32.0).collect();
+    let high: Vec<_> = open_means
+        .iter()
+        .filter(|(_, _, r, _)| *r >= 32.0)
+        .collect();
     let max_within_spread = open_means
         .iter()
         .map(|(_, _, _, s)| *s)
         .fold(0.0f64, f64::max);
 
-    println!("\n=== FIFO Reopen Summary ({} valid opens) ===", open_means.len());
+    println!(
+        "\n=== FIFO Reopen Summary ({} valid opens) ===",
+        open_means.len()
+    );
     if !low.is_empty() {
         let m_mech = low.iter().map(|x| x.1).sum::<f64>() / low.len() as f64;
         let m_res = low.iter().map(|x| x.2).sum::<f64>() / low.len() as f64;
@@ -1259,7 +1342,13 @@ pub fn run_dsx_verification_suite(out_csv: &str) {
 
     let trigger_cases: &[(&str, TriggerEffect)] = &[
         ("Off", TriggerEffect::Off),
-        ("Feedback", TriggerEffect::Feedback { start: 2, strength: 3 }),
+        (
+            "Feedback",
+            TriggerEffect::Feedback {
+                start: 2,
+                strength: 3,
+            },
+        ),
         (
             "SlopeFeedback",
             TriggerEffect::SlopeFeedback {
@@ -1445,8 +1534,13 @@ pub fn run_dsx_verification_suite(out_csv: &str) {
     // 5. Legacy DSX UDP (:6969) smoke probe
     let udp_status = match DsxLegacyUdpClient::new("127.0.0.1", 6969) {
         Ok(mut udp) => match udp.get_status() {
-            Ok(Some(r)) => format!("responded (status='{}', connected={})", r.status, r.is_controller_connected),
-            Ok(None) => "no UDP reply within 60 ms (DSX v3 uses DSX.Mod.v1 socket, not :6969)".to_string(),
+            Ok(Some(r)) => format!(
+                "responded (status='{}', connected={})",
+                r.status, r.is_controller_connected
+            ),
+            Ok(None) => {
+                "no UDP reply within 60 ms (DSX v3 uses DSX.Mod.v1 socket, not :6969)".to_string()
+            }
             Err(e) => format!("send/recv error: {e}"),
         },
         Err(e) => format!("bind error: {e}"),

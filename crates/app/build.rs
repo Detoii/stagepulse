@@ -102,7 +102,9 @@ fn build_win32_res(ico: &[u8], version: &str) -> Result<Vec<u8>, &'static str> {
         let bytes_in_res = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
         let image_offset =
             u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
-        let image_end = image_offset.checked_add(bytes_in_res).ok_or("ico overflow")?;
+        let image_end = image_offset
+            .checked_add(bytes_in_res)
+            .ok_or("ico overflow")?;
         if image_end > ico.len() {
             return Err("ico image payload out of bounds");
         }

@@ -129,7 +129,10 @@ mod tests {
 
     #[test]
     fn colorref_packs_rgb_in_win32_bgr_order() {
-        assert_eq!(to_colorref(Color32::from_rgb(0x12, 0x34, 0x56)), 0x0056_3412);
+        assert_eq!(
+            to_colorref(Color32::from_rgb(0x12, 0x34, 0x56)),
+            0x0056_3412
+        );
         assert_eq!(to_colorref(Color32::from_rgb(35, 45, 64)), 0x0040_2D23);
         assert_eq!(to_colorref(Color32::from_rgb(56, 72, 100)), 0x0064_4838);
     }

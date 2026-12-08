@@ -1,7 +1,9 @@
 //! 4-tab StagePulse main control panel (pure `egui` + `egui_plot`).
 
 use crate::chrome::{WindowChrome, draw_unified_csd_row};
-use crate::hud::{HudAnchor, HudConfig, HudLayout, HudSnapshot, MonitorOption, draw_hud_in_ui, hud_logical_size};
+use crate::hud::{
+    HudAnchor, HudConfig, HudLayout, HudSnapshot, MonitorOption, draw_hud_in_ui, hud_logical_size,
+};
 use crate::theme::{METRICS, PALETTE, mono, semibold};
 use crate::widgets::{ButtonVariant, CalloutKind, UiExt};
 use egui::{RichText, Ui};
@@ -288,8 +290,8 @@ pub fn draw_main_panel(
             });
     }
 
-    let central_frame = egui::Frame::central_panel(ui.style())
-        .inner_margin(egui::Margin::same(METRICS.pad_lg));
+    let central_frame =
+        egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::same(METRICS.pad_lg));
     egui::CentralPanel::default()
         .frame(central_frame)
         .show(ui, |ui| {
@@ -401,7 +403,10 @@ fn draw_live_telemetry_tab(
         });
         ui.add_space(METRICS.gap_xs);
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("Surface ({}):", view.hud_snap.telem.hud_surface_badge()));
+            ui.label(format!(
+                "Surface ({}):",
+                view.hud_snap.telem.hud_surface_badge()
+            ));
             if ui.button("Auto").clicked() {
                 actions.push(AppAction::SetStageSurface(None));
             }
@@ -462,10 +467,10 @@ fn draw_live_telemetry_tab(
                     let mut pos = view.replay_state.position_s;
                     let dur = view.replay_state.duration_s;
                     if ui
-                        .add(
-                            egui::Slider::new(&mut pos, 0.0..=dur)
-                                .text(format!("/ {:.1}s ({} pkts)", dur, view.replay_state.frame_count)),
-                        )
+                        .add(egui::Slider::new(&mut pos, 0.0..=dur).text(format!(
+                            "/ {:.1}s ({} pkts)",
+                            dur, view.replay_state.frame_count
+                        )))
                         .changed()
                     {
                         actions.push(AppAction::Replay(ReplayControl::Seek(pos)));
@@ -508,7 +513,12 @@ fn draw_live_telemetry_tab(
                 view.hud_snap.r2_intensity,
                 PALETTE.ok,
             );
-            meter_row(ui, "Left Grip VCM (ch2)", view.hud_snap.left_vcm, PALETTE.accent);
+            meter_row(
+                ui,
+                "Left Grip VCM (ch2)",
+                view.hud_snap.left_vcm,
+                PALETTE.accent,
+            );
             meter_row(
                 ui,
                 "Right Grip VCM (ch3)",
@@ -557,11 +567,7 @@ fn draw_live_trace_plot(
     view: &UiRuntimeView<'_>,
     plot_h: f32,
 ) -> egui_plot::PlotResponse<()> {
-    let data_x_max = view
-        .slip_history
-        .last()
-        .map(|p| p[0])
-        .unwrap_or(0.0);
+    let data_x_max = view.slip_history.last().map(|p| p[0]).unwrap_or(0.0);
     let head_x = view.chart_x_max.unwrap_or(data_x_max).max(data_x_max);
     let x_max = head_x.max(6.0);
     let x_min = (x_max - 6.0).max(0.0);
@@ -734,11 +740,7 @@ fn draw_tuning_tab(
             ui.toggle_switch(&mut ctrl_cfg.triggers.enabled, "Enable Adaptive Triggers");
             ui.space_group();
             for phil in TriggerPhilosophy::ALL {
-                ui.radio_value(
-                    &mut ctrl_cfg.triggers.philosophy,
-                    phil,
-                    phil.display_name(),
-                );
+                ui.radio_value(&mut ctrl_cfg.triggers.philosophy, phil, phil.display_name());
             }
             ui.muted_label(ctrl_cfg.triggers.philosophy.description());
             ui.wide_slider(
@@ -801,11 +803,7 @@ fn draw_tuning_tab(
     });
 }
 
-fn draw_bench_tab(
-    ui: &mut Ui,
-    view: &UiRuntimeView<'_>,
-    actions: &mut Vec<AppAction>,
-) {
+fn draw_bench_tab(ui: &mut Ui, view: &UiRuntimeView<'_>, actions: &mut Vec<AppAction>) {
     ui.columns(2, |cols| {
         // Left: 7 Wheel Patterns + Stepped Sine + Quick Corner & Rally Scenario Pulses
         cols[0].card("Synthetic Telemetry Test Bench", |ui| {
@@ -1475,10 +1473,26 @@ mod tests {
             },
         );
         let bounds = bounds_opt.expect("plot bounds");
-        assert!((bounds.min()[0] - 94.0).abs() < 1e-6, "x_min={}", bounds.min()[0]);
-        assert!((bounds.max()[0] - 100.0).abs() < 1e-6, "x_max={}", bounds.max()[0]);
-        assert!((bounds.min()[1] - (-1.05)).abs() < 1e-6, "y_min={}", bounds.min()[1]);
-        assert!((bounds.max()[1] - 1.05).abs() < 1e-6, "y_max={}", bounds.max()[1]);
+        assert!(
+            (bounds.min()[0] - 94.0).abs() < 1e-6,
+            "x_min={}",
+            bounds.min()[0]
+        );
+        assert!(
+            (bounds.max()[0] - 100.0).abs() < 1e-6,
+            "x_max={}",
+            bounds.max()[0]
+        );
+        assert!(
+            (bounds.min()[1] - (-1.05)).abs() < 1e-6,
+            "y_min={}",
+            bounds.min()[1]
+        );
+        assert!(
+            (bounds.max()[1] - 1.05).abs() < 1e-6,
+            "y_max={}",
+            bounds.max()[1]
+        );
     }
 
     #[test]
@@ -1581,6 +1595,9 @@ mod tests {
             "dense live trace should never collapse into BandShape ribbons"
         );
         let path_count: usize = out.shapes.iter().map(|s| count_paths(&s.shape)).sum();
-        assert!(path_count >= 3, "expected >=3 Path shapes for the 3 trace lines, got {path_count}");
+        assert!(
+            path_count >= 3,
+            "expected >=3 Path shapes for the 3 trace lines, got {path_count}"
+        );
     }
 }

@@ -92,7 +92,8 @@ Every release candidate must verify these four operational fault/lifecycle paths
 
 ### Automated Pre-Flight Gate (Required on Both Linux & Windows)
 ```bash
-# 1. Strict compile + full workspace tests
+# 1. Formatting, strict compile + full workspace tests
+cargo fmt --all -- --check
 RUSTFLAGS="-D warnings" cargo check --locked --workspace --all-targets
 cargo test --locked --release --workspace
 cargo build --locked --release --bin stagepulse
@@ -124,7 +125,7 @@ recordings_dir="${XDG_DATA_HOME:-$HOME/.local/share}/stagepulse/recordings"
 
 | Track | Scope | Result | Recorded Artifact / Reference |
 |---|---|---|---|
-| **CI Jobs** | Debian 12 container and `windows-latest` (`cargo test --locked --workspace` and release build) | [Workflow status](https://github.com/Detoii/StagePulse/actions/workflows/ci.yml) | [.github/workflows/ci.yml](../.github/workflows/ci.yml) |
+| **CI Jobs** | Debian 12 container and `windows-latest` (`cargo fmt --all -- --check`, `cargo test --locked --workspace`, and release build) | [Workflow status](https://github.com/Detoii/StagePulse/actions/workflows/ci.yml) | [.github/workflows/ci.yml](../.github/workflows/ci.yml) |
 | **Linux + Edge + Native USB** | Full HIL characterization (`Q128` + `4 ms` low-FIFO), Proton keepalive, live RBR + `StagePulse Plugin.dll` + Wayland `wlr-layer-shell` | **Accepted (HIL)** | [docs/dualsense_hil_report.md](dualsense_hil_report.md) (`§1–7`) |
 | **Linux + Edge + DSX v3** | `--hil-dsx-verify`, loopback ON/OFF characterization, paired `.simrec` replay (`r = 0.9892`) | **Accepted (HIL, USB passthrough)** | [docs/dualsense_hil_report.md](dualsense_hil_report.md) (`§7`) |
 | **Windows + Edge + Native / DSX 3.2 Beta / DSX `3.1.x`** | WASAPI 4-ch HIL, borderless RBR HUD, `StagePulse Plugin.dll`, unplug/replug, suspend/resume, game restart, exit cleanup | **Open** | Required before Windows release sign-off |

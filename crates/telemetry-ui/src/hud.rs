@@ -125,11 +125,7 @@ pub fn hud_blink_opacity(elapsed: Duration) -> f32 {
         return 1.0;
     }
     let phase_ms = ms % HUD_BLINK_CYCLE_MS;
-    if phase_ms < HUD_BLINK_ON_MS {
-        1.0
-    } else {
-        0.0
-    }
+    if phase_ms < HUD_BLINK_ON_MS { 1.0 } else { 0.0 }
 }
 
 /// Tracks effective HUD overlay visibility (auto-hiding when no RBR game window is present)
@@ -255,12 +251,20 @@ fn unpack_label(buf: &[u8; 12]) -> &str {
 pub fn hud_logical_size(cfg: &HudConfig) -> Vec2 {
     let base = match cfg.layout {
         HudLayout::FourCornerChassis => {
-            let h = if cfg.show_actuator_mirror { 164.0 } else { 132.0 };
+            let h = if cfg.show_actuator_mirror {
+                164.0
+            } else {
+                132.0
+            };
             Vec2::new(204.0, h)
         }
         HudLayout::HorizontalSlipStrip => Vec2::new(300.0, 50.0),
         HudLayout::TuningExpanded => {
-            let h = if cfg.show_actuator_mirror { 174.0 } else { 142.0 };
+            let h = if cfg.show_actuator_mirror {
+                174.0
+            } else {
+                142.0
+            };
             Vec2::new(348.0, h)
         }
     };
@@ -731,7 +735,11 @@ fn draw_chassis_hud(
         ("RR", Pos2::new(rx, row2_y), 3, false),
     ];
     for (lbl, pos, i, is_left) in corners {
-        let us = if i < 2 { t.front_understeer * us_w[i] } else { 0.0 };
+        let us = if i < 2 {
+            t.front_understeer * us_w[i]
+        } else {
+            0.0
+        };
         draw_tire_pod(
             p,
             pos,
@@ -891,7 +899,11 @@ fn draw_expanded_hud(
         ("RL", Pos2::new(lx, row2_y), 2, true),
         ("RR", Pos2::new(rx, row2_y), 3, false),
     ] {
-        let us = if i < 2 { t.front_understeer * us_w[i] } else { 0.0 };
+        let us = if i < 2 {
+            t.front_understeer * us_w[i]
+        } else {
+            0.0
+        };
         draw_tire_pod(
             p,
             pos,
@@ -940,10 +952,8 @@ fn draw_expanded_hud(
         let bar_l = col_x + 22.0 * s;
         let bar_r = col_r - 58.0 * s;
         if bar_r > bar_l + 10.0 {
-            let b = Rect::from_min_max(
-                Pos2::new(bar_l, y + 3.5 * s),
-                Pos2::new(bar_r, y + 9.0 * s),
-            );
+            let b =
+                Rect::from_min_max(Pos2::new(bar_l, y + 3.5 * s), Pos2::new(bar_r, y + 9.0 * s));
             p.rect_filled(
                 b,
                 CornerRadius::same((2.0 * s) as u8),

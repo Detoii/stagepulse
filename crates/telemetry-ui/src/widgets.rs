@@ -156,23 +156,28 @@ impl UiExt for Ui {
     fn styled_button(&mut self, text: &str, variant: ButtonVariant) -> Response {
         let rich = RichText::new(text);
         let button = match variant {
-            ButtonVariant::Primary => egui::Button::new(rich.font(semibold(13.0)).color(Color32::WHITE))
-                .fill(PALETTE.accent_fill)
-                .stroke(Stroke::new(
-                    1.0,
-                    Color32::from_rgba_unmultiplied(56, 189, 248, 110),
-                )),
+            ButtonVariant::Primary => {
+                egui::Button::new(rich.font(semibold(13.0)).color(Color32::WHITE))
+                    .fill(PALETTE.accent_fill)
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(56, 189, 248, 110),
+                    ))
+            }
             ButtonVariant::Secondary => egui::Button::new(rich.color(PALETTE.text_primary))
                 .fill(PALETTE.bg_pill)
                 .stroke(Stroke::new(1.0, PALETTE.border_subtle)),
-            ButtonVariant::Warning => {
-                egui::Button::new(rich.font(semibold(13.0)).color(Color32::from_rgb(15, 23, 42)))
-                    .fill(PALETTE.warn)
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(253, 224, 71)))
+            ButtonVariant::Warning => egui::Button::new(
+                rich.font(semibold(13.0))
+                    .color(Color32::from_rgb(15, 23, 42)),
+            )
+            .fill(PALETTE.warn)
+            .stroke(Stroke::new(1.0, Color32::from_rgb(253, 224, 71))),
+            ButtonVariant::Danger => {
+                egui::Button::new(rich.font(semibold(13.0)).color(PALETTE.danger_text))
+                    .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 44))
+                    .stroke(Stroke::new(1.0, PALETTE.danger))
             }
-            ButtonVariant::Danger => egui::Button::new(rich.font(semibold(13.0)).color(PALETTE.danger_text))
-                .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 44))
-                .stroke(Stroke::new(1.0, PALETTE.danger)),
             ButtonVariant::Ghost => {
                 egui::Button::new(rich.color(PALETTE.text_secondary)).frame_when_inactive(false)
             }

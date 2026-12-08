@@ -31,7 +31,7 @@ Open a **new** terminal afterwards so `PATH` updates, then:
 
 ```powershell
 rustup default stable
-rustup component add clippy
+rustup component add clippy rustfmt
 rustc --version   # must be >= 1.95
 ```
 
@@ -43,12 +43,15 @@ rustc --version   # must be >= 1.95
 git clone https://github.com/Detoii/StagePulse
 cd StagePulse
 
+cargo fmt --all -- --check
 $env:RUSTFLAGS = "-D warnings"
 cargo check --locked --workspace --all-targets
 Remove-Item Env:RUSTFLAGS
 cargo test --locked --release --workspace
 cargo build --locked --release --bin stagepulse
 ```
+
+After Rust edits, run `cargo fmt --all` before repeating these checks. CI and release workflows check formatting on both Linux and Windows.
 
 The binary is `target\release\stagepulse.exe`. Recordings and their `.imu.csv` / `.ffb.csv` sidecars default to `%LOCALAPPDATA%\Detoii\StagePulse\data\recordings`, independently of the launch directory. Under **Overlay & Diagnostics → Recording & Replay**, enter an absolute folder path and click **Apply Folder**, then **Save Config**, or use **Open recordings folder** to find your sessions. See [recording storage](getting_started.md#recording-storage) for the `recordings_dir` setting, restoring the default, and moving older files. Recording files remain gitignored if you keep them in the checkout.
 

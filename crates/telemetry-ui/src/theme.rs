@@ -4,10 +4,10 @@
 //! Pure `egui` — shared by the main `eframe` window and any host that renders from
 //! `telemetry-ui` (Wayland layer-shell overlay, secondary viewports).
 
-use egui::style::{Selection, WidgetVisuals, Widgets};
-use egui::{Color32, CornerRadius, FontFamily, FontId, Margin, Stroke, TextStyle, Visuals, vec2};
 #[cfg(target_os = "windows")]
 use egui::epaint::text::{FontData, FontTweak, HintingTarget, SmoothHinting};
+use egui::style::{Selection, WidgetVisuals, Widgets};
+use egui::{Color32, CornerRadius, FontFamily, FontId, Margin, Stroke, TextStyle, Visuals, vec2};
 #[cfg(target_os = "windows")]
 use std::path::PathBuf;
 #[cfg(target_os = "windows")]
@@ -431,7 +431,9 @@ fn install_windows_native_fonts(fonts: &mut egui::FontDefinitions) {
 
     let mut semi_prefix = Vec::new();
     if let Some(data) = &cache.semibold {
-        fonts.font_data.insert(WIN_SEMI.to_owned(), Arc::clone(data));
+        fonts
+            .font_data
+            .insert(WIN_SEMI.to_owned(), Arc::clone(data));
         semi_prefix.push(WIN_SEMI.to_owned());
     }
     semi_prefix.extend(regular_prefix.iter().cloned());

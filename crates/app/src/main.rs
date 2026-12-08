@@ -63,16 +63,22 @@ mod tests {
         let mut toast = Some(StatusToast::new("Saved config.toml".into(), false));
         let expires_at = toast.as_ref().unwrap().expires_at;
         let _ = ctx.run_ui(egui::RawInput::default(), |_| {
-            assert_eq!(draw_status_toast(&ctx, &mut toast, expires_at - TOAST_LIFETIME),
-                Some(TOAST_LIFETIME - TOAST_FADE));
+            assert_eq!(
+                draw_status_toast(&ctx, &mut toast, expires_at - TOAST_LIFETIME),
+                Some(TOAST_LIFETIME - TOAST_FADE)
+            );
         });
         let _ = ctx.run_ui(egui::RawInput::default(), |_| {
-            assert_eq!(draw_status_toast(&ctx, &mut toast, expires_at - Duration::from_millis(200)),
-                Some(Duration::from_millis(16)));
+            assert_eq!(
+                draw_status_toast(&ctx, &mut toast, expires_at - Duration::from_millis(200)),
+                Some(Duration::from_millis(16))
+            );
         });
         let _ = ctx.run_ui(egui::RawInput::default(), |_| {
-            assert_eq!(draw_status_toast(&ctx, &mut toast, expires_at - Duration::from_millis(1)),
-                Some(Duration::from_millis(1)));
+            assert_eq!(
+                draw_status_toast(&ctx, &mut toast, expires_at - Duration::from_millis(1)),
+                Some(Duration::from_millis(1))
+            );
         });
         assert!(toast.is_some());
         let _ = ctx.run_ui(egui::RawInput::default(), |_| {
@@ -105,7 +111,11 @@ mod tests {
         }
         let last_t = ring.back().unwrap()[0];
         let first_t = ring.front().unwrap()[0];
-        assert!(ring.len() >= 360, "expected full 6s at 60Hz, got {}", ring.len());
+        assert!(
+            ring.len() >= 360,
+            "expected full 6s at 60Hz, got {}",
+            ring.len()
+        );
         assert!(first_t >= last_t - HISTORY_WINDOW_S - 0.05);
 
         // Simulate a long hidden-to-tray gap (> 6s)
@@ -119,41 +129,42 @@ mod tests {
         let t0 = Instant::now();
         // Native refresh rate enabled -> immediate VSync-paced repaint (`Duration::ZERO`)
         assert_eq!(
-            adaptive_repaint_delay(true, false, true, false, true, false, false, None, &mut pacer, t0),
+            adaptive_repaint_delay(
+                true, false, true, false, true, false, false, None, &mut pacer, t0
+            ),
             Duration::ZERO
         );
         assert_eq!(
-            adaptive_repaint_delay(true, false, false, true, true, false, false, None, &mut pacer, t0),
+            adaptive_repaint_delay(
+                true, false, false, true, true, false, false, None, &mut pacer, t0
+            ),
             Duration::ZERO
         );
 
         // Base 60 FPS mode (native_refresh_rate = false) uses phase-locked 60 Hz pacing
         let d0 = adaptive_repaint_delay(
-            true,
-            false,
-            false,
-            true,
-            false,
-            false,
-            false,
-            None,
-            &mut pacer,
-            t0,
+            true, false, false, true, false, false, false, None, &mut pacer, t0,
         );
         assert!(d0 > Duration::ZERO && d0 <= BASE_60_FPS_PERIOD);
 
         // Unfocused without full_fps_when_unfocused stays throttled even if native_refresh_rate is on
         assert_eq!(
-            adaptive_repaint_delay(true, false, false, false, true, false, false, None, &mut pacer, t0),
+            adaptive_repaint_delay(
+                true, false, false, false, true, false, false, None, &mut pacer, t0
+            ),
             Duration::from_millis(330)
         );
         // Minimized or hidden windows stay throttled even if toggles are on
         assert_eq!(
-            adaptive_repaint_delay(true, true, false, true, true, false, false, None, &mut pacer, t0),
+            adaptive_repaint_delay(
+                true, true, false, true, true, false, false, None, &mut pacer, t0
+            ),
             Duration::from_millis(330)
         );
         assert_eq!(
-            adaptive_repaint_delay(false, false, false, true, true, false, false, None, &mut pacer, t0),
+            adaptive_repaint_delay(
+                false, false, false, true, true, false, false, None, &mut pacer, t0
+            ),
             Duration::from_millis(500)
         );
     }
@@ -245,7 +256,9 @@ struct HostState {
 impl HostState {
     fn new(single_instance: Option<SingleInstanceGuard>) -> Self {
         let cfg = AppConfig::load();
-        let recordings_dir_input = cfg.recordings_dir.as_ref()
+        let recordings_dir_input = cfg
+            .recordings_dir
+            .as_ref()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
         let saved_cfg_toml = toml::to_string(&cfg).unwrap_or_default();
@@ -367,8 +380,8 @@ impl StagePulseApp {
                 RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
                 _ => None,
             });
-            let dwm_ok = hwnd
-                .is_some_and(|h| win32_window::configure_dwm_chrome(h, PALETTE.border_strong));
+            let dwm_ok =
+                hwnd.is_some_and(|h| win32_window::configure_dwm_chrome(h, PALETTE.border_strong));
             (hwnd, dwm_ok)
         };
         {
@@ -462,8 +475,11 @@ impl eframe::App for StagePulseApp {
 
         self.maybe_release_main_init(host);
 
-        host.tray
-            .sync(host.cfg.tray.enabled, host.window_visible, host.cfg.hud.enabled);
+        host.tray.sync(
+            host.cfg.tray.enabled,
+            host.window_visible,
+            host.cfg.hud.enabled,
+        );
 
         // Drain system tray events before handling close/minimize/UI
         while let Some(cmd) = host.tray.try_recv() {
@@ -558,9 +574,15 @@ impl eframe::App for StagePulseApp {
                 });
             }
             for sample in &scratch {
-                push_ring(&mut host.slip_history, [sample.time_s, sample.peak_signed_slip]);
+                push_ring(
+                    &mut host.slip_history,
+                    [sample.time_s, sample.peak_signed_slip],
+                );
                 push_ring(&mut host.vcm_left_history, [sample.time_s, sample.left_vcm]);
-                push_ring(&mut host.vcm_right_history, [sample.time_s, sample.right_vcm]);
+                push_ring(
+                    &mut host.vcm_right_history,
+                    [sample.time_s, sample.right_vcm],
+                );
                 host.last_trace_t = sample.time_s;
             }
             host.trace_scratch = scratch;
@@ -593,12 +615,10 @@ impl eframe::App for StagePulseApp {
                 toml::to_string(&host.cfg).unwrap_or_default() != host.saved_cfg_toml;
             #[cfg(target_os = "windows")]
             let window_chrome = {
-                let minimize_hides_to_tray = tray_available
-                    && host.cfg.tray.enabled
-                    && host.cfg.tray.minimize_to_tray;
-                let close_hides_to_tray = tray_available
-                    && host.cfg.tray.enabled
-                    && host.cfg.tray.close_to_tray;
+                let minimize_hides_to_tray =
+                    tray_available && host.cfg.tray.enabled && host.cfg.tray.minimize_to_tray;
+                let close_hides_to_tray =
+                    tray_available && host.cfg.tray.enabled && host.cfg.tray.close_to_tray;
                 Some(telemetry_ui::WindowChrome {
                     minimize_hides_to_tray,
                     minimize_tooltip: if minimize_hides_to_tray {
@@ -617,7 +637,9 @@ impl eframe::App for StagePulseApp {
             #[cfg(not(target_os = "windows"))]
             let window_chrome = None;
 
-            let recordings_dir_label = host.cfg.recordings_dir()
+            let recordings_dir_label = host
+                .cfg
+                .recordings_dir()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|e| e);
             let actions = {
@@ -715,14 +737,18 @@ impl eframe::App for StagePulseApp {
                             Some(std::path::PathBuf::from(input))
                         };
                         let result = candidate.prepare_recordings_dir().and_then(|path| {
-                            host.runtime.cmd_tx
+                            host.runtime
+                                .cmd_tx
                                 .try_send(RuntimeCommand::SetRecordingsDirectory(path))
                                 .map_err(|e| format!("Cannot apply recordings directory: {e}"))
                         });
                         match result {
                             Ok(()) => {
                                 host.cfg.recordings_dir = candidate.recordings_dir;
-                                host.recordings_dir_input = host.cfg.recordings_dir.as_ref()
+                                host.recordings_dir_input = host
+                                    .cfg
+                                    .recordings_dir
+                                    .as_ref()
                                     .map(|p| p.to_string_lossy().into_owned())
                                     .unwrap_or_default();
                                 self.status_toast = Some(StatusToast::new(
@@ -734,7 +760,9 @@ impl eframe::App for StagePulseApp {
                         }
                     }
                     AppAction::OpenRecordingsFolder => {
-                        if let Err(e) = host.cfg.prepare_recordings_dir()
+                        if let Err(e) = host
+                            .cfg
+                            .prepare_recordings_dir()
                             .and_then(|path| recordings::open_folder(&path))
                         {
                             self.status_toast = Some(StatusToast::new(e, true));
@@ -839,8 +867,11 @@ impl eframe::App for StagePulseApp {
         }
 
         // Sync tray after UI & TrayCommand edits
-        host.tray
-            .sync(host.cfg.tray.enabled, host.window_visible, host.cfg.hud.enabled);
+        host.tray.sync(
+            host.cfg.tray.enabled,
+            host.window_visible,
+            host.cfg.hud.enabled,
+        );
 
         let toast_repaint = if host.window_visible {
             draw_status_toast(&ctx, &mut self.status_toast, Instant::now())
@@ -944,8 +975,7 @@ impl FramePacer {
             Some(prev) if now < prev => prev,
             Some(prev) => {
                 let candidate = prev + BASE_60_FPS_PERIOD;
-                if candidate <= now
-                    || now.saturating_duration_since(prev) > BASE_60_FPS_PERIOD * 2
+                if candidate <= now || now.saturating_duration_since(prev) > BASE_60_FPS_PERIOD * 2
                 {
                     now + BASE_60_FPS_PERIOD - BASE_60_FPS_VSYNC_LEAD
                 } else {
@@ -1057,7 +1087,9 @@ fn draw_status_toast(
                 .stroke(egui::Stroke::new(1.0, PALETTE.border_strong))
                 .corner_radius(12)
                 .inner_margin(egui::Margin::symmetric(12, 6))
-                .show(ui, |ui| ui.label(egui::RichText::new(&toast.text).color(color)));
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(&toast.text).color(color))
+                });
         });
 
     Some(if remaining > TOAST_FADE {
@@ -1143,9 +1175,7 @@ fn run_self_check() {
     {
         match overlay_wayland::probe_overlay_diagnostics() {
             Some(diag) => {
-                println!(
-                    "Wayland layer-shell    : SUPPORTED (Layer::Overlay click-through ready)"
-                );
+                println!("Wayland layer-shell    : SUPPORTED (Layer::Overlay click-through ready)");
                 println!("Wayland auto target    : {}", diag.active_target);
                 println!(
                     "RBR game window        : {}",
@@ -1401,10 +1431,7 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--hil-fifo-probe") {
-        let opens: usize = args
-            .get(pos + 1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(20);
+        let opens: usize = args.get(pos + 1).and_then(|s| s.parse().ok()).unwrap_or(20);
         let out_csv = args
             .get(pos + 2)
             .cloned()
@@ -1413,14 +1440,8 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--hil-fifo-stability") {
-        let trials: usize = args
-            .get(pos + 1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(10);
-        let sleep_ms: u64 = args
-            .get(pos + 2)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(12);
+        let trials: usize = args.get(pos + 1).and_then(|s| s.parse().ok()).unwrap_or(10);
+        let sleep_ms: u64 = args.get(pos + 2).and_then(|s| s.parse().ok()).unwrap_or(12);
         let out_csv = args
             .get(pos + 3)
             .cloned()

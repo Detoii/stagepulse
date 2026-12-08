@@ -11,6 +11,7 @@ Install Rust through [rustup](https://rustup.rs/) and use a stable compiler **1.
 ```bash
 rustup update stable
 rustup default stable
+rustup component add rustfmt
 rustc --version
 ```
 
@@ -28,11 +29,14 @@ On other distributions, install the equivalent C toolchain, pkg-config, libclang
 ```bash
 git clone https://github.com/Detoii/StagePulse
 cd StagePulse
+cargo fmt --all -- --check
 RUSTFLAGS="-D warnings" cargo check --locked --workspace --all-targets
 cargo test --locked --release --workspace
 cargo build --locked --release --bin stagepulse
 ./target/release/stagepulse
 ```
+
+After Rust edits, run `cargo fmt --all` before repeating these checks. CI and release workflows check formatting on both Linux and Windows.
 
 Recordings and their `.imu.csv` / `.ffb.csv` sidecars default to `$XDG_DATA_HOME/stagepulse/recordings` (normally `~/.local/share/stagepulse/recordings`), regardless of the launch directory. Under **Overlay & Diagnostics → Recording & Replay**, enter an absolute folder path and click **Apply Folder**, then **Save Config**, or use **Open recordings folder** (requires `xdg-open`) to find your sessions. See [recording storage](getting_started.md#recording-storage) for the `recordings_dir` setting, restoring the default, and moving older files. Some additional regression checks use local, ignored recordings in the checkout and skip when those files are absent.
 

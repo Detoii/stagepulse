@@ -6,9 +6,9 @@
 
 use crate::theme::{METRICS, PALETTE, semibold, ui_size};
 use egui::{
-    Color32, Context, CornerRadius, CursorIcon, Id, LayerId, Order, Painter, PointerButton,
-    Pos2, Rect, ResizeDirection, Role, Sense, Stroke, StrokeKind, Ui, ViewportCommand, WidgetInfo,
-    pos2, vec2,
+    Color32, Context, CornerRadius, CursorIcon, Id, LayerId, Order, Painter, PointerButton, Pos2,
+    Rect, ResizeDirection, Role, Sense, Stroke, StrokeKind, Ui, ViewportCommand, WidgetInfo, pos2,
+    vec2,
 };
 
 /// Logical height of the merged CSD title & status strip.
@@ -65,18 +65,29 @@ pub fn resize_direction_for_pos(rect: Rect, pos: Pos2) -> Option<ResizeDirection
     let in_title_y = top_dist <= CSD_TITLE_BAR_HEIGHT;
 
     let on_left = left_dist <= SIDE_RESIZE_EDGE;
-    let on_right = right_dist <= if in_title_y { TOP_RESIZE_EDGE } else { SIDE_RESIZE_EDGE };
+    let on_right = right_dist
+        <= if in_title_y {
+            TOP_RESIZE_EDGE
+        } else {
+            SIDE_RESIZE_EDGE
+        };
     let on_top = top_dist <= TOP_RESIZE_EDGE;
     let on_bottom = bottom_dist <= SIDE_RESIZE_EDGE;
 
     // Expanded corner zones (except top-right, which stays crisp at 4 px around the Close button).
     let near_left = left_dist <= CORNER_RESIZE_EXTENT;
-    let near_right = right_dist <= if in_caption_x && in_title_y {
-        TOP_RESIZE_EDGE
-    } else {
-        CORNER_RESIZE_EXTENT
-    };
-    let near_top = top_dist <= if in_caption_x { TOP_RESIZE_EDGE } else { CORNER_RESIZE_EXTENT };
+    let near_right = right_dist
+        <= if in_caption_x && in_title_y {
+            TOP_RESIZE_EDGE
+        } else {
+            CORNER_RESIZE_EXTENT
+        };
+    let near_top = top_dist
+        <= if in_caption_x {
+            TOP_RESIZE_EDGE
+        } else {
+            CORNER_RESIZE_EXTENT
+        };
     let near_bottom = bottom_dist <= CORNER_RESIZE_EXTENT;
 
     match (on_left, on_right, on_top, on_bottom) {
@@ -192,11 +203,8 @@ pub fn draw_unified_csd_row(
     } else {
         PALETTE.accent.lerp_to_gamma(PALETTE.text_muted, 0.45)
     };
-    let wordmark_galley = clip_painter.layout_no_wrap(
-        "StagePulse".to_owned(),
-        semibold(17.0),
-        brand_color,
-    );
+    let wordmark_galley =
+        clip_painter.layout_no_wrap("StagePulse".to_owned(), semibold(17.0), brand_color);
     let wordmark_y = drag_rect.center().y - wordmark_galley.size().y * 0.5;
     let wordmark_baseline_y = wordmark_y + galley_baseline_offset(&wordmark_galley);
     let wordmark_right = title_x + wordmark_galley.size().x;

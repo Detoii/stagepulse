@@ -26,7 +26,9 @@ pub fn compute_bt_rumble(telem: &TelemetrySnapshot, cfg: &HapticConfig) -> (u8, 
         if airborne_muted || a <= thr {
             0.0
         } else {
-            ((a - thr) / (100.0 - thr).max(1.0)).clamp(0.0, 1.0).powf(0.8)
+            ((a - thr) / (100.0 - thr).max(1.0))
+                .clamp(0.0, 1.0)
+                .powf(0.8)
         }
     };
 
@@ -48,13 +50,17 @@ pub fn compute_bt_rumble(telem: &TelemetrySnapshot, cfg: &HapticConfig) -> (u8, 
     };
 
     // Left motor (heavy low-freq): rear slip weight + heavy suspension landings
-    let left_f = ((rear_slip * cfg.rear_gain + max_impact * 0.90) * cfg.master_gain).clamp(0.0, 1.0);
+    let left_f =
+        ((rear_slip * cfg.rear_gain + max_impact * 0.90) * cfg.master_gain).clamp(0.0, 1.0);
     // Right motor (light crisp): front slip/lockup scrub + subtle gravel bed
-    let right_f =
-        ((front_slip * cfg.front_gain + gravel_bed + max_impact * 0.35) * cfg.master_gain)
-            .clamp(0.0, 1.0);
+    let right_f = ((front_slip * cfg.front_gain + gravel_bed + max_impact * 0.35)
+        * cfg.master_gain)
+        .clamp(0.0, 1.0);
 
-    ((left_f * 255.0).round() as u8, (right_f * 255.0).round() as u8)
+    (
+        (left_f * 255.0).round() as u8,
+        (right_f * 255.0).round() as u8,
+    )
 }
 
 /// Priority downmixer for DSX v3 `InstructionType::Haptics` (Form 1 Preset, 50 Hz rate limit):

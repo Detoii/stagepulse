@@ -1,6 +1,6 @@
 # DualSense Edge Hardware-in-the-Loop (HIL) Characterization & Tuning Report
 
-All measurements were captured directly on a stationary **DualSense Edge** (`054c:0df2`, USB-C, PipeWire 4-ch 48 kHz F32LE direct sink, `QUANT=256`, `0` xruns, Adaptive Triggers **OFF**) using its onboard 1 kHz USB IMU (`8,192 LSB/g`) via the `--hil-characterize` lab harness ([hil_lab.rs](../crates/app/src/hil_lab.rs)) and real-stage `--hil-replay` verification.
+All measurements were captured directly on a stationary **DualSense Edge** (`054c:0df2`, USB-C, Adaptive Triggers **OFF**) using its onboard 1 kHz USB IMU (`8,192 LSB/g`) via the `--hil-characterize` lab harness ([hil_lab.rs](../crates/app/src/hil_lab.rs)), `--hil-fifo-stability`, and real-stage `--hil-replay` verification — covering Linux PipeWire 4-ch 48 kHz F32LE (`§1–7`) and Windows WASAPI Shared vs. Exclusive 4-ch 48 kHz (`§8`).
 
 Paths such as `recordings/hil_lab_final/` below identify the original local artifacts at measurement time. Current recording storage uses the [per-user recordings folder or configured override](getting_started.md#recording-storage). HIL commands with omitted optional output paths use that folder; explicit paths, including both `--hil-replay` paths, are used as supplied.
 
@@ -186,6 +186,43 @@ Replaying the exact same `12.0 s` `.simrec` slice (`sim_time = 5.0–17.0 s`) ba
 | 95th percentile (`p95`) acceleration | `2,817 LSB` | `2,794 LSB` | `-0.8%` |
 | 99th percentile (`p99`) acceleration | `3,420 LSB` | `3,387 LSB` | `-1.0%` |
 | Mean DSP VCM command `(L, R)` | `(0.187, 0.197)` | `(0.188, 0.197)` | Identical |
+
+---
+
+## 8. Windows WASAPI Shared vs. Exclusive + Low-FIFO HIL (`Dec 8, 2026`)
+
+Measured on Windows (`x86_64-pc-windows-msvc`) against the same stationary **DualSense Edge** (`054c:0df2`, USB-C, Native USB HID, resting `accel ≈ (-50.8, 8399.7, 1459.4)`):
+
+### A. WASAPI Driver Capabilities & Mode Latency Comparison
+
+Probing `Speakers (2- DualSense Edge Wireless Controller)` directly via `IMMDevice` / `IAudioClient` / `IAudioClient3` explained why default `cpal` Shared Mode stayed at `~85–88 ms`:
+- **`IAudioClient3::GetSharedModeEnginePeriod`:** Windows `usbaudio.sys` pins the Shared-mode engine period to `default = fundamental = min = max = 480 frames (10.00 ms)` with a `1,056`-frame (`22.00 ms`) ring buffer (`GetMixFormat`: 4-ch `48 kHz` `F32`, `channel_mask = 0x33` Quadraphonic). Neither `IAudioClient3::InitializeSharedAudioStream` (`86.18 ms`) nor `IAudioClient::Initialize(SHARED, min_hns)` (`85.86 ms`) reduces Shared-mode latency.
+- **`AUDCLNT_SHAREMODE_EXCLUSIVE`:** `IsFormatSupported(EXCLUSIVE, ...)` accepts `4-ch 48 kHz 16-bit PCM` (`KSAUDIO_SPEAKER_QUAD`) at the hardware minimum period **`144 frames` (`3.00 ms`)** (`96 fr / 2.00 ms` is rejected with `AUDCLNT_E_INVALID_DEVICE_PERIOD`), eliminating Windows Shared Audio Engine mixing overhead and immediately dropping cold-open latency to **`52.4–53.8 ms`** (`1.28–1.35 ms` span).
+- **4 ms Silent Fast-Bounce Drain on Windows Exclusive:** Just like Linux PipeWire (`§3`), closing a `140 ms` silent Exclusive primer (`SET_INTERFACE 1 → 0`) and reopening after `4 ms` catches the DualSense's internal USB-to-I2S FIFO mid-drain, achieving **`32.9–33.3 ms`** end-to-end latency with **`10/10` (100%)** repeatability:
+
+| Windows Audio Path | `STEP65` Hits | `STEP65` `t_aud` / `t_mech` (`SD`, span) | `CLICK120` Hits | `CLICK120` `t_aud` / `t_mech` (`SD`, span) | `CLICK120` Rise (`10→90%`) / Peak |
+|---|---:|---|---:|---|---|
+| Pre-48 kHz `cpal` Shared (`hil_lab_win`) | `10/10` | `4.48` / `98.78 ms` (`±3.63`, `9.50 ms`) | `10/10` | `3.47` / `98.22 ms` (`±3.91`, `10.15 ms`) | `8.10 ms` / `5,301 LSB` |
+| 48 kHz `cpal` Shared Run 1 (`hil_lab_win_48k`) | `10/10` | `4.07` / `88.20 ms` (`±4.98`, `12.99 ms`) | `10/10` | `5.34` / `87.25 ms` (`±2.45`, `8.32 ms`) | `7.98 ms` / `5,429 LSB` |
+| 48 kHz `cpal` Shared Run 2 (`hil_lab_win_latency`) | `10/10` | `3.41` / `85.38 ms` (`±4.03`, `13.72 ms`) | `10/10` | `2.98` / `86.52 ms` (`±3.55`, `9.37 ms`) | `6.05 ms` / `5,398 LSB` |
+| Cold WASAPI Exclusive `I16` (`144 fr / 3.0 ms`) | — | — | `6/6` | `1.39–2.93` / `52.42–53.83 ms` (`1.28–1.35 ms` span) | `5,358–5,506 LSB` |
+| **Shipping WASAPI Exclusive `I16` + `4 ms` bounce (`hil_lab_win_lowfifo`)** | **`10/10`** | **`1.23` / `32.90 ms` (`±1.01`, `2.61 ms`)** | **`10/10`** | **`1.64` / `33.26 ms` (`±1.11`, `3.31 ms`)** | **`8.45 ms` / `5,878 LSB`** |
+
+### B. Guaranteed-Cold Exclusive Fast-Bounce Sweep & 30 s Active Stability
+
+Controlled cold (`>= 260 ms` closed) → `140 ms` silent Exclusive primer → `gap_ms` reopen probes (`3× CLICK120` each) confirmed the same linear USB-to-I2S drain and reset boundary observed on Linux:
+- **`gap = 0 ms`:** `36.49 ms` (`t_aud = 2.04 ms`)
+- **`gap = 2 ms`:** `35.65 ms` (`t_aud = 2.54 ms`)
+- **`gap = 4 ms` (shipping default):** `30.98 ms` (`[29.99, 32.06, 30.89]`, `t_aud = 1.53 ms`) — `~9 ms` safety margin below the reset cliff
+- **`gap = 6 ms`:** `31.03 ms` (`t_aud = 3.06 ms`)
+- **`gap = 8 ms`:** `28.47 ms` (`t_aud = 2.54 ms`)
+- **`gap = 12 ms`:** `25.47 ms` (`t_aud = 3.12 ms`)
+- **`gap = 15 ms` / `25 ms`:** **`53.35 ms`** (full cold-FIFO reset)
+
+Production verification via `--hil-fifo-stability 10 4 --backend native` ([audio.rs](../crates/platform-io/src/audio.rs)):
+- **10× cold-start Low-FIFO repeatability:** **`10/10` (`100%`)** hit rate, `t_mech = 31.85–33.48 ms` (mean `32.75 ms`, `t_aud = 2.60–4.37 ms`, peak `6,396–6,819 LSB`).
+- **30 s continuous active rally haptics** (gravel + 28–35% slip + 0.75 impacts): **`31.79–35.52 ms`** across `t = 0..30 s` (`t_aud = 1.51–3.33 ms`, `5,549–6,549 LSB` peak) with zero FIFO resets or underruns.
+- **Shared-mode fallback:** If Exclusive mode is disabled in Windows Sound Settings or held by another application (e.g., DSX Audio-to-Haptics), StagePulse automatically falls back to `cpal` 48 kHz Shared Mode (`~86 ms`) and surfaces a diagnostic hint.
 
 > [!NOTE]
 > For release-acceptance status across all advertised controllers, OSes, transports, DSX versions, display stacks, and lifecycle scenarios (unplug/replug, suspend/resume, game restart, and exit cleanup), see [Tested Compatibility Matrix & Release Acceptance Record](compatibility_matrix.md).

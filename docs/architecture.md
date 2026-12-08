@@ -194,8 +194,8 @@ stagepulse/
 │   │                       # native trigger opcodes, Input 0x01/0x31 battery & IMU parser
 │   ├── dsx-bridge/         # DSX v3 (DSX.Mod.v1 Named Pipe / Unix Socket) + Legacy DSX v2 UDP (:6969)
 │   │                       # client, handshake, trigger/LED/rumble/haptics mapping
-│   ├── platform-io/        # hidapi hotplug & Proton keepalive manager, AudioEngine
-│   │                       # (native pipewire-rs on Linux w/ low-FIFO bounce, cpal WASAPI on Windows)
+│   ├── platform-io/        # hidapi hotplug & Proton keepalive manager, AudioEngine (native pipewire-rs
+│   │                       # on Linux, native WASAPI Exclusive w/ cpal Shared fallback on Windows; 4 ms low-FIFO bounce)
 │   ├── telemetry-ui/       # Pure egui views: Main Dashboard, Tuning, Test Bench & IMU Sweep,
 │   │                       # Diagnostics, tray config, AND shared pure-egui HUD widgets (draw_hud)
 │   └── app/                # Entrypoint binary, runtime loop, HIL lab CLI (--hil-* / --self-check),
@@ -215,8 +215,8 @@ stagepulse/
 | **Linux PipeWire** | DualSense often defaults to 2-ch stereo or mono profile, hiding `ch2`/`ch3` VCMs; default cold open prefills ~46 ms internal USB FIFO | Audio Doctor detects `< 4` channels and surfaces `wpctl`/`pactl` profile guidance; `AudioEngine::start()` uses `buffer.requested()` (`v0_3_49`) and a `4 ms` silent fast-bounce to settle into the low-FIFO regime. |
 | **Linux Wine/Proton + `hid-playstation`** | Proton `winedevice.exe` shares `/dev/hidraw` and periodically sends legacy DS4 rumble `(0, 0)`, muting USB audio haptics | `pump_usb_audio_keepalive()` sends zero-flag `0x02` (`valid_flag0 = 0x00, valid_flag1 = 0x00`) every `<= 8 ms` to keep USB audio haptics locked open without touching triggers/LEDs. |
 | **Linux Wayland vs XWayland** | `winit` cannot create click-through overlays above XWayland games; GNOME lacks `wlr-layer-shell` | Dedicated `smithay-client-toolkit` `wlr-layer-shell` HUD host (`Layer::Overlay` + empty `wl_region`) for KDE/Hyprland/Sway/wlroots with target monitor tracking, and automatic X11/windowed fallback on GNOME. |
-| **Windows WASAPI / DSX** | Spatial Sound / SysFx mangles `ch2`/`ch3`; RBR FFB over DSX Xbox 360 emulation can conflict with haptics | Enumerate and validate 4-ch `48 kHz` `f32` endpoint (physical USB or DSX virtual audio); allow explicit audio endpoint dropdown in UI; never latch `AudioDeviceNotFound` permanently. |
-| **RBR UDP Port `6776`** | Exclusive bind blocks SimHub / other dashboards | Built-in zero-copy UDP Relay Forwarder configurable to arbitrary target ports. |
+| **Windows WASAPI / DSX** | Shared-mode WASAPI locks to a 10 ms period (`~86 ms` latency); Spatial Sound / SysFx mangles `ch2`/`ch3`; RBR FFB over DSX Xbox 360 emulation can conflict with haptics | Prefer native WASAPI Exclusive (`I16` Quadraphonic, `144 fr / 3.0 ms`, MMCSS `Pro Audio`) + `4 ms` low-FIFO bounce (`~33 ms` latency) with automatic `cpal` Shared fallback (`48 kHz`) and actionable diagnostics if Exclusive is disallowed or busy; allow explicit audio endpoint selection in UI and never latch `AudioDeviceNotFound` permanently. |
+| **RBR UDP Port `6776`** | Exclusive bind blocks SimHub / other dashboards; without `SO_EXCLUSIVEADDRUSE` on Windows, binding `0.0.0.0:6776` alongside another app's `127.0.0.1:6776` silently starves telemetry | Bind `0.0.0.0` with `SO_EXCLUSIVEADDRUSE` on Windows so busy-port conflicts are surfaced cleanly; forward telemetry to arbitrary ports via the built-in UDP Relay Forwarder. |
 
 ---
 

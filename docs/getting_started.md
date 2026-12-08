@@ -55,7 +55,7 @@ In **Overlay & Diagnostics**:
 
 ### Windows audio
 
-In Windows Sound settings, open the controller playback device (often named **Wireless Controller**). Use the classic playback-device **Configure** dialog to select **Quadraphonic** where available, and disable **Audio Enhancements** and **Spatial Sound** for that device. Return to StagePulse, click **Refresh Devices**, choose the controller endpoint, and reconnect audio.
+In Windows Sound settings, open the controller playback device (often named **Wireless Controller**). Use the classic playback-device **Configure** dialog to select **Quadraphonic** where available, disable **Audio Enhancements** and **Spatial Sound**, and keep **Allow applications to take exclusive control of this device** enabled (under **Properties → Advanced**) so StagePulse can use its `~33 ms` WASAPI Exclusive Low-FIFO mode (otherwise it falls back to `~86 ms` Shared mode; note Exclusive mode claims the controller's audio jack while StagePulse is active). Return to StagePulse, click **Refresh Devices**, choose the controller endpoint, and reconnect audio.
 
 ### Linux audio and permissions
 

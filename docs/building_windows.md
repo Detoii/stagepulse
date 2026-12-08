@@ -1,6 +1,6 @@
 # Building & Running StagePulse on Windows
 
-StagePulse builds natively on Windows (`x86_64-pc-windows-msvc`). On Windows it uses `cpal` (WASAPI) for USB audio haptics and `hidapi` (`windows-native`) for HID. The Linux-only pieces (PipeWire, Wayland layer-shell, `libudev`, `process_vm_readv`) are not compiled.
+StagePulse builds natively on Windows (`x86_64-pc-windows-msvc`). On Windows it uses native WASAPI Exclusive (`I16`, 4-ch `48 kHz`, `3.0 ms` period + `4 ms` low-FIFO bounce, MMCSS `Pro Audio`) with automatic `cpal` WASAPI Shared fallback for USB audio haptics, `SO_EXCLUSIVEADDRUSE` on RBR UDP `:6776`, and `hidapi` (`windows-native`) for HID. The Linux-only pieces (PipeWire, Wayland layer-shell, `libudev`, `process_vm_readv`) are not compiled.
 
 ## 1. Dependencies
 
@@ -59,7 +59,7 @@ Some additional regression checks validate against local, ignored `recordings\*.
 
 ## 3. Headless diagnostics & HIL
 
-Close the GUI first so HID and audio are free. `--hil-characterize` and `--hil-replay` accept an optional `--backend auto|native|dsx|udp` override.
+Close the GUI first so HID and audio are free. `--hil-characterize`, `--hil-fifo-stability`, and `--hil-replay` accept an optional `--backend auto|native|dsx|udp` override.
 
 ```powershell
 .\target\release\stagepulse.exe --self-check
@@ -67,9 +67,12 @@ Close the GUI first so HID and audio are free. `--hil-characterize` and `--hil-r
 .\target\release\stagepulse.exe --hil-dsx-verify
 .\target\release\stagepulse.exe --hil-characterize --backend native
 
+# 10x cold-start low-FIFO bounce repeatability + 30 s active haptics stability
+$recordingsDir = Join-Path $env:LOCALAPPDATA 'Detoii\StagePulse\data\recordings'
+.\target\release\stagepulse.exe --hil-fifo-stability 10 4 "$recordingsDir\hil_fifo_stability.csv" --backend native
+
 # Replay requires explicit paths. If you configured a custom folder,
 # set this variable to the Current folder shown in Recording & Replay instead.
-$recordingsDir = Join-Path $env:LOCALAPPDATA 'Detoii\StagePulse\data\recordings'
 .\target\release\stagepulse.exe --hil-replay "$recordingsDir\<file>.simrec" <start_s> <dur_s> "$recordingsDir\<out>.imu.csv" --backend native
 ```
 
@@ -104,7 +107,7 @@ Tagged releases (`v*.*.*`) build both artifacts automatically in `.github/workfl
 
 - `link.exe not found` / `LNK1181`: the C++ build tools workload is missing. Re-run the VS Build Tools installer.
 - Compiler/version errors: the current locked egui dependencies require Rust **1.95+**. Run `rustup update stable` and `rustup default stable`.
-- Haptics go silent in game: another app may hold the controller exclusively. Close DSX, Steam Input remapping, and DS4Windows — or, if running alongside DSX, see DSX backend setup below.
+- Haptics go silent or stay at `~86 ms` Shared-mode latency: another app may hold the controller exclusively, or Exclusive mode may be disabled. Close DSX (or turn DSX Audio-to-Haptics off), Steam Input remapping, and DS4Windows, and ensure **Allow applications to take exclusive control of this device** is enabled under Windows Sound Settings → Properties → Advanced for `~33 ms` WASAPI Exclusive Low-FIFO mode (otherwise StagePulse falls back to Shared mode).
 - Using DSX on Windows:
   - **`DSX v3 (DSX.Mod.v1)` / `Auto`:** Verified with Steam **DSX 3.2 Beta (`3.2.0.13+`, Steam `beta` branch)** with **Mod system (`use_mod_pipe`)** enabled in DSX.
   - **`DSX Legacy UDP (:6969)`:** Required for older DSX `3.1.x` builds (which do not expose `\\.\pipe\DSX.Mod.v1`); enable **Incoming UDP (`use_incoming_udp`)** in DSX.

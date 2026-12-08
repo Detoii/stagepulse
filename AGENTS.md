@@ -22,6 +22,8 @@ Cross-platform (Linux & Windows) Rust + `egui` procedural 4-ch DualSense / DualS
 
 ## Critical Hardware & Runtime Invariants
 - **PipeWire low-latency sizing (`crates/platform-io/src/audio.rs`):** Always use `buffer.requested()` (`pipewire` feature `v0_3_49`) so the callback writes 1 quantum (`5.33 ms` @ 256/48k) instead of overfilling the full buffer (`42.7 ms`).
+- **Windows WASAPI Exclusive + Low-FIFO bounce (`crates/platform-io/src/audio.rs`):** Prefer `AUDCLNT_SHAREMODE_EXCLUSIVE` (`I16` Quadraphonic, `144` fr / `3.0 ms`, MMCSS `Pro Audio`, COM MTA owned strictly on the audio worker thread) + `4 ms` silent fast-bounce (`DEFAULT_LOW_FIFO_BOUNCE_MS = 4`, `~33 ms` total latency), with automatic fallback to `cpal` Shared Mode (`48 kHz`, `~86 ms`) if Exclusive is disallowed or in use.
+- **Windows RBR UDP exclusivity (`crates/sim-telemetry/src/games/rbr_ngp.rs`):** `RbrNgpReceiver::bind` sets `SO_EXCLUSIVEADDRUSE` on Windows before binding `0.0.0.0:<port>` so conflicting `127.0.0.1:<port>` listeners fail cleanly instead of silently starving telemetry.
 - **Proton/Wine HID contention (`crates/platform-io/src/controller.rs`, `crates/app/src/runtime.rs`):** Proton-GE's `winedevice.exe` shares `/dev/hidraw` and periodically sends legacy DS4 rumble `(0, 0)`, which mutes USB audio haptics. Keep `pump_usb_audio_keepalive()` running at `<= 8 ms` with zero flags (`valid_flag0 = 0x00, valid_flag1 = 0x00`) so USB audio haptics stay locked open without disturbing adaptive triggers or LEDs.
 - **Trigger pacing (`crates/platform-io/src/controller.rs`):** Keep vibration-to-vibration parameter updates paced `>= 24 ms` so DualSense firmware does not reset the trigger actuator phase mid-cycle.
 - **Impact peak latching (`AudioMetersAtomic::latch_impacts` / `take_latched_impacts`):** Always latch 720 Hz impact peaks between the engine thread and the audio callback so 1–2 tick rut/curb spikes are never overwritten before synthesis.
@@ -41,6 +43,7 @@ cargo build --release --bin stagepulse
 stagepulse --self-check
 stagepulse --hil-dsx-verify
 stagepulse --hil-characterize --backend native
+stagepulse --hil-fifo-stability 10 4 "<absolute-recordings-dir>/hil_fifo_stability.csv" --backend native
 stagepulse --hil-replay "<absolute-recordings-dir>/<file>.simrec" <start_s> <dur_s> "<absolute-recordings-dir>/<out>.imu.csv" --backend native
 ```
 

@@ -948,27 +948,31 @@ mod tests {
         }
         let server = UdpSocket::bind("127.0.0.1:0").unwrap();
         server
-            .set_read_timeout(Some(Duration::from_millis(500)))
+            .set_read_timeout(Some(Duration::from_millis(50)))
             .unwrap();
         let port = server.local_addr().unwrap().port();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop_server);
         let srv_handle = thread::spawn(move || {
             let mut buf = [0u8; 4096];
-            if let Ok((_n, peer)) = server.recv_from(&mut buf) {
-                let reply = br#"{
-                  "Status": "DSX Received Instructions",
-                  "isControllerConnected": true,
-                  "BatteryLevel": 90,
-                  "Devices": [{
-                    "Index": 0,
-                    "DeviceType": "DualSense",
-                    "ConnectionType": "USB",
-                    "BatteryLevel": 90,
-                    "IsSupportAT": true,
-                    "IsSupportHaptics": true
-                  }],
-                  "Diagnostics": []
-                }"#;
-                let _ = server.send_to(reply, peer);
+            while !stop_flag.load(Ordering::Relaxed) {
+                if let Ok((_n, peer)) = server.recv_from(&mut buf) {
+                    let reply = br#"{
+                      "Status": "DSX Received Instructions",
+                      "isControllerConnected": true,
+                      "BatteryLevel": 90,
+                      "Devices": [{
+                        "Index": 0,
+                        "DeviceType": "DualSense",
+                        "ConnectionType": "USB",
+                        "BatteryLevel": 90,
+                        "IsSupportAT": true,
+                        "IsSupportHaptics": true
+                      }],
+                      "Diagnostics": []
+                    }"#;
+                    let _ = server.send_to(reply, peer);
+                }
             }
         });
 
@@ -989,6 +993,7 @@ mod tests {
         assert_eq!(runtime.status.backend, ActiveBackend::DsxLegacyUdp);
         assert_eq!(runtime.status.battery_pct, 90);
         assert!(!runtime.status.is_bluetooth);
+        stop_server.store(true, Ordering::SeqCst);
         srv_handle.join().unwrap();
     }
 }

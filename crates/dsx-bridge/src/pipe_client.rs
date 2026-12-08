@@ -63,6 +63,51 @@ pub fn detect_dsx_proxy_active() -> bool {
     }
 }
 
+fn is_dsx_process_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "dsx.exe" | "dualsensex.exe" | "dsx" | "dsx-linux" | "dualsensex"
+    )
+}
+
+/// Returns `true` when a DSX desktop process (`DSX.exe`, `DualSenseX.exe`, or Linux `dsx`)
+/// is running locally, even if its `DSX.Mod.v1` pipe or Legacy UDP server is disabled.
+pub fn detect_dsx_process_running() -> bool {
+    #[cfg(windows)]
+    {
+        win_pipe::dsx_process_running()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let pid_str = file_name.to_string_lossy();
+            if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm"))
+                && is_dsx_process_name(&comm)
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Returns `true` when DSX is active locally via mod pipe/socket, Linux proxy, or process.
+pub fn detect_dsx_running() -> bool {
+    detect_dsx_endpoint_available() || detect_dsx_proxy_active() || detect_dsx_process_running()
+}
+
 /// Writes a `DSX.Mod.v1` length-prefixed JSON frame (`u32 LE` + UTF-8 JSON bytes).
 pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), DsxError> {
     if payload.is_empty() || payload.len() > MAX_PAYLOAD_LEN {
@@ -269,6 +314,22 @@ mod win_pipe {
     const WAIT_OBJECT_0: Dword = 0;
     const ERROR_SEM_TIMEOUT: Dword = 121;
     const ERROR_IO_PENDING: Dword = 997;
+    const TH32CS_SNAPPROCESS: Dword = 0x0000_0002;
+    const MAX_PATH: usize = 260;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: Dword,
+        cnt_usage: Dword,
+        th32_process_id: Dword,
+        th32_default_heap_id: usize,
+        th32_module_id: Dword,
+        cnt_threads: Dword,
+        th32_parent_process_id: Dword,
+        pc_pri_class_base: i32,
+        dw_flags: Dword,
+        sz_exe_file: [u16; MAX_PATH],
+    }
 
     #[repr(C)]
     struct Overlapped {
@@ -322,6 +383,48 @@ mod win_pipe {
         fn CancelIoEx(h_file: Handle, lp_overlapped: *const Overlapped) -> Bool;
         fn CloseHandle(h_object: Handle) -> Bool;
         fn GetLastError() -> Dword;
+        fn CreateToolhelp32Snapshot(dw_flags: Dword, th32_process_id: Dword) -> Handle;
+        fn Process32FirstW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> Bool;
+        fn Process32NextW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> Bool;
+    }
+
+    pub fn dsx_process_running() -> bool {
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return false;
+        }
+        let mut entry = ProcessEntry32W {
+            dw_size: std::mem::size_of::<ProcessEntry32W>() as Dword,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0; MAX_PATH],
+        };
+        let mut found = false;
+        if unsafe { Process32FirstW(snap, &raw mut entry) } != 0 {
+            loop {
+                let len = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(MAX_PATH);
+                let exe = String::from_utf16_lossy(&entry.sz_exe_file[..len]);
+                if super::is_dsx_process_name(&exe) {
+                    found = true;
+                    break;
+                }
+                if unsafe { Process32NextW(snap, &raw mut entry) } == 0 {
+                    break;
+                }
+            }
+        }
+        unsafe { CloseHandle(snap) };
+        found
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -506,5 +609,15 @@ mod tests {
             write_frame(&mut wire, &huge),
             Err(DsxError::InvalidFrameLength(_))
         ));
+    }
+
+    #[test]
+    fn dsx_process_name_matcher_recognizes_known_binaries() {
+        assert!(is_dsx_process_name("DSX.exe"));
+        assert!(is_dsx_process_name("dsx.exe"));
+        assert!(is_dsx_process_name("DualSenseX.exe"));
+        assert!(is_dsx_process_name("dsx-linux\n"));
+        assert!(!is_dsx_process_name("stagepulse.exe"));
+        assert!(!is_dsx_process_name("notepad.exe"));
     }
 }

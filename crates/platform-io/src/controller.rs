@@ -9,7 +9,7 @@ use dsx_bridge::{
     DsxLegacyUdpClient, DsxV3Client, Instruction, ServerResponse, TriggerSide,
     build_haptics_preset, build_haptics_stop, build_player_led, build_rgb, build_status,
     build_trigger_effect, candidate_dsx_udp_ports, detect_dsx_endpoint_available,
-    detect_dsx_proxy_active,
+    detect_dsx_process_running, detect_dsx_proxy_active, detect_dsx_running,
 };
 use dualsense_proto::{
     BusType, ControllerModel, InputFeedback, OutputState, PlayerLeds, RgbColor, SONY_VID,
@@ -98,10 +98,19 @@ pub struct ControllerStatus {
     pub is_bluetooth: bool,
     pub dsx_proxy_detected: bool,
     pub dsx_socket_detected: bool,
+    pub dsx_process_detected: bool,
+    pub native_leds_yielded_to_dsx: bool,
     pub left_trigger: TriggerEffect,
     pub right_trigger: TriggerEffect,
     pub latest_imu_mag: Option<f32>,
     pub diagnostics: Vec<String>,
+}
+
+impl ControllerStatus {
+    /// Returns `true` when any local DSX signal (mod pipe/socket, proxy, or process) is active.
+    pub fn dsx_active(&self) -> bool {
+        self.dsx_proxy_detected || self.dsx_socket_detected || self.dsx_process_detected
+    }
 }
 
 struct NativeHandle {
@@ -139,6 +148,9 @@ pub struct ControllerRuntime {
     last_l2: TriggerEffect,
     last_r2: TriggerEffect,
     last_dsx_haptic_active: bool,
+    native_lightbar_owned: bool,
+    native_player_leds_owned: bool,
+    dsx_player_leds_owned: bool,
     dsx_udp_controller_index: i32,
     consecutive_udp_timeouts: u8,
     pub status: ControllerStatus,
@@ -158,6 +170,9 @@ impl Default for ControllerRuntime {
             last_l2: TriggerEffect::Off,
             last_r2: TriggerEffect::Off,
             last_dsx_haptic_active: false,
+            native_lightbar_owned: false,
+            native_player_leds_owned: false,
+            dsx_player_leds_owned: false,
             dsx_udp_controller_index: 0,
             consecutive_udp_timeouts: 0,
             status: ControllerStatus::default(),
@@ -180,8 +195,13 @@ impl ControllerRuntime {
     pub fn disconnect_cleanly(&mut self) {
         match &mut self.backend {
             ConnectedBackend::Native(h) => {
+                let dsx_active = self.status.dsx_active() || detect_dsx_running();
                 let reset = OutputState {
                     usb_audio_haptics: h.bus == BusType::Usb,
+                    lightbar: (self.native_lightbar_owned && !dsx_active)
+                        .then_some(RgbColor::new(0, 40, 180)),
+                    player_leds: (self.native_player_leds_owned && !dsx_active)
+                        .then_some(PlayerLeds::Off),
                     ..Default::default()
                 };
                 let _ = write_native_report(h, &reset);
@@ -205,7 +225,11 @@ impl ControllerRuntime {
         self.imu_tap = None;
         self.status.backend = ActiveBackend::Disconnected;
         self.status.is_bluetooth = false;
+        self.status.native_leds_yielded_to_dsx = false;
         self.last_dsx_haptic_active = false;
+        self.native_lightbar_owned = false;
+        self.native_player_leds_owned = false;
+        self.dsx_player_leds_owned = false;
         self.dsx_udp_controller_index = 0;
         self.consecutive_udp_timeouts = 0;
     }
@@ -278,9 +302,7 @@ impl ControllerRuntime {
         flash_phase_on: bool,
     ) {
         if self.last_dsx_probe.elapsed() >= Duration::from_secs(2) {
-            self.last_dsx_probe = Instant::now();
-            self.status.dsx_proxy_detected = detect_dsx_proxy_active();
-            self.status.dsx_socket_detected = detect_dsx_endpoint_available();
+            self.refresh_dsx_detection();
         }
 
         if self.current_pref != ctrl_cfg.preference {
@@ -323,6 +345,22 @@ impl ControllerRuntime {
                     self.status.latest_imu_mag = Some(fb.accel_magnitude());
                 }
 
+                let dsx_active = self.status.dsx_active();
+                let (native_lightbar, native_player_leds, yielded_to_dsx) = resolve_native_leds(
+                    &ctrl_cfg.leds,
+                    dsx_active,
+                    rgb,
+                    player_leds,
+                    &mut self.native_lightbar_owned,
+                    &mut self.native_player_leds_owned,
+                );
+                self.status.native_leds_yielded_to_dsx = yielded_to_dsx;
+                update_native_dsx_diagnostics(
+                    &mut self.status.diagnostics,
+                    dsx_active,
+                    yielded_to_dsx,
+                );
+
                 let is_usb = h.bus == BusType::Usb;
                 let (m_left, m_right) = if is_usb {
                     (0, 0)
@@ -337,15 +375,13 @@ impl ControllerRuntime {
                         motor_right: m_right,
                         left_trigger: l2,
                         right_trigger: r2,
-                        lightbar: rgb,
-                        player_leds,
+                        lightbar: native_lightbar,
+                        player_leds: native_player_leds,
                         led_brightness: ctrl_cfg.leds.brightness,
                     };
                     if let Err(e) = write_native_report(h, &out) {
                         warn!("Native HID write failed: {e}");
-                        self.backend = ConnectedBackend::None;
-                        self.status.backend = ActiveBackend::Disconnected;
-                        self.status.diagnostics = vec![format!("HID disconnected: {e}")];
+                        self.mark_disconnected(vec![format!("HID disconnected: {e}")]);
                         return;
                     }
                     self.last_l2 = l2;
@@ -370,6 +406,7 @@ impl ControllerRuntime {
                 let can_send_haptic = client.can_send_haptic_or_rumble();
                 let instrs = build_dsx_instructions(
                     &mut self.last_dsx_haptic_active,
+                    &mut self.dsx_player_leds_owned,
                     -1,
                     send_triggers_leds,
                     need_keepalive,
@@ -419,6 +456,7 @@ impl ControllerRuntime {
                 let ctrl_idx = self.dsx_udp_controller_index;
                 let instrs = build_dsx_instructions(
                     &mut self.last_dsx_haptic_active,
+                    &mut self.dsx_player_leds_owned,
                     ctrl_idx,
                     send_triggers_leds,
                     need_keepalive,
@@ -522,13 +560,24 @@ impl ControllerRuntime {
         dev_index
     }
 
+    fn refresh_dsx_detection(&mut self) {
+        self.last_dsx_probe = Instant::now();
+        self.status.dsx_proxy_detected = detect_dsx_proxy_active();
+        self.status.dsx_socket_detected = detect_dsx_endpoint_available();
+        self.status.dsx_process_detected = detect_dsx_process_running();
+    }
+
     fn mark_disconnected(&mut self, diagnostics: Vec<String>) {
         self.backend = ConnectedBackend::None;
         self.imu_tap = None;
         self.status.backend = ActiveBackend::Disconnected;
         self.status.is_bluetooth = false;
+        self.status.native_leds_yielded_to_dsx = false;
         self.status.diagnostics = diagnostics;
         self.last_dsx_haptic_active = false;
+        self.native_lightbar_owned = false;
+        self.native_player_leds_owned = false;
+        self.dsx_player_leds_owned = false;
         self.dsx_udp_controller_index = 0;
         self.consecutive_udp_timeouts = 0;
     }
@@ -644,8 +693,12 @@ impl ControllerRuntime {
         let Some((device, model, bus)) = open_dualsense_hid() else {
             return false;
         };
+        self.refresh_dsx_detection();
         info!("Connected native {} via {:?}", model.display_name(), bus);
         self.imu_tap = None;
+        self.native_lightbar_owned = false;
+        self.native_player_leds_owned = false;
+        self.status.native_leds_yielded_to_dsx = false;
         self.status.model_name = model.display_name().to_string();
         self.status.is_bluetooth = bus == BusType::Bluetooth;
         self.status.backend = if bus == BusType::Usb {
@@ -669,9 +722,74 @@ impl Drop for ControllerRuntime {
     }
 }
 
+/// Decides whether Native HID reports should write lightbar / player LEDs or omit their
+/// `valid_flag1`/`valid_flag2` control bits so DSX (or controller defaults) stay undisturbed.
+fn resolve_native_leds(
+    cfg: &LedConfig,
+    dsx_active: bool,
+    rgb: RgbColor,
+    player_leds: PlayerLeds,
+    lightbar_owned: &mut bool,
+    player_leds_owned: &mut bool,
+) -> (Option<RgbColor>, Option<PlayerLeds>, bool) {
+    if dsx_active && cfg.yield_when_dsx_active {
+        *lightbar_owned = false;
+        *player_leds_owned = false;
+        return (None, None, true);
+    }
+    if !cfg.enabled {
+        let lb = if *lightbar_owned {
+            *lightbar_owned = false;
+            Some(RgbColor::new(0, 0, 0))
+        } else {
+            None
+        };
+        let pl = if *player_leds_owned {
+            *player_leds_owned = false;
+            Some(PlayerLeds::Off)
+        } else {
+            None
+        };
+        return (lb, pl, false);
+    }
+
+    *lightbar_owned = true;
+    let pl = if cfg.player_leds_rpm_bar {
+        *player_leds_owned = true;
+        Some(player_leds)
+    } else if *player_leds_owned {
+        *player_leds_owned = false;
+        Some(PlayerLeds::Off)
+    } else {
+        None
+    };
+    (Some(rgb), pl, false)
+}
+
+fn update_native_dsx_diagnostics(
+    diagnostics: &mut Vec<String>,
+    dsx_active: bool,
+    yielded_to_dsx: bool,
+) {
+    const YIELD_MSG: &str = "DSX is running alongside Native Direct — Native LED updates are paused to prevent flickering. Switch Backend to Auto / DSX v3 or close DSX for StagePulse shift lights.";
+    const FIGHT_MSG: &str = "DSX is running alongside Native Direct with LED yielding disabled — both apps may write controller LEDs and cause flickering.";
+
+    if !dsx_active {
+        diagnostics.retain(|d| d != YIELD_MSG && d != FIGHT_MSG);
+        return;
+    }
+    let msg = if yielded_to_dsx { YIELD_MSG } else { FIGHT_MSG };
+    if diagnostics.len() == 1 && diagnostics[0] == msg {
+        return;
+    }
+    diagnostics.retain(|d| d != YIELD_MSG && d != FIGHT_MSG);
+    diagnostics.push(msg.to_string());
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_dsx_instructions(
     last_dsx_haptic_active: &mut bool,
+    dsx_player_leds_owned: &mut bool,
     ctrl_idx: i32,
     send_triggers_leds: bool,
     send_status: bool,
@@ -699,7 +817,13 @@ fn build_dsx_instructions(
                 _ => 60,
             };
             instrs.push(build_rgb(ctrl_idx, rgb, bright));
-            instrs.push(build_player_led(ctrl_idx, player_leds));
+            if ctrl_cfg.leds.player_leds_rpm_bar {
+                instrs.push(build_player_led(ctrl_idx, player_leds));
+                *dsx_player_leds_owned = true;
+            } else if *dsx_player_leds_owned {
+                instrs.push(build_player_led(ctrl_idx, PlayerLeds::Off));
+                *dsx_player_leds_owned = false;
+            }
         }
     }
 
@@ -992,5 +1116,75 @@ mod tests {
         assert!(!runtime.status.is_bluetooth);
         stop_server.store(true, Ordering::SeqCst);
         srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn native_leds_yield_to_dsx_and_omit_flags_when_disabled() {
+        let rgb = RgbColor::new(0, 210, 90);
+        let p_leds = PlayerLeds::Three;
+        let mut lb_owned = false;
+        let mut pl_owned = false;
+
+        // 1. DSX absent + enabled -> takes ownership of lightbar and player LEDs
+        let mut cfg = LedConfig::default();
+        assert_eq!(
+            resolve_native_leds(&cfg, false, rgb, p_leds, &mut lb_owned, &mut pl_owned),
+            (Some(rgb), Some(p_leds), false)
+        );
+        assert!(lb_owned && pl_owned);
+
+        // 2. DSX starts -> immediately yields without sending a blanking frame
+        assert_eq!(
+            resolve_native_leds(&cfg, true, rgb, p_leds, &mut lb_owned, &mut pl_owned),
+            (None, None, true)
+        );
+        assert!(!lb_owned && !pl_owned);
+
+        // 3. Opting out of DSX yield allows native LEDs again
+        cfg.yield_when_dsx_active = false;
+        assert_eq!(
+            resolve_native_leds(&cfg, true, rgb, p_leds, &mut lb_owned, &mut pl_owned),
+            (Some(rgb), Some(p_leds), false)
+        );
+        assert!(lb_owned && pl_owned);
+
+        // 4. Disabling player_leds_rpm_bar clears once then omits PlayerLeds
+        cfg.player_leds_rpm_bar = false;
+        assert_eq!(
+            resolve_native_leds(&cfg, false, rgb, p_leds, &mut lb_owned, &mut pl_owned),
+            (Some(rgb), Some(PlayerLeds::Off), false)
+        );
+        assert!(!pl_owned);
+        assert_eq!(
+            resolve_native_leds(&cfg, false, rgb, p_leds, &mut lb_owned, &mut pl_owned),
+            (Some(rgb), None, false)
+        );
+
+        // 5. Disabling LEDs clears owned lightbar once then omits all LEDs
+        cfg.enabled = false;
+        assert_eq!(
+            resolve_native_leds(&cfg, false, rgb, p_leds, &mut lb_owned, &mut pl_owned),
+            (Some(RgbColor::new(0, 0, 0)), None, false)
+        );
+        assert!(!lb_owned);
+        assert_eq!(
+            resolve_native_leds(&cfg, false, rgb, p_leds, &mut lb_owned, &mut pl_owned),
+            (None, None, false)
+        );
+    }
+
+    #[test]
+    fn native_dsx_diagnostics_update_and_clear_cleanly() {
+        let mut diags = Vec::new();
+        update_native_dsx_diagnostics(&mut diags, true, true);
+        assert_eq!(diags.len(), 1);
+        assert!(diags[0].contains("paused"));
+
+        update_native_dsx_diagnostics(&mut diags, true, false);
+        assert_eq!(diags.len(), 1);
+        assert!(diags[0].contains("yielding disabled"));
+
+        update_native_dsx_diagnostics(&mut diags, false, false);
+        assert!(diags.is_empty());
     }
 }

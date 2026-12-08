@@ -14,7 +14,8 @@ pub use models::{
     build_trigger_effect,
 };
 pub use pipe_client::{
-    DsxV3Client, detect_dsx_endpoint_available, detect_dsx_linux_socket, detect_dsx_proxy_active,
+    DsxV3Client, detect_dsx_endpoint_available, detect_dsx_linux_socket,
+    detect_dsx_process_running, detect_dsx_proxy_active, detect_dsx_running,
     detect_dsx_windows_pipe,
 };
 pub use udp_client::{

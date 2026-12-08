@@ -300,7 +300,7 @@ pub fn draw_main_panel(
                     draw_live_telemetry_tab(ui, hud_cfg, view, &mut actions);
                 }
                 MainTab::TactileTuning => {
-                    draw_tuning_tab(ui, haptic_cfg, ctrl_cfg, &mut actions);
+                    draw_tuning_tab(ui, haptic_cfg, ctrl_cfg, view.controller, &mut actions);
                 }
                 MainTab::BenchCalibration => {
                     draw_bench_tab(ui, view, &mut actions);
@@ -632,6 +632,7 @@ fn draw_tuning_tab(
     ui: &mut Ui,
     haptic_cfg: &mut HapticConfig,
     ctrl_cfg: &mut ControllerConfig,
+    controller: &ControllerStatus,
     _actions: &mut Vec<AppAction>,
 ) {
     // Quick-load starting presets (clear live vs. saved semantics)
@@ -782,10 +783,23 @@ fn draw_tuning_tab(
 
         cols[1].space_group();
         cols[1].card("RPM Shift Lightbar & Player LEDs", |ui| {
+            if controller.native_leds_yielded_to_dsx {
+                ui.callout(
+                    CalloutKind::Info,
+                    "Yielded to DSX while Native backend is active (prevents LED bar & touchpad indicator flickering). Switch Backend to Auto / DSX v3 or close DSX for StagePulse shift lights.",
+                );
+            }
             ui.toggle_switch(&mut ctrl_cfg.leds.enabled, "Enable Lightbar Shift Lights");
             ui.toggle_switch(
                 &mut ctrl_cfg.leds.player_leds_rpm_bar,
                 "Progressive 5-LED Touchpad RPM Bar",
+            );
+            ui.checkbox(
+                &mut ctrl_cfg.leds.yield_when_dsx_active,
+                "Yield Native LEDs to DSX when DSX is open",
+            )
+            .on_hover_text(
+                "Prevents lightbar and touchpad player-LED flickering when DSX and StagePulse Native Direct are open simultaneously.",
             );
             ui.wide_slider(
                 "Yellow RPM Threshold",
@@ -1226,14 +1240,33 @@ fn draw_diagnostics_tab(
                 &mut ctrl_cfg.dsx_mod_haptics_fallback,
                 "Use DSX Type=10 Haptics when 4-ch USB audio is unavailable (BT)",
             );
+            if matches!(
+                view.controller.backend,
+                ActiveBackend::NativeUsb | ActiveBackend::NativeBluetoothFallback
+            ) && view.controller.dsx_active()
+            {
+                if view.controller.native_leds_yielded_to_dsx {
+                    ui.callout(
+                        CalloutKind::Info,
+                        "DSX is open alongside Native Direct — StagePulse is yielding LED bar & touchpad indicators to DSX to prevent flickering. Switch Backend to Auto / DSX v3 or close DSX for native shift lights.",
+                    );
+                } else {
+                    ui.callout(
+                        CalloutKind::Warning,
+                        "DSX is open alongside Native Direct with LED yielding disabled — both apps may write controller LEDs and cause flickering.",
+                    );
+                }
+            }
             #[cfg(target_os = "windows")]
             ui.muted_label(&format!(
-                "DSX Mod Pipe (DSX.Mod.v1): {}",
+                "DSX Running: {} · DSX Mod Pipe (DSX.Mod.v1): {}",
+                if view.controller.dsx_active() { "Yes" } else { "No" },
                 if view.controller.dsx_socket_detected { "Yes" } else { "No" }
             ));
             #[cfg(not(target_os = "windows"))]
             ui.muted_label(&format!(
-                "DSX Linux Socket: {} · DSX Proxy Active: {}",
+                "DSX Running: {} · DSX Linux Socket: {} · DSX Proxy Active: {}",
+                if view.controller.dsx_active() { "Yes" } else { "No" },
                 if view.controller.dsx_socket_detected { "Yes" } else { "No" },
                 if view.controller.dsx_proxy_detected { "Yes" } else { "No" }
             ));

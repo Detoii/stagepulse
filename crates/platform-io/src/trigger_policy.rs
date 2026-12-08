@@ -86,10 +86,19 @@ impl Default for TriggerConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LedConfig {
     pub enabled: bool,
     pub player_leds_rpm_bar: bool,
+    /// When using the Native HID backend while DSX is also running, pause Native LED writes
+    /// so StagePulse and DSX do not fight over the lightbar and touchpad player indicators.
+    #[serde(default = "default_true")]
+    pub yield_when_dsx_active: bool,
     pub brightness: u8, // 0=high, 1=med, 2=low
     pub yellow_rpm_pct: f32,
     pub red_rpm_pct: f32,
@@ -101,6 +110,7 @@ impl Default for LedConfig {
         Self {
             enabled: true,
             player_leds_rpm_bar: true,
+            yield_when_dsx_active: true,
             brightness: 0,
             yellow_rpm_pct: 0.75,
             red_rpm_pct: 0.90,

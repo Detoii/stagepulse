@@ -61,9 +61,13 @@ pub struct OutputState {
     pub motor_right: u8,
     pub left_trigger: TriggerEffect,
     pub right_trigger: TriggerEffect,
-    pub lightbar: RgbColor,
-    pub player_leds: PlayerLeds,
-    /// `0` = high, `1` = medium, `2` = low.
+    /// When `None`, `LIGHTBAR_CONTROL_ENABLE` and `LIGHTBAR_SETUP_CONTROL_ENABLE` are left clear
+    /// so external owners (e.g. DSX) or controller defaults are not overwritten.
+    pub lightbar: Option<RgbColor>,
+    /// When `None`, `PLAYER_INDICATOR_CONTROL_ENABLE` is left clear so touchpad player LEDs
+    /// are not overwritten.
+    pub player_leds: Option<PlayerLeds>,
+    /// `0` = high, `1` = medium, `2` = low (applied only when `lightbar` or `player_leds` is `Some`).
     pub led_brightness: u8,
 }
 
@@ -75,8 +79,8 @@ impl Default for OutputState {
             motor_right: 0,
             left_trigger: TriggerEffect::Off,
             right_trigger: TriggerEffect::Off,
-            lightbar: RgbColor::new(0, 40, 180),
-            player_leds: PlayerLeds::Off,
+            lightbar: Some(RgbColor::new(0, 40, 180)),
+            player_leds: Some(PlayerLeds::Off),
             led_brightness: 0,
         }
     }
@@ -89,8 +93,17 @@ fn write_common_payload(common: &mut [u8; 47], state: &OutputState) {
     // Bits 0 & 1 set (0xFF) = enable legacy rumble emulation (Native Bluetooth fallback).
     common[0] = if state.usb_audio_haptics { 0xFC } else { 0xFF };
 
-    // Byte 1: valid_flag1 (0x57 = mic/audio/LED/lightbar/player_leds valid)
-    common[1] = 0x57;
+    // Byte 1: valid_flag1
+    // Keep power_save_control (0x02) + audio/haptics flag (0x40), never clobber mic mute LED (0x01),
+    // and only enable lightbar (0x04) / player LEDs (0x10) when explicitly provided.
+    let mut valid_flag1 = 0x42u8;
+    if state.lightbar.is_some() {
+        valid_flag1 |= 0x04;
+    }
+    if state.player_leds.is_some() {
+        valid_flag1 |= 0x10;
+    }
+    common[1] = valid_flag1;
 
     // Bytes 2..=3: legacy DS4 compatibility motors
     common[2] = if state.usb_audio_haptics {
@@ -127,19 +140,26 @@ fn write_common_payload(common: &mut [u8; 47], state: &OutputState) {
     // Byte 37: audio_control2
     common[37] = 0x00;
 
-    // Byte 38: valid_flag2 (0x02 = lightbar_setup valid, 0x01 = led_brightness valid)
-    common[38] = 0x03;
-
-    // Byte 41: lightbar_setup (0x02 = light on without fade-out)
-    common[41] = 0x02;
-    // Byte 42: led_brightness (0 = high, 1 = medium, 2 = low)
-    common[42] = state.led_brightness.min(2);
-    // Byte 43: player_leds (bit 5 = instant update without fade)
-    common[43] = state.player_leds.bitmask() | 0x20;
-    // Bytes 44..=46: lightbar RGB
-    common[44] = state.lightbar.r;
-    common[45] = state.lightbar.g;
-    common[46] = state.lightbar.b;
+    // Byte 38: valid_flag2 (0x01 = led_brightness valid, 0x02 = lightbar_setup valid)
+    let mut valid_flag2 = 0x00u8;
+    if state.lightbar.is_some() || state.player_leds.is_some() {
+        valid_flag2 |= 0x01;
+        common[42] = state.led_brightness.min(2);
+    }
+    if let Some(rgb) = state.lightbar {
+        valid_flag2 |= 0x02;
+        // Byte 41: lightbar_setup (0x02 = light on without fade-out)
+        common[41] = 0x02;
+        // Bytes 44..=46: lightbar RGB
+        common[44] = rgb.r;
+        common[45] = rgb.g;
+        common[46] = rgb.b;
+    }
+    if let Some(player_leds) = state.player_leds {
+        // Byte 43: player_leds (bit 5 = instant update without fade)
+        common[43] = player_leds.bitmask() | 0x20;
+    }
+    common[38] = valid_flag2;
 }
 
 /// Builds a 63-byte USB HID Output Report `0x02`.
@@ -187,8 +207,8 @@ mod tests {
                 frequency: 24,
             },
             right_trigger: TriggerEffect::Off,
-            lightbar: RgbColor::new(10, 200, 255),
-            player_leds: PlayerLeds::Three,
+            lightbar: Some(RgbColor::new(10, 200, 255)),
+            player_leds: Some(PlayerLeds::Three),
             led_brightness: 0,
         };
         let r = build_usb_report(&state);
@@ -197,7 +217,10 @@ mod tests {
             r[1], 0xFC,
             "valid_flag0 must clear bits 0..1 for USB audio haptics"
         );
-        assert_eq!(r[2], 0x57);
+        assert_eq!(
+            r[2], 0x56,
+            "lightbar (0x04) + player_leds (0x10) without mic mute (0x01)"
+        );
         assert_eq!(
             r[3], 0,
             "legacy right motor suppressed in audio haptics mode"
@@ -214,8 +237,47 @@ mod tests {
         assert_eq!(r[22], 0x26, "L2 Vibration at byte 22");
         assert_eq!(r[31], 24, "L2 frequency at byte 31");
         assert_eq!(r[37], 0x00, "full power reduction byte");
+        assert_eq!(
+            r[39], 0x03,
+            "valid_flag2 enables brightness + lightbar setup"
+        );
         assert_eq!(r[44], 0x15 | 0x20, "player LEDs");
         assert_eq!([r[45], r[46], r[47]], [10, 200, 255]);
+    }
+
+    #[test]
+    fn usb_report_omits_led_control_flags_when_yielded() {
+        let state = OutputState {
+            usb_audio_haptics: true,
+            lightbar: None,
+            player_leds: None,
+            ..Default::default()
+        };
+        let r = build_usb_report(&state);
+        assert_eq!(r[1], 0xFC);
+        assert_eq!(
+            r[2] & 0x1D,
+            0,
+            "mic mute (0x01), lightbar (0x04), release (0x08), and player_leds (0x10) must be clear"
+        );
+        assert_eq!(
+            r[39], 0x00,
+            "valid_flag2 must not alter LED brightness or lightbar setup"
+        );
+
+        let lightbar_only = OutputState {
+            lightbar: Some(RgbColor::new(10, 20, 30)),
+            player_leds: None,
+            ..Default::default()
+        };
+        let r2 = build_usb_report(&lightbar_only);
+        assert_eq!(r2[2] & 0x04, 0x04);
+        assert_eq!(
+            r2[2] & 0x10,
+            0x00,
+            "player_leds flag must stay clear when omitted"
+        );
+        assert_eq!(r2[39], 0x03);
     }
 
     #[test]

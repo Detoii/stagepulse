@@ -1150,6 +1150,14 @@ fn run_self_check() {
     println!("============================================");
 
     // 1. DSX.Mod.v1 live probe (read-only GetDSXStatus)
+    println!(
+        "DSX process running    : {}",
+        if dsx_bridge::detect_dsx_process_running() {
+            "yes"
+        } else {
+            "no"
+        }
+    );
     #[cfg(target_os = "windows")]
     println!(
         "DSX Windows mod pipe   : {}",

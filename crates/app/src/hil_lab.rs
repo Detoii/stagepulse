@@ -67,11 +67,12 @@ impl LabRig {
         imu_buf.clear();
 
         println!(
-            "HIL Lab Rig Ready: backend={:?}, audio={} ({} Hz, {} ch)",
+            "HIL Lab Rig Ready: backend={:?}, audio={} ({} Hz, {} ch, {})",
             controller.status.backend,
             audio.health.device_name,
             audio.health.sample_rate,
-            audio.health.channels
+            audio.health.channels,
+            audio.health.format_label
         );
 
         Self {
@@ -546,9 +547,17 @@ fn read_alsa_status(card: u32) -> AlsaStatusSample {
 /// reliably drains the DualSense Edge's ~46 ms cold USB FIFO down to the safe ~20-28 ms low-FIFO zone
 /// (~32-40 ms total end-to-end latency) and holds that lock with zero drift/underrun over 20 s of
 /// continuous active rally haptics.
-pub fn run_fifo_bounce_stability_test(trials: usize, pre_suspend_sleep_ms: u64, out_csv: &str) {
+pub fn run_fifo_bounce_stability_test(
+    trials: usize,
+    pre_suspend_sleep_ms: u64,
+    out_csv: &str,
+    backend_override: Option<BackendPreference>,
+) {
     let mut cfg = AppConfig::load();
     cfg.controller.triggers.enabled = false;
+    if let Some(pref) = backend_override {
+        cfg.controller.preference = pref;
+    }
 
     let alsa_card = find_dualsense_alsa_card();
     println!(
@@ -756,11 +765,11 @@ pub fn run_fifo_bounce_stability_test(trials: usize, pre_suspend_sleep_ms: u64, 
                 keepalive(&mut controller, &mut last_ctrl_tick, &mut imu_buf, &cfg);
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let cold_wait = Instant::now();
-            while cold_wait.elapsed() < Duration::from_millis(260) {
-                keepalive(&mut controller, &mut last_ctrl_tick, &mut imu_buf, &cfg);
-                std::thread::sleep(Duration::from_millis(2));
-            }
+        }
+        let cold_wait = Instant::now();
+        while cold_wait.elapsed() < Duration::from_millis(260) {
+            keepalive(&mut controller, &mut last_ctrl_tick, &mut imu_buf, &cfg);
+            std::thread::sleep(Duration::from_millis(2));
         }
 
         // 1. Production `audio.start()` (includes automatic silent low-FIFO fast-bounce!)

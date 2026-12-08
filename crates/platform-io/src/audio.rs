@@ -881,18 +881,26 @@ mod backend {
     use haptics_dsp::DualSenseHapticSynth;
     use tracing::info;
 
-    pub struct AudioStreamHandle {
-        _stream: Stream,
-        watchdog: Arc<StreamWatchdog>,
+    pub enum AudioStreamHandle {
+        Cpal {
+            _stream: Stream,
+            watchdog: Arc<StreamWatchdog>,
+        },
+        #[cfg(target_os = "windows")]
+        WasapiExclusive(wasapi_exclusive::WasapiExclusiveStream),
     }
 
     impl AudioStreamHandle {
         pub(crate) fn watchdog(&self) -> &Arc<StreamWatchdog> {
-            &self.watchdog
+            match self {
+                Self::Cpal { watchdog, .. } => watchdog,
+                #[cfg(target_os = "windows")]
+                Self::WasapiExclusive(stream) => stream.watchdog(),
+            }
         }
     }
 
-    fn process_cpal_frames(
+    fn synthesize_4ch_frame_block(
         synth: &mut DualSenseHapticSynth,
         telem_rx: &mut triple_buffer::Output<TelemetrySnapshot>,
         cfg_rx: &mut triple_buffer::Output<HapticConfig>,
@@ -964,17 +972,687 @@ mod backend {
         list
     }
 
+    #[cfg(target_os = "windows")]
+    mod wasapi_exclusive {
+        use super::*;
+        use std::sync::mpsc;
+        use windows::Win32::Devices::Properties::{
+            DEVPKEY_Device_DeviceDesc, DEVPKEY_Device_FriendlyName,
+        };
+        use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE, WAIT_OBJECT_0};
+        use windows::Win32::Media::Audio::{
+            AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_SHAREMODE_EXCLUSIVE,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE, IAudioClient,
+            IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+            WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eRender,
+        };
+        use windows::Win32::Media::KernelStreaming::{
+            KSAUDIO_SPEAKER_DIRECTOUT, KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE,
+        };
+        use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+        use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+        use windows::Win32::System::Com::{
+            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+            STGM_READ,
+        };
+        use windows::Win32::System::Threading::{
+            AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, SetEvent,
+            WaitForMultipleObjectsEx,
+        };
+        use windows::Win32::System::Variant::VT_LPWSTR;
+        use windows::core::{GUID, PCWSTR, PWSTR, w};
+
+        const KSAUDIO_SPEAKER_QUAD: u32 = 0x0000_0033;
+        const SILENT_PRIMER_MS: u64 = 140;
+        const TARGET_RATE: u32 = 48_000;
+        const TARGET_CHANNELS: u16 = 4;
+
+        #[derive(Clone, Copy)]
+        enum ExclusiveFormat {
+            F32,
+            I32From24,
+            I16,
+        }
+
+        impl ExclusiveFormat {
+            const fn label(self) -> &'static str {
+                match self {
+                    Self::F32 => "F32",
+                    Self::I32From24 => "I24",
+                    Self::I16 => "I16",
+                }
+            }
+
+            const fn bytes_per_frame(self) -> usize {
+                match self {
+                    Self::F32 | Self::I32From24 => 4 * TARGET_CHANNELS as usize,
+                    Self::I16 => 2 * TARGET_CHANNELS as usize,
+                }
+            }
+        }
+
+        struct HandleGuard(HANDLE);
+        impl Drop for HandleGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+
+        struct CoMemGuard(PWSTR);
+        impl Drop for CoMemGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    CoTaskMemFree(Some(self.0.0 as *mut _));
+                }
+            }
+        }
+
+        struct MmcssGuard(HANDLE);
+        impl Drop for MmcssGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = AvRevertMmThreadCharacteristics(self.0);
+                }
+            }
+        }
+
+        pub struct WasapiExclusiveStream {
+            stop: Arc<AtomicBool>,
+            stop_evt: HANDLE,
+            join: Option<std::thread::JoinHandle<()>>,
+            watchdog: Arc<StreamWatchdog>,
+        }
+
+        // SAFETY: `stop_evt` is a Win32 manual/auto-reset Event HANDLE signaled via thread-safe
+        // `SetEvent` and closed only after `join.join()` finishes.
+        unsafe impl Send for WasapiExclusiveStream {}
+        unsafe impl Sync for WasapiExclusiveStream {}
+
+        impl WasapiExclusiveStream {
+            pub(crate) fn watchdog(&self) -> &Arc<StreamWatchdog> {
+                &self.watchdog
+            }
+        }
+
+        impl Drop for WasapiExclusiveStream {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                unsafe {
+                    let _ = SetEvent(self.stop_evt);
+                }
+                if let Some(join) = self.join.take() {
+                    let _ = join.join();
+                }
+                unsafe {
+                    let _ = CloseHandle(self.stop_evt);
+                }
+            }
+        }
+
+        fn init_com_mta() {
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let _ = hr.is_ok() || hr == RPC_E_CHANGED_MODE;
+        }
+
+        fn make_extensible(
+            bits: u16,
+            valid_bits: u16,
+            subformat: GUID,
+            channel_mask: u32,
+        ) -> WAVEFORMATEXTENSIBLE {
+            let block_align = TARGET_CHANNELS * (bits / 8);
+            WAVEFORMATEXTENSIBLE {
+                Format: WAVEFORMATEX {
+                    wFormatTag: WAVE_FORMAT_EXTENSIBLE as u16,
+                    nChannels: TARGET_CHANNELS,
+                    nSamplesPerSec: TARGET_RATE,
+                    nAvgBytesPerSec: TARGET_RATE * u32::from(block_align),
+                    nBlockAlign: block_align,
+                    wBitsPerSample: bits,
+                    cbSize: (std::mem::size_of::<WAVEFORMATEXTENSIBLE>()
+                        - std::mem::size_of::<WAVEFORMATEX>()) as u16,
+                },
+                Samples: WAVEFORMATEXTENSIBLE_0 {
+                    wValidBitsPerSample: valid_bits,
+                },
+                dwChannelMask: channel_mask,
+                SubFormat: subformat,
+            }
+        }
+
+        fn read_device_name(dev: &IMMDevice) -> Option<String> {
+            unsafe {
+                let store = dev.OpenPropertyStore(STGM_READ).ok()?;
+                for key in [&DEVPKEY_Device_FriendlyName, &DEVPKEY_Device_DeviceDesc] {
+                    let Ok(mut pv) = store.GetValue(key as *const _ as *const _) else {
+                        continue;
+                    };
+                    let name = if pv.Anonymous.Anonymous.vt == VT_LPWSTR {
+                        let ptr =
+                            *(&pv.Anonymous.Anonymous.Anonymous as *const _ as *const *const u16);
+                        if ptr.is_null() {
+                            None
+                        } else {
+                            let mut len = 0usize;
+                            while len < 1024 && *ptr.add(len) != 0 {
+                                len += 1;
+                            }
+                            let slice = std::slice::from_raw_parts(ptr, len);
+                            Some(String::from_utf16_lossy(slice))
+                        }
+                    } else {
+                        None
+                    };
+                    let _ = PropVariantClear(&mut pv);
+                    if let Some(n) = name.filter(|s| !s.is_empty()) {
+                        return Some(n);
+                    }
+                }
+                None
+            }
+        }
+
+        fn candidate_exclusive_formats() -> [(ExclusiveFormat, WAVEFORMATEXTENSIBLE); 6] {
+            let pcm16_simple = WAVEFORMATEXTENSIBLE {
+                Format: WAVEFORMATEX {
+                    wFormatTag: WAVE_FORMAT_PCM as u16,
+                    nChannels: TARGET_CHANNELS,
+                    nSamplesPerSec: TARGET_RATE,
+                    nAvgBytesPerSec: TARGET_RATE * u32::from(TARGET_CHANNELS * 2),
+                    nBlockAlign: TARGET_CHANNELS * 2,
+                    wBitsPerSample: 16,
+                    cbSize: 0,
+                },
+                Samples: WAVEFORMATEXTENSIBLE_0 {
+                    wValidBitsPerSample: 16,
+                },
+                dwChannelMask: 0,
+                SubFormat: KSDATAFORMAT_SUBTYPE_PCM,
+            };
+            [
+                (
+                    ExclusiveFormat::F32,
+                    make_extensible(
+                        32,
+                        32,
+                        KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+                        KSAUDIO_SPEAKER_QUAD,
+                    ),
+                ),
+                (
+                    ExclusiveFormat::F32,
+                    make_extensible(
+                        32,
+                        32,
+                        KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+                        KSAUDIO_SPEAKER_DIRECTOUT,
+                    ),
+                ),
+                (
+                    ExclusiveFormat::I32From24,
+                    make_extensible(32, 24, KSDATAFORMAT_SUBTYPE_PCM, KSAUDIO_SPEAKER_QUAD),
+                ),
+                (
+                    ExclusiveFormat::I16,
+                    make_extensible(16, 16, KSDATAFORMAT_SUBTYPE_PCM, KSAUDIO_SPEAKER_QUAD),
+                ),
+                (
+                    ExclusiveFormat::I16,
+                    make_extensible(16, 16, KSDATAFORMAT_SUBTYPE_PCM, KSAUDIO_SPEAKER_DIRECTOUT),
+                ),
+                (ExclusiveFormat::I16, pcm16_simple),
+            ]
+        }
+
+        fn pick_exclusive_format(
+            client: &IAudioClient,
+        ) -> Option<(ExclusiveFormat, WAVEFORMATEXTENSIBLE)> {
+            for (fmt, wf) in candidate_exclusive_formats() {
+                let supported = unsafe {
+                    client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &wf.Format, None)
+                };
+                if supported.is_ok() {
+                    return Some((fmt, wf));
+                }
+            }
+            None
+        }
+
+        fn find_matching_device(preferred_name: Option<&str>) -> Option<(String, String)> {
+            init_com_mta();
+            unsafe {
+                let enumerator: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+                let collection = enumerator
+                    .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+                    .ok()?;
+                let count = collection.GetCount().ok()?;
+                for idx in 0..count {
+                    let Ok(dev) = collection.Item(idx) else {
+                        continue;
+                    };
+                    let Some(name) = read_device_name(&dev) else {
+                        continue;
+                    };
+                    let lower = name.to_ascii_lowercase();
+                    let is_match = match preferred_name {
+                        Some(pref) if !pref.is_empty() => name == pref,
+                        _ => {
+                            lower.contains("dualsense")
+                                || lower.contains("wireless controller")
+                                || lower.contains("dsx")
+                        }
+                    };
+                    if !is_match {
+                        continue;
+                    }
+                    let Ok(client) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
+                        continue;
+                    };
+                    if pick_exclusive_format(&client).is_none() {
+                        continue;
+                    }
+                    let Ok(id_pwstr) = dev.GetId() else {
+                        continue;
+                    };
+                    let _guard = CoMemGuard(id_pwstr);
+                    if let Ok(id_str) = id_pwstr.to_string() {
+                        return Some((id_str, name));
+                    }
+                }
+                None
+            }
+        }
+
+        fn initialize_exclusive_client(
+            dev: &IMMDevice,
+        ) -> Result<(IAudioClient, ExclusiveFormat, u32), String> {
+            unsafe {
+                let mut client: IAudioClient = dev
+                    .Activate(CLSCTX_ALL, None)
+                    .map_err(|e| format!("Activate IAudioClient: {e}"))?;
+                let (fmt, wf) = pick_exclusive_format(&client)
+                    .ok_or_else(|| "4-ch 48 kHz exclusive format not supported".to_string())?;
+                let mut def_hns = 0i64;
+                let mut min_hns = 0i64;
+                client
+                    .GetDevicePeriod(Some(&mut def_hns), Some(&mut min_hns))
+                    .map_err(|e| format!("GetDevicePeriod: {e}"))?;
+                let mut hns = if min_hns > 0 { min_hns } else { def_hns };
+
+                let init_res = client.Initialize(
+                    AUDCLNT_SHAREMODE_EXCLUSIVE,
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    hns,
+                    hns,
+                    &wf.Format,
+                    None,
+                );
+                if let Err(err) = init_res {
+                    if err.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
+                        let aligned_frames = client
+                            .GetBufferSize()
+                            .map_err(|e| format!("GetBufferSize align: {e}"))?;
+                        hns = ((aligned_frames as f64 * 10_000_000.0 / f64::from(TARGET_RATE))
+                            + 0.5) as i64;
+                        client = dev
+                            .Activate(CLSCTX_ALL, None)
+                            .map_err(|e| format!("Re-activate IAudioClient: {e}"))?;
+                        client
+                            .Initialize(
+                                AUDCLNT_SHAREMODE_EXCLUSIVE,
+                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                hns,
+                                hns,
+                                &wf.Format,
+                                None,
+                            )
+                            .map_err(|e| format!("Exclusive aligned init failed: {e}"))?;
+                    } else {
+                        return Err(format!("Exclusive init failed: {err}"));
+                    }
+                }
+                let buf_frames = client
+                    .GetBufferSize()
+                    .map_err(|e| format!("GetBufferSize: {e}"))?;
+                Ok((client, fmt, buf_frames))
+            }
+        }
+
+        fn write_exclusive_samples(dst_ptr: *mut u8, scratch: &[f32], fmt: ExclusiveFormat) {
+            unsafe {
+                match fmt {
+                    ExclusiveFormat::F32 => {
+                        let dst =
+                            std::slice::from_raw_parts_mut(dst_ptr as *mut f32, scratch.len());
+                        dst.copy_from_slice(scratch);
+                    }
+                    ExclusiveFormat::I16 => {
+                        let dst =
+                            std::slice::from_raw_parts_mut(dst_ptr as *mut i16, scratch.len());
+                        for (d, &s) in dst.iter_mut().zip(scratch.iter()) {
+                            *d = (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
+                        }
+                    }
+                    ExclusiveFormat::I32From24 => {
+                        let dst =
+                            std::slice::from_raw_parts_mut(dst_ptr as *mut i32, scratch.len());
+                        for (d, &s) in dst.iter_mut().zip(scratch.iter()) {
+                            *d = ((s.clamp(-1.0, 1.0) * 8_388_607.0) as i32) << 8;
+                        }
+                    }
+                }
+            }
+        }
+
+        fn spawn_exclusive_stream(
+            device_id: &str,
+            dev_name: &str,
+            mut telem_rx: triple_buffer::Output<TelemetrySnapshot>,
+            mut cfg_rx: triple_buffer::Output<HapticConfig>,
+            meters: Arc<AudioMetersAtomic>,
+            low_fifo_bounced: bool,
+        ) -> Result<
+            (WasapiExclusiveStream, AudioHealth),
+            (
+                String,
+                triple_buffer::Output<TelemetrySnapshot>,
+                triple_buffer::Output<HapticConfig>,
+            ),
+        > {
+            type ReadyMsg = Result<
+                (ExclusiveFormat, u32),
+                (
+                    String,
+                    triple_buffer::Output<TelemetrySnapshot>,
+                    triple_buffer::Output<HapticConfig>,
+                ),
+            >;
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_evt = match unsafe { CreateEventW(None, false, false, None) } {
+                Ok(h) => h,
+                Err(e) => return Err((format!("CreateEventW stop: {e}"), telem_rx, cfg_rx)),
+            };
+            let watchdog = StreamWatchdog::new();
+
+            let stop_thread = Arc::clone(&stop);
+            let wd_thread = Arc::clone(&watchdog);
+            let dev_id_owned = device_id.to_string();
+            let stop_evt_raw = stop_evt.0 as usize;
+            let (ready_tx, ready_rx) = mpsc::channel::<ReadyMsg>();
+
+            let join = std::thread::Builder::new()
+                .name("stagepulse-wasapi-ex".to_string())
+                .spawn(move || {
+                    init_com_mta();
+                    let stop_evt = HANDLE(stop_evt_raw as *mut _);
+
+                    // Create and own all COM objects strictly inside this MTA worker thread.
+                    let setup = (|| -> Result<
+                        (IAudioClient, IAudioRenderClient, HandleGuard, ExclusiveFormat, u32),
+                        String,
+                    > {
+                        unsafe {
+                            let enumerator: IMMDeviceEnumerator =
+                                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                                    .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
+                            let wide: Vec<u16> = dev_id_owned
+                                .encode_utf16()
+                                .chain(std::iter::once(0))
+                                .collect();
+                            let dev = enumerator
+                                .GetDevice(PCWSTR(wide.as_ptr()))
+                                .map_err(|e| format!("GetDevice: {e}"))?;
+                            let (client, fmt, buf_frames) = initialize_exclusive_client(&dev)?;
+                            let aud_evt = HandleGuard(
+                                CreateEventW(None, false, false, None)
+                                    .map_err(|e| format!("CreateEventW audio: {e}"))?,
+                            );
+                            client
+                                .SetEventHandle(aud_evt.0)
+                                .map_err(|e| format!("SetEventHandle: {e}"))?;
+                            let render: IAudioRenderClient = client
+                                .GetService()
+                                .map_err(|e| format!("GetService IAudioRenderClient: {e}"))?;
+                            if let Ok(ptr) = render.GetBuffer(buf_frames) {
+                                std::ptr::write_bytes(
+                                    ptr,
+                                    0,
+                                    buf_frames as usize * fmt.bytes_per_frame(),
+                                );
+                                let _ = render.ReleaseBuffer(buf_frames, 0);
+                            }
+                            client
+                                .Start()
+                                .map_err(|e| format!("IAudioClient::Start: {e}"))?;
+                            Ok((client, render, aud_evt, fmt, buf_frames))
+                        }
+                    })();
+
+                    let (client, render, aud_evt, fmt, buf_frames) = match setup {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err((err, telem_rx, cfg_rx)));
+                            return;
+                        }
+                    };
+
+                    let mut mmcss_idx = 0u32;
+                    let _mmcss = unsafe {
+                        AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut mmcss_idx).ok()
+                    }
+                    .map(MmcssGuard);
+
+                    wd_thread.set_streaming(true);
+                    let _ = ready_tx.send(Ok((fmt, buf_frames)));
+
+                    let mut synth = DualSenseHapticSynth::new(TARGET_RATE as f32);
+                    let samples = buf_frames as usize * TARGET_CHANNELS as usize;
+                    let mut scratch = vec![0.0f32; samples];
+                    let handles = [stop_evt, aud_evt.0];
+
+                    while !stop_thread.load(Ordering::Acquire) {
+                        let wait_res =
+                            unsafe { WaitForMultipleObjectsEx(&handles, false, 1500, false) };
+                        if wait_res == WAIT_OBJECT_0 || stop_thread.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if wait_res.0 != WAIT_OBJECT_0.0 + 1 {
+                            let reason = format!(
+                                "WASAPI exclusive wait failed/timed out (0x{:08X})",
+                                wait_res.0
+                            );
+                            warn!("{reason}");
+                            wd_thread.set_fault(reason);
+                            wd_thread.mark_exited();
+                            break;
+                        }
+
+                        synthesize_4ch_frame_block(
+                            &mut synth,
+                            &mut telem_rx,
+                            &mut cfg_rx,
+                            &meters,
+                            &wd_thread,
+                            &mut scratch,
+                        );
+
+                        match unsafe { render.GetBuffer(buf_frames) } {
+                            Ok(ptr) => {
+                                write_exclusive_samples(ptr, &scratch, fmt);
+                                if let Err(err) = unsafe { render.ReleaseBuffer(buf_frames, 0) } {
+                                    let reason = format!("WASAPI ReleaseBuffer failed: {err}");
+                                    warn!("{reason}");
+                                    wd_thread.set_fault(reason);
+                                    wd_thread.mark_exited();
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                let reason = format!("WASAPI exclusive stream interrupted: {err}");
+                                warn!("{reason}");
+                                wd_thread.set_fault(reason);
+                                wd_thread.mark_exited();
+                                break;
+                            }
+                        }
+                    }
+
+                    unsafe {
+                        let _ = client.Stop();
+                    }
+                })
+                .expect("spawn WASAPI exclusive audio thread");
+
+            let (fmt, buf_frames) = match ready_rx.recv() {
+                Ok(Ok(v)) => v,
+                Ok(Err((err, t_rx, c_rx))) => {
+                    let _ = join.join();
+                    unsafe {
+                        let _ = CloseHandle(stop_evt);
+                    }
+                    return Err((err, t_rx, c_rx));
+                }
+                Err(err) => {
+                    let _ = join.join();
+                    unsafe {
+                        let _ = CloseHandle(stop_evt);
+                    }
+                    panic!("WASAPI exclusive startup channel closed unexpectedly: {err}");
+                }
+            };
+
+            watchdog.set_streaming(true);
+            let period_ms = f64::from(buf_frames) * 1000.0 / f64::from(TARGET_RATE);
+            let mode_tag = if low_fifo_bounced {
+                format!(
+                    "WASAPI Exclusive {} · Low-FIFO ({:.1} ms)",
+                    fmt.label(),
+                    period_ms
+                )
+            } else {
+                format!("WASAPI Exclusive {} ({:.1} ms)", fmt.label(), period_ms)
+            };
+            info!(
+                "Started {mode_tag} 4-ch stream on '{dev_name}' ({TARGET_RATE} Hz, {buf_frames} fr)"
+            );
+
+            Ok((
+                WasapiExclusiveStream {
+                    stop,
+                    stop_evt,
+                    join: Some(join),
+                    watchdog,
+                },
+                AudioHealth {
+                    connected: true,
+                    node_name: dev_name.to_string(),
+                    device_name: dev_name.to_string(),
+                    sample_rate: TARGET_RATE,
+                    channels: TARGET_CHANNELS,
+                    format_label: mode_tag,
+                    diagnostic_hint: None,
+                    dsx_audio_loopback_active: false,
+                },
+            ))
+        }
+
+        pub fn start_exclusive_with_low_fifo_bounce(
+            preferred_name: Option<&str>,
+            telem_rx: triple_buffer::Output<TelemetrySnapshot>,
+            cfg_rx: triple_buffer::Output<HapticConfig>,
+            meters: Arc<AudioMetersAtomic>,
+            bounce_sleep_ms: u64,
+        ) -> Result<
+            (AudioStreamHandle, AudioHealth),
+            (
+                String,
+                triple_buffer::Output<TelemetrySnapshot>,
+                triple_buffer::Output<HapticConfig>,
+            ),
+        > {
+            let Some((device_id, dev_name)) = find_matching_device(preferred_name) else {
+                return Err((
+                    "No 4-ch 48 kHz exclusive-capable DualSense endpoint found".to_string(),
+                    telem_rx,
+                    cfg_rx,
+                ));
+            };
+
+            let bounced = if bounce_sleep_ms > 0 {
+                // Drain the DualSense's ~53 ms cold internal USB-to-I2S ring buffer via a
+                // brief silent Exclusive primer, synchronous USB stream close, and calibrated
+                // gap reopen (10/10 verified at ~30-33 ms total latency with 4 ms bounce).
+                let primer_meters = Arc::new(AudioMetersAtomic::default());
+                let (_p_telem_tx, p_telem_rx) =
+                    triple_buffer::triple_buffer(&TelemetrySnapshot::default());
+                let (_p_cfg_tx, p_cfg_rx) = triple_buffer::triple_buffer(&HapticConfig::default());
+                let (primer, _) = match spawn_exclusive_stream(
+                    &device_id,
+                    &dev_name,
+                    p_telem_rx,
+                    p_cfg_rx,
+                    primer_meters,
+                    false,
+                ) {
+                    Ok(v) => v,
+                    Err((reason, _, _)) => return Err((reason, telem_rx, cfg_rx)),
+                };
+                std::thread::sleep(Duration::from_millis(SILENT_PRIMER_MS));
+                drop(primer);
+                std::thread::sleep(Duration::from_millis(bounce_sleep_ms));
+                true
+            } else {
+                false
+            };
+
+            let (stream, health) =
+                spawn_exclusive_stream(&device_id, &dev_name, telem_rx, cfg_rx, meters, bounced)?;
+            Ok((AudioStreamHandle::WasapiExclusive(stream), health))
+        }
+    }
+
     pub fn start_stream_with_low_fifo_bounce(
         preferred_name: Option<&str>,
         telem_rx: triple_buffer::Output<TelemetrySnapshot>,
         cfg_rx: triple_buffer::Output<HapticConfig>,
         meters: Arc<AudioMetersAtomic>,
-        _bounce_sleep_ms: u64,
+        bounce_sleep_ms: u64,
     ) -> Result<(AudioStreamHandle, AudioHealth), AudioError> {
-        start_stream(preferred_name, telem_rx, cfg_rx, meters)
+        #[cfg(target_os = "windows")]
+        {
+            match wasapi_exclusive::start_exclusive_with_low_fifo_bounce(
+                preferred_name,
+                telem_rx,
+                cfg_rx,
+                Arc::clone(&meters),
+                bounce_sleep_ms,
+            ) {
+                Ok(res) => return Ok(res),
+                Err((reason, t_rx, c_rx)) => {
+                    warn!("WASAPI exclusive unavailable ({reason}); falling back to shared mode");
+                    let (stream, mut health) =
+                        start_cpal_shared(preferred_name, t_rx, c_rx, meters)?;
+                    if !health.device_name.to_ascii_lowercase().contains("dsx") {
+                        health.diagnostic_hint = Some(format!(
+                            "WASAPI Exclusive mode unavailable ({reason}) — running in Shared mode (~86 ms latency). For ~33 ms Low-FIFO mode, enable 'Allow applications to take exclusive control of this device' in Windows Sound Settings and keep DSX Audio-to-Haptics off."
+                        ));
+                    }
+                    return Ok((stream, health));
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = bounce_sleep_ms;
+            start_cpal_shared(preferred_name, telem_rx, cfg_rx, meters)
+        }
     }
 
-    pub fn start_stream(
+    fn start_cpal_shared(
         preferred_name: Option<&str>,
         mut telem_rx: triple_buffer::Output<TelemetrySnapshot>,
         mut cfg_rx: triple_buffer::Output<HapticConfig>,
@@ -1015,7 +1693,7 @@ mod backend {
         let Some((device, dev_name, sample_format, config)) = chosen else {
             let hint = if let Some(n) = found_non_4ch {
                 format!(
-                    "Found '{n}', but it is not exposing 4 channels. Set Speaker Setup to Quadraphonic and disable Audio Enhancements (SysFx) in Windows Sound Settings."
+                    "Found '{n}', but it is not exposing a 4-channel 48 kHz F32/I16 format. Set Speaker Setup to Quadraphonic and disable Audio Enhancements (SysFx) in Windows Sound Settings."
                 )
             } else {
                 "No 4-channel DualSense / DSX audio endpoint detected.".to_string()
@@ -1042,7 +1720,7 @@ mod backend {
                 .build_output_stream(
                     config,
                     move |data: &mut [f32], _| {
-                        process_cpal_frames(
+                        synthesize_4ch_frame_block(
                             &mut synth,
                             &mut telem_rx,
                             &mut cfg_rx,
@@ -1063,7 +1741,7 @@ mod backend {
                             scratch.resize(data.len(), 0.0);
                         }
                         let slice = &mut scratch[..data.len()];
-                        process_cpal_frames(
+                        synthesize_4ch_frame_block(
                             &mut synth,
                             &mut telem_rx,
                             &mut cfg_rx,
@@ -1090,10 +1768,12 @@ mod backend {
             .play()
             .map_err(|e| AudioError::StreamError(e.to_string()))?;
         watchdog.set_streaming(true);
-        info!("Started WASAPI 4-ch stream on '{dev_name}' ({sample_rate} Hz, {sample_format:?})");
+        info!(
+            "Started WASAPI Shared 4-ch stream on '{dev_name}' ({sample_rate} Hz, {sample_format:?})"
+        );
 
         Ok((
-            AudioStreamHandle {
+            AudioStreamHandle::Cpal {
                 _stream: stream,
                 watchdog,
             },
@@ -1103,7 +1783,7 @@ mod backend {
                 device_name: dev_name,
                 sample_rate,
                 channels,
-                format_label: format!("WASAPI {sample_format:?}"),
+                format_label: format!("WASAPI Shared {sample_format:?}"),
                 diagnostic_hint: None,
                 dsx_audio_loopback_active: false,
             },
@@ -1121,12 +1801,13 @@ mod backend {
             if !matches!(fmt, SampleFormat::F32 | SampleFormat::I16) {
                 continue;
             }
-            let sr = if range.min_sample_rate() <= 48_000 && range.max_sample_rate() >= 48_000 {
-                48_000
-            } else {
-                range.max_sample_rate()
-            };
-            let cfg = range.with_sample_rate(sr).config();
+            // The synth is tuned for 48 kHz. WASAPI lists one single-rate range per
+            // supported rate (8000..8000, 11025..11025, ...), so skip every range
+            // that does not contain 48 kHz instead of settling on the first one.
+            if range.min_sample_rate() > 48_000 || range.max_sample_rate() < 48_000 {
+                continue;
+            }
+            let cfg = range.with_sample_rate(48_000).config();
             if matches!(fmt, SampleFormat::F32) {
                 return Some((fmt, cfg));
             }

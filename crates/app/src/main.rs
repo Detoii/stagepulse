@@ -1440,13 +1440,22 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--hil-fifo-stability") {
-        let trials: usize = args.get(pos + 1).and_then(|s| s.parse().ok()).unwrap_or(10);
-        let sleep_ms: u64 = args.get(pos + 2).and_then(|s| s.parse().ok()).unwrap_or(12);
+        let trials: usize = args
+            .get(pos + 1)
+            .filter(|a| !a.starts_with("--"))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(10);
+        let sleep_ms: u64 = args
+            .get(pos + 2)
+            .filter(|a| !a.starts_with("--"))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(platform_io::AudioEngine::DEFAULT_LOW_FIFO_BOUNCE_MS);
         let out_csv = args
             .get(pos + 3)
+            .filter(|a| !a.starts_with("--"))
             .cloned()
             .unwrap_or_else(|| default_recording_output("hil_fifo_stability.csv"));
-        hil_lab::run_fifo_bounce_stability_test(trials, sleep_ms, &out_csv);
+        hil_lab::run_fifo_bounce_stability_test(trials, sleep_ms, &out_csv, cli_backend);
         return Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--hil-replay") {

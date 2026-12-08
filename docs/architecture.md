@@ -11,7 +11,7 @@ StagePulse uses a split control/audio architecture covering:
 
 A real-time haptic synthesizer cannot be coupled to an immediate-mode GUI loop. UI frames run at 30–60 FPS (or pause when minimized), whereas the 4-channel audio callback has a hard **2.6–5.3 ms** deadline (128–256 frames at 48 kHz).
 
-The architecture isolates the app into **4 lock-free execution domains** plus a **pluggable Output Backend layer** and **dual-hosted Overlay**:
+The architecture isolates the app into **4 execution domains** plus a dedicated **audio lifecycle worker**, a **pluggable Output Backend layer**, and a **dual-hosted Overlay**. Telemetry exchanges device state through non-blocking triple buffers and bounded channels; HID/DSX exchanges, device discovery, and audio start/stop/reconnect never run on the telemetry thread.
 
 ```mermaid
 flowchart LR
@@ -58,8 +58,11 @@ flowchart LR
 | :--- | :--- | :--- |
 | **Telemetry Thread** | Blocking / 720.5 Hz drained UDP `recv_from` + `SPFB :6777` poll, or 60–120 Hz synthetic/replay tick | Publishes `Copy` `TelemetrySnapshot` to `triple_buffer` slots. Auto-idles cleanly if `TotalSteps` freezes or no packet arrives for >150 ms. |
 | **Audio DSP Thread** | OS real-time audio callback (`128–256` frames @ `48 kHz`) | **Strictly wait-free.** Zero heap allocations, zero mutexes, zero syscalls. Reads `TelemetrySnapshot` + `HapticConfig` from `triple_buffer`. Exports L/R grip peak meters **and** smoothed L/R rumble envelopes via `AtomicU32` (used both by UI meters and by Native BT rumble fallback!). |
-| **Controller Output Thread** | `125 Hz` (`<= 8 ms`) keepalive / `<= 24 ms`-paced trigger loop + automatic reconnect | Owns the active `ControllerBackend` (`NativeHid`, `DsxV3Pipe`, or `DsxLegacyUdp`). Sends trigger/LED/rumble updates on change or zero-flag USB audio keepalive heartbeat. In Native mode, reads Input Report `0x01` for battery + onboard IMU calibration. |
+| **Controller Output Thread** | 2 ms poll, 8 ms USB keepalive, ~14 ms control tick; vibration parameter updates paced `>= 24 ms` | Owns `ControllerRuntime` (`NativeHid`, `DsxV3Pipe`, or `DsxLegacyUdp`), discovery, reconnect, and exit reset. Consumes the latest telemetry/config snapshot without queuing stale output. Publishes status via `triple_buffer`; forwards timestamped IMU/meter samples via a bounded 1024-sample channel using `try_send`. |
+| **Audio Lifecycle Worker** | 500 ms stream watchdog; 3 s hotplug retry (first retry ~1 s after a detected fault) | Owns `AudioEngine`, device enumeration, loopback probes, and blocking start/stop/low-FIFO reconnect. Publishes health/device snapshots. Hands new DSP producer endpoints to telemetry through a bounded latest-session channel, so telemetry continues publishing directly to the real-time callback at full rate after reconnect. Audio lifecycle waits cannot delay native controller keepalives. |
 | **UI & Overlay Domain** | Adaptive repaint (`60 Hz` or native refresh rate active; optional full-FPS or throttled when unfocused) | Never calls HID/Audio/UDP directly. Edits `RuntimeConfig` and pushes snapshots via `triple_buffer`; sends one-shot actions (quick pulse, VCM sweep, device switch) via bounded `crossbeam_channel`. |
+
+Device workers are created inside the engine startup path and joined on shutdown. Reconnect and refresh requests are coalesced into the newest audio request, rather than accumulated behind a stalled device call. IMU sidecar timestamps use worker acquisition time relative to the recording start, and pre-recording samples are discarded. Queue overflow drops IMU samples with a diagnostic instead of blocking telemetry or controller output. Impact/crash peak latches remain on the direct telemetry-to-audio path.
 
 ---
 

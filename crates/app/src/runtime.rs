@@ -1,12 +1,9 @@
-//! 4-domain lock-free runtime connecting Telemetry, Audio DSP, Controller I/O, and UI/Overlay.
+//! Runtime connecting telemetry, audio DSP, independent device workers, and UI/overlay.
 
 use crate::config::AppConfig;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use haptics_dsp::{HapticConfig, SweepPoint, VcmSweepGenerator};
-use platform_io::{
-    AudioDeviceInfo, AudioEngine, AudioHealth, AudioMetersAtomic, ControllerConfig,
-    ControllerRuntime, ControllerStatus, InputFeedback,
-};
+use platform_io::{AudioDeviceInfo, AudioHealth, ControllerConfig, ControllerStatus};
 use sim_telemetry::{
     BenchControl, BenchState, DEFAULT_RBR_FFB_PORT, DEFAULT_RBR_PORT, FFB_CSV_HEADER, GameId,
     RbrFfbBridge, RbrFfbSource, RbrMemSample, RbrNgpReceiver, ReplayControl, ReplayUiState,
@@ -23,6 +20,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use telemetry_ui::HudSnapshot;
 use tracing::{info, warn};
+
+mod device_io;
+use device_io::{AudioRequest, ControllerFrame, DeviceIo, ImuSample};
 
 pub enum RuntimeCommand {
     SetSource(GameId),
@@ -44,10 +44,7 @@ pub enum RuntimeCommand {
 }
 
 const UI_HUD_PUBLISH_INTERVAL: Duration = Duration::from_micros(3500);
-const CTRL_TICK_INTERVAL: Duration = Duration::from_millis(14);
 const NON_RBR_LOOP_SLEEP: Duration = Duration::from_millis(4);
-const AUDIO_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(500);
-const AUDIO_RETRY_INTERVAL: Duration = Duration::from_secs(3);
 const TRACE_RING_WINDOW_S: f64 = 6.5;
 const TRACE_RING_MAX_LEN: usize = 4096;
 
@@ -130,6 +127,7 @@ impl StagePulseRuntime {
         let worker = thread::Builder::new()
             .name("stagepulse-engine".to_string())
             .spawn(move || {
+                let devices = DeviceIo::spawn(&init_cfg, Arc::clone(&stop_clone), start_time);
                 run_engine_loop(
                     init_cfg,
                     cmd_rx,
@@ -138,6 +136,7 @@ impl StagePulseRuntime {
                     trace_clone,
                     start_time,
                     stop_clone,
+                    devices,
                 );
             })
             .expect("spawn stagepulse-engine thread");
@@ -278,13 +277,14 @@ fn run_engine_loop(
     trace_ring: Arc<Mutex<VecDeque<TraceSample>>>,
     start_time: Instant,
     shutdown: Arc<AtomicBool>,
+    mut devices: DeviceIo,
 ) {
     let _timer_guard = HighResTimerGuard::acquire_1ms();
     let mut recordings_dir = init_cfg.recordings_dir()
         .inspect_err(|e| warn!("Recording unavailable: {e}"))
         .ok();
     let mut haptic_cfg = init_cfg.haptics;
-    let mut ctrl_cfg = init_cfg.controller;
+    let mut ctrl_cfg = Arc::new(init_cfg.controller);
     let mut active_source = GameId::RbrNgp;
     let mut auto_record_live = init_cfg.auto_record_live;
     let mut bench = SyntheticBenchSource::default();
@@ -293,15 +293,15 @@ fn run_engine_loop(
     let mut sweep = VcmSweepGenerator::default();
     let mut sweep_results = Arc::new(sweep.results.clone());
 
-    // Audio DSP wait-free channels + engine
-    let meters = Arc::new(AudioMetersAtomic::default());
-    let mut audio_engine = AudioEngine::new(Arc::clone(&meters));
-    let mut preferred_audio: Option<String> =
-        (!init_cfg.preferred_audio_device.is_empty()).then(|| init_cfg.preferred_audio_device.clone());
-    let (mut dsp_telem_tx, dsp_telem_rx) = triple_buffer::triple_buffer(&TelemetrySnapshot::default());
-    let (mut dsp_cfg_tx, dsp_cfg_rx) = triple_buffer::triple_buffer(&haptic_cfg);
-    let _ = audio_engine.start(preferred_audio.as_deref(), dsp_telem_rx, dsp_cfg_rx);
-    let mut audio_devices = Arc::new(AudioEngine::enumerate_devices());
+    let meters = Arc::clone(&devices.meters);
+    let mut dsp_inputs: Option<device_io::AudioDspInputs> = None;
+    let mut audio_request = AudioRequest {
+        preferred: (!init_cfg.preferred_audio_device.is_empty())
+            .then(|| init_cfg.preferred_audio_device.clone()),
+        reconnect: 0,
+        refresh: 0,
+        haptics: haptic_cfg,
+    };
 
     // RBR NGP UDP receiver + StagePulsePlugin.dll (:6777) / Linux memory fallback bridge
     let relays = parse_relay_csv(&init_cfg.udp_relay_csv);
@@ -326,9 +326,8 @@ fn run_engine_loop(
             stage_car: Option<(i32, i32)>,
             is_auto: bool,
         ) -> Result<Self, String> {
-            let directory = directory.ok_or(
-                "Recordings directory unavailable; set an absolute path in Diagnostics",
-            )?;
+            let directory = directory
+                .ok_or("Recordings directory unavailable; set an absolute path in Diagnostics")?;
             std::fs::create_dir_all(directory)
                 .map_err(|e| format!("Cannot create {}: {e}", directory.display()))?;
             let simrec_path = directory.join(filename);
@@ -355,9 +354,13 @@ fn run_engine_loop(
             })
         }
 
-        fn write_imu(&mut self, fb: &InputFeedback, left_vcm: f32, right_vcm: f32) {
+        fn write_imu(&mut self, sample: &ImuSample) {
+            let Some(elapsed) = sample.captured_at.checked_duration_since(self.started_at) else {
+                return;
+            };
             if let Some(w) = self.imu_writer.as_mut() {
-                let ms = self.started_at.elapsed().as_millis() as u64;
+                let ms = elapsed.as_millis() as u64;
+                let fb = &sample.feedback;
                 let _ = writeln!(
                     w,
                     "{ms},{},{},{},{},{},{},{:.2},{},{},{:.4},{:.4}",
@@ -370,8 +373,8 @@ fn run_engine_loop(
                     fb.accel_magnitude(),
                     fb.l2_analog,
                     fb.r2_analog,
-                    left_vcm,
-                    right_vcm
+                    sample.left_vcm,
+                    sample.right_vcm
                 );
             }
         }
@@ -405,15 +408,8 @@ fn run_engine_loop(
         }
     }
     let mut recorder: Option<ActiveRecording> = None;
-    let mut imu_batch: Vec<InputFeedback> = Vec::with_capacity(16);
-
-    // Controller I/O runtime (Auto -> DSX v3 if active, else Native HID)
-    let mut controller = ControllerRuntime::default();
 
     let mut last_tick = Instant::now();
-    let mut last_audio_health_check = Instant::now();
-    let mut last_audio_retry = Instant::now();
-    let mut last_ctrl_tick = Instant::now() - Duration::from_secs(1);
     let mut last_ui_pub = Instant::now() - Duration::from_secs(1);
 
     info!("StagePulse engine thread started");
@@ -461,22 +457,16 @@ fn run_engine_loop(
                     haptic_cfg = cfg;
                 }
                 RuntimeCommand::UpdateControllerConfig(cfg) => {
-                    ctrl_cfg = cfg;
+                    ctrl_cfg = Arc::new(cfg);
                 }
                 RuntimeCommand::ReconnectAudio(pref) => {
-                    preferred_audio = pref.filter(|s| !s.is_empty());
-                    reconnect_audio_stream(
-                        &mut audio_engine,
-                        preferred_audio.as_deref(),
-                        &haptic_cfg,
-                        &mut dsp_telem_tx,
-                        &mut dsp_cfg_tx,
-                        &mut audio_devices,
-                    );
+                    audio_request.preferred = pref.filter(|s| !s.is_empty());
+                    audio_request.reconnect = audio_request.reconnect.wrapping_add(1);
+                    devices.audio_tx.write(audio_request.clone());
                 }
                 RuntimeCommand::RefreshAudioDevices => {
-                    audio_devices = Arc::new(AudioEngine::enumerate_devices());
-                    audio_engine.refresh_loopback_status();
+                    audio_request.refresh = audio_request.refresh.wrapping_add(1);
+                    devices.audio_tx.write(audio_request.clone());
                 }
                 RuntimeCommand::StartSweep => {
                     sweep.start();
@@ -530,36 +520,12 @@ fn run_engine_loop(
             break;
         }
 
-        // Fast 500 ms audio stream watchdog so PipeWire/WirePlumber suspensions or target drops
-        // (e.g. udev/ALSA reload on game launch) are detected immediately instead of stalling flat.
-        if last_audio_health_check.elapsed() >= AUDIO_HEALTH_POLL_INTERVAL {
-            let check_now = Instant::now();
-            last_audio_health_check = check_now;
-            if audio_engine.health.connected && !audio_engine.check_health() {
-                // Schedule first reconnect attempt in ~1 s (gives WirePlumber time to finish
-                // recreating the DualSense ALSA sink after udev reload).
-                last_audio_retry = check_now
-                    .checked_sub(AUDIO_RETRY_INTERVAL - Duration::from_secs(1))
-                    .unwrap_or(check_now);
-            }
+        // Device workers can block; all engine-side exchanges remain non-blocking.
+        while let Ok(inputs) = devices.sessions.try_recv() {
+            dsp_inputs = Some(inputs);
         }
-
-        // Periodic hotplug retry for 4-ch audio & DSX loopback health poll every 3 s
-        if last_audio_retry.elapsed() >= AUDIO_RETRY_INTERVAL {
-            last_audio_retry = Instant::now();
-            if !audio_engine.health.connected {
-                reconnect_audio_stream(
-                    &mut audio_engine,
-                    preferred_audio.as_deref(),
-                    &haptic_cfg,
-                    &mut dsp_telem_tx,
-                    &mut dsp_cfg_tx,
-                    &mut audio_devices,
-                );
-            } else {
-                audio_engine.refresh_loopback_status();
-            }
-        }
+        let controller_status = devices.controller_rx.read().clone();
+        let audio_status = devices.audio_rx.read().clone();
 
         // 2. Acquire latest telemetry frame (draining all buffered 720 Hz UDP packets!)
         let telem = match active_source {
@@ -575,7 +541,9 @@ fn run_engine_loop(
                                 let car_id = i32::from_le_bytes([raw[56], raw[57], raw[58], raw[59]]);
                                 let need_new = match &recorder {
                                     None => true,
-                                    Some(rec) => rec.is_auto && rec.stage_car != Some((stage_id, car_id)),
+                                    Some(rec) => {
+                                        rec.is_auto && rec.stage_car != Some((stage_id, car_id))
+                                    }
                                 };
                                 if need_new {
                                     if let Some(mut old) = recorder.take() {
@@ -599,7 +567,9 @@ fn run_engine_loop(
                                             info!("Auto-recording live stage to {fname} (+ .imu.csv)");
                                             recorder = Some(rec);
                                         }
-                                        Err(e) => warn!("Failed to auto-create recording {fname}: {e}"),
+                                        Err(e) => {
+                                            warn!("Failed to auto-create recording {fname}: {e}")
+                                        }
                                     }
                                 }
                             }
@@ -619,10 +589,9 @@ fn run_engine_loop(
                                 rec.write_ffb(mem_sample, latest_steps);
                             }
                         }
-                    } else if recorder
-                        .as_ref()
-                        .is_some_and(|r| r.is_auto && r.last_pkt_at.elapsed() > Duration::from_secs(5))
-                    {
+                    } else if recorder.as_ref().is_some_and(|r| {
+                        r.is_auto && r.last_pkt_at.elapsed() > Duration::from_secs(5)
+                    }) {
                         if let Some(mut rec) = recorder.take() {
                             rec.flush();
                             replay_files = Arc::new(list_recordings(recordings_dir.as_deref()));
@@ -645,7 +614,7 @@ fn run_engine_loop(
         let mut effective_haptic = haptic_cfg;
         if sweep.is_active() {
             let prev_len = sweep.results.len();
-            sweep.tick(dt_s as f32, controller.status.latest_imu_mag);
+            sweep.tick(dt_s as f32, controller_status.latest_imu_mag);
             if sweep.results.len() != prev_len {
                 sweep_results = Arc::new(sweep.results.clone());
             }
@@ -657,42 +626,31 @@ fn run_engine_loop(
         // 4. Publish wait-free snapshots into the real-time 4-ch Audio DSP callback (full 720 Hz!)
         meters.latch_impacts(telem.impact_intensity);
         meters.latch_chassis_crash(telem.chassis_crash);
-        dsp_telem_tx.write(telem);
-        dsp_cfg_tx.write(effective_haptic);
+        if let Some(inputs) = dsp_inputs.as_mut() {
+            inputs.telemetry.write(telem);
+            inputs.config.write(effective_haptic);
+        }
+        // Only republish audio settings when changed; no request queue can accumulate.
+        if audio_request.haptics != effective_haptic {
+            audio_request.haptics = effective_haptic;
+            devices.audio_tx.write(audio_request.clone());
+        }
 
-        // 4b. Drain full-rate (~250 Hz USB) DualSense IMU reports synced to `.simrec` clock
-        if let Some(rec) = recorder.as_mut() {
-            imu_batch.clear();
-            controller.poll_imu_batch(&mut imu_batch);
-            if !imu_batch.is_empty() {
-                let (lv, rv, _) = meters.load();
-                for fb in &imu_batch {
-                    rec.write_imu(fb, lv, rv);
-                }
+        // IMU samples retain their acquisition time and meter values across worker handoff.
+        while let Ok(sample) = devices.imu.try_recv() {
+            if let Some(rec) = recorder.as_mut() {
+                rec.write_imu(&sample);
             }
         }
+        devices.controller_tx.write(ControllerFrame {
+            telemetry: telem,
+            config: Arc::clone(&ctrl_cfg),
+            haptics: effective_haptic,
+            audio_connected: audio_status.health.connected,
+            record_imu: recorder.is_some(),
+        });
 
-        // 4c. Fast 8 ms lightweight USB audio-haptics keepalive (valid_flag0 = 0x00) to
-        //     immediately defeat Proton/Wine `winedevice.exe` legacy-rumble mute writes
-        //     without disturbing adaptive triggers or LEDs.
-        controller.pump_usb_audio_keepalive(audio_engine.health.connected);
-
-        // 5. Pace Controller HID/DSX writes cleanly to ~60-70 Hz (never flood USB HID
-        //    triggers at 720 Hz during live RBR telemetry).
         let pub_now = Instant::now();
-        if pub_now.duration_since(last_ctrl_tick) >= CTRL_TICK_INTERVAL {
-            last_ctrl_tick = pub_now;
-            let elapsed_s = start_time.elapsed().as_secs_f64();
-            let flash_on = ((elapsed_s * 12.0) as u64) % 2 == 0;
-            controller.tick(
-                &telem,
-                &ctrl_cfg,
-                &effective_haptic,
-                audio_engine.health.connected,
-                flash_on,
-            );
-        }
-
         // 6. Publish UI & HUD snapshots at ~240-250 Hz (decoupled from controller HID tick
         //    and 4 ms idle/batch intervals so 60-144 FPS redraws never reuse stale chart timestamps).
         if should_publish_ui_hud(last_ui_pub, pub_now) {
@@ -701,8 +659,8 @@ fn run_engine_loop(
             let (left_vcm, right_vcm, _duck) = meters.load();
             let mut hud = HudSnapshot {
                 telem,
-                l2_intensity: controller.status.left_trigger.visual_intensity(),
-                r2_intensity: controller.status.right_trigger.visual_intensity(),
+                l2_intensity: controller_status.left_trigger.visual_intensity(),
+                r2_intensity: controller_status.right_trigger.visual_intensity(),
                 left_vcm,
                 right_vcm,
                 l2_code: [0; 12],
@@ -710,8 +668,8 @@ fn run_engine_loop(
                 time_s: elapsed_s,
             };
             hud.set_trigger_labels(
-                &controller.status.left_trigger.short_label(),
-                &controller.status.right_trigger.short_label(),
+                &controller_status.left_trigger.short_label(),
+                &controller_status.right_trigger.short_label(),
             );
             hud_tx.write(hud);
 
@@ -739,9 +697,9 @@ fn run_engine_loop(
                 bench_state: bench.state.clone(),
                 replay_state: replay.state.clone(),
                 replay_files: Arc::clone(&replay_files),
-                controller: controller.status.clone(),
-                audio_health: audio_engine.health.clone(),
-                audio_devices: Arc::clone(&audio_devices),
+                controller: controller_status,
+                audio_health: audio_status.health,
+                audio_devices: audio_status.devices,
                 rbr_udp_listen_port: rbr_udp.listen_port,
                 rbr_udp_error: rbr_udp.error.clone(),
                 sweep_active: sweep.is_active(),
@@ -753,37 +711,17 @@ fn run_engine_loop(
             });
         }
 
-        // Target ~250 Hz engine tick in bench/replay mode or when UDP is unavailable (keeps 8 ms USB keepalive and
-        // ~240-250 Hz UI chart snapshots locked; live RBR UDP poll paces itself at ~720 Hz
+        // Target ~250 Hz engine tick in bench/replay mode or when UDP is unavailable
+        // (keeps ~240-250 Hz UI chart snapshots; live RBR UDP poll paces itself at ~720 Hz
         // with a 4 ms idle timeout).
         if active_source != GameId::RbrNgp || rbr_udp.receiver.is_none() {
             thread::sleep(NON_RBR_LOOP_SLEEP);
         }
     }
 
-    info!("Shutting down StagePulse engine — restoring controller user settings");
-    audio_engine.stop();
-    controller.disconnect_cleanly();
+    info!("Shutting down StagePulse engine — stopping device workers");
     if let Some(mut rec) = recorder.take() {
         rec.flush();
-    }
-}
-
-#[inline]
-fn reconnect_audio_stream(
-    audio_engine: &mut AudioEngine,
-    preferred_audio: Option<&str>,
-    haptic_cfg: &HapticConfig,
-    dsp_telem_tx: &mut triple_buffer::Input<TelemetrySnapshot>,
-    dsp_cfg_tx: &mut triple_buffer::Input<haptics_dsp::HapticConfig>,
-    audio_devices: &mut Arc<Vec<AudioDeviceInfo>>,
-) {
-    let (t_tx, t_rx) = triple_buffer::triple_buffer(&TelemetrySnapshot::default());
-    let (c_tx, c_rx) = triple_buffer::triple_buffer(haptic_cfg);
-    if audio_engine.start(preferred_audio, t_rx, c_rx).is_ok() {
-        *dsp_telem_tx = t_tx;
-        *dsp_cfg_tx = c_tx;
-        *audio_devices = Arc::new(AudioEngine::enumerate_devices());
     }
 }
 
@@ -822,6 +760,183 @@ mod tests {
     use super::*;
     use sim_telemetry::NGP_PACKET_SIZE;
     use std::net::UdpSocket;
+
+    #[test]
+    fn stalled_devices_do_not_stop_live_hud_or_lose_recorded_udp_frames() {
+        // Block both workers explicitly, reproducing DSX reply waits and audio reconnect sleeps
+        // without opening hardware. Dropping the release senders also unblocks on assertion failure.
+        let (release_controller, controller_wait) = bounded::<()>(0);
+        let (release_audio, audio_wait) = bounded::<()>(0);
+        let (controller_observed, controller_frame) = bounded(1);
+        let (audio_observed, audio_request) = bounded(1);
+        let (dsp_outputs, dsp_receivers) = bounded(1);
+        let start = Instant::now();
+        let directory = std::env::temp_dir().join(format!(
+            "stagepulse-device-stall-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let reserved_port = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = reserved_port.local_addr().unwrap().port();
+        let config = AppConfig {
+            rbr_udp_port: port,
+            recordings_dir: Some(directory.clone()),
+            auto_record_live: true,
+            ..Default::default()
+        };
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let devices = DeviceIo::spawn_with(
+            &config,
+            Arc::clone(&shutdown),
+            start,
+            move |mut worker| {
+                let _ = controller_wait.recv();
+                let _ = controller_observed.send(worker.frames.read().clone());
+            },
+            move |mut worker| {
+                let _ = audio_wait.recv();
+                let _ = audio_observed.send(worker.requests.read().clone());
+                let (telemetry, telem_rx) =
+                    triple_buffer::triple_buffer(&TelemetrySnapshot::default());
+                let (config, cfg_rx) = triple_buffer::triple_buffer(&HapticConfig::default());
+                let _ = worker
+                    .sessions
+                    .send(device_io::AudioDspInputs { telemetry, config });
+                let _ = dsp_outputs.send((telem_rx, cfg_rx));
+            },
+        );
+        let (cmd_tx, cmd_rx) = bounded(128);
+        let (ui_tx, ui_rx) = triple_buffer::triple_buffer(&UiSharedSnapshot::default());
+        let (hud_tx, hud_rx) = triple_buffer::triple_buffer(&HudSnapshot::default());
+        let trace_ring = Arc::new(Mutex::new(VecDeque::new()));
+        let trace = Arc::clone(&trace_ring);
+        let stop = Arc::clone(&shutdown);
+        drop(reserved_port);
+        let worker = thread::spawn(move || {
+            run_engine_loop(config, cmd_rx, ui_tx, hud_tx, trace, start, stop, devices);
+        });
+        let mut runtime = StagePulseRuntime {
+            cmd_tx,
+            ui_rx,
+            hud_rx: Some(hud_rx),
+            start_time: start,
+            trace_ring,
+            shutdown_flag: shutdown,
+            worker: Some(worker),
+        };
+        // Unblock before runtime's joining Drop, including when an assertion panics.
+        let release_workers = (release_controller, release_audio);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while runtime.ui_rx.read().rbr_udp_listen_port != Some(port) {
+            assert!(
+                Instant::now() < deadline,
+                "engine failed to bind UDP while devices stalled"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        let haptics = HapticConfig {
+            master_gain: 0.37,
+            ..Default::default()
+        };
+        runtime
+            .cmd_tx
+            .send(RuntimeCommand::UpdateHapticConfig(haptics))
+            .unwrap();
+        runtime
+            .cmd_tx
+            .send(RuntimeCommand::ReconnectAudio(Some("old".into())))
+            .unwrap();
+        runtime
+            .cmd_tx
+            .send(RuntimeCommand::ReconnectAudio(Some("latest".into())))
+            .unwrap();
+        runtime
+            .cmd_tx
+            .send(RuntimeCommand::RefreshAudioDevices)
+            .unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut packet = [0u8; NGP_PACKET_SIZE];
+        let mut sent = 0u32;
+        let mut hud_updates = 0;
+        let mut last_hud_time = 0.0;
+        let stalled_until = Instant::now() + Duration::from_millis(820);
+        while Instant::now() < stalled_until {
+            // Match RBR's ~720 Hz delivery in 10-packet batches.
+            for _ in 0..10 {
+                sent += 1;
+                packet[..4].copy_from_slice(&sent.to_le_bytes());
+                sender.send_to(&packet, ("127.0.0.1", port)).unwrap();
+            }
+            thread::sleep(Duration::from_millis(14));
+            let hud = runtime.ui_rx.read().hud;
+            if hud.time_s > last_hud_time {
+                hud_updates += 1;
+                last_hud_time = hud.time_s;
+            }
+        }
+        assert!(
+            hud_updates >= 30,
+            "HUD froze during device stalls: {hud_updates} updates"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while runtime.ui_rx.read().hud.telem.frame_counter < sent as u64 {
+            assert!(
+                Instant::now() < deadline,
+                "engine stopped draining live UDP"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        // Resuming devices consumes current state, rather than replaying stale telemetry/actions.
+        drop(release_workers);
+        let observed = controller_frame
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(observed.telemetry.frame_counter, sent as u64);
+        assert_eq!(observed.haptics, haptics);
+        let request = audio_request.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(request.preferred.as_deref(), Some("latest"));
+        assert_eq!(request.reconnect, 2);
+        assert_eq!(request.refresh, 1);
+        let (mut telem_rx, mut cfg_rx) =
+            dsp_receivers.recv_timeout(Duration::from_secs(2)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while telem_rx.read().frame_counter != sent as u64 {
+            assert!(
+                Instant::now() < deadline,
+                "reconnected DSP did not receive telemetry"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(*cfg_rx.read(), haptics);
+        runtime.shutdown();
+
+        let files = list_simrec_files(&directory);
+        assert_eq!(files.len(), 1);
+        let frames = sim_telemetry::SimRecReader::open(&files[0])
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let steps: Vec<_> = frames
+            .iter()
+            .map(|frame| u32::from_le_bytes(frame.payload[..4].try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            steps,
+            (1..=sent).collect::<Vec<_>>(),
+            "recording lost UDP frames during device stalls"
+        );
+    }
 
     fn udp_input_on_free_port() -> RbrUdpInput {
         let receiver = RbrNgpReceiver::bind(0, Vec::new()).unwrap();

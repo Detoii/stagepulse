@@ -213,7 +213,7 @@ fn detect_rbr_window_windows() -> bool {
         let mut title_buf = [0u16; 256];
         let n = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
         let title = if n > 0 {
-            String::from_utf16_lossy(&title_buf[..n as usize]).into_owned()
+            String::from_utf16_lossy(&title_buf[..n as usize])
         } else {
             String::new()
         };

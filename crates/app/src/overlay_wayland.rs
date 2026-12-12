@@ -12,7 +12,7 @@
 //!   monitor when RBR is not open), and automatically re-initializes the layer surface whenever
 //!   the target output differs from the output currently hosting the overlay.
 
-use crate::rbr_window::{RbrWindowProbe, is_rbr_game_window};
+use crate::rbr_window::{RbrWindowProbe, is_rbr_game_window, is_rbr_launcher_window};
 use egui_wgpu::ScreenDescriptor;
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
@@ -494,6 +494,7 @@ struct WaylandAppState {
     registry_state: RegistryState,
     output_state: OutputState,
     toplevels: HashMap<ObjectId, ToplevelInfo>,
+    active_surface_id: Option<ObjectId>,
     configured: bool,
     closed: bool,
     width: u32,
@@ -511,6 +512,7 @@ impl WaylandAppState {
             registry_state: RegistryState::new(globals),
             output_state: OutputState::new(globals, qh),
             toplevels: HashMap::new(),
+            active_surface_id: None,
             configured: false,
             closed: false,
             width: 220,
@@ -520,6 +522,13 @@ impl WaylandAppState {
             topology_dirty: true,
         }
     }
+
+    fn clear_active_surface(&mut self) {
+        self.active_surface_id = None;
+        self.current_surface_output = None;
+        self.configured = false;
+        self.closed = false;
+    }
 }
 
 impl CompositorHandler for WaylandAppState {
@@ -527,10 +536,12 @@ impl CompositorHandler for WaylandAppState {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
-        self.scale_factor = new_factor.max(1) as u32;
+        if self.active_surface_id.as_ref() == Some(&surface.id()) {
+            self.scale_factor = new_factor.max(1) as u32;
+        }
     }
 
     fn transform_changed(
@@ -548,21 +559,25 @@ impl CompositorHandler for WaylandAppState {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         output: &wl_output::WlOutput,
     ) {
-        self.current_surface_output = Some(output.id());
-        self.topology_dirty = true;
+        if self.active_surface_id.as_ref() == Some(&surface.id()) {
+            self.current_surface_output = Some(output.id());
+            self.topology_dirty = true;
+        }
     }
 
     fn surface_leave(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         output: &wl_output::WlOutput,
     ) {
-        if self.current_surface_output.as_ref() == Some(&output.id()) {
+        if self.active_surface_id.as_ref() == Some(&surface.id())
+            && self.current_surface_output.as_ref() == Some(&output.id())
+        {
             self.current_surface_output = None;
             self.topology_dirty = true;
         }
@@ -597,18 +612,23 @@ impl OutputHandler for WaylandAppState {
 }
 
 impl LayerShellHandler for WaylandAppState {
-    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
-        self.closed = true;
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        if self.active_surface_id.as_ref() == Some(&layer.wl_surface().id()) {
+            self.closed = true;
+        }
     }
 
     fn configure(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &LayerSurface,
+        layer: &LayerSurface,
         configure: LayerSurfaceConfigure,
         _: u32,
     ) {
+        if self.active_surface_id.as_ref() != Some(&layer.wl_surface().id()) {
+            return;
+        }
         if configure.new_size.0 > 0 {
             self.width = configure.new_size.0;
         }
@@ -738,15 +758,9 @@ fn score_rbr_toplevel(
     activated: bool,
     fullscreen: bool,
 ) -> Option<i32> {
-    let app = app_id.to_ascii_lowercase();
-    let ttl = title.to_ascii_lowercase();
-
-    let is_rbr_sim = is_rbr_game_window(app_id, title);
-    let is_rsf_launcher = app.contains("rsf_launcher") || ttl.contains("rsf launcher");
-
-    let base = if is_rbr_sim {
+    let base = if is_rbr_game_window(app_id, title) {
         1000
-    } else if is_rsf_launcher {
+    } else if is_rbr_launcher_window(app_id, title) {
         150
     } else {
         return None;
@@ -900,8 +914,8 @@ fn parse_zoolander_clients_rbr_info(reply: &str) -> Option<ZoolanderRbrInfo> {
             .unwrap_or(false);
 
         if is_rbr_game_window(app_id, title)
-            || is_rbr_game_window(class, "")
-            || is_rbr_game_window(instance, "")
+            || (!class.is_empty() && is_rbr_game_window(class, title))
+            || (!instance.is_empty() && is_rbr_game_window(instance, title))
         {
             game_window_present = true;
         }
@@ -913,16 +927,16 @@ fn parse_zoolander_clients_rbr_info(reply: &str) -> Option<ZoolanderRbrInfo> {
         else {
             continue;
         };
-        let combined_id = if !class.is_empty() {
-            class
-        } else if !instance.is_empty() {
-            instance
-        } else {
-            app_id
-        };
-        let Some(score) = score_rbr_toplevel(combined_id, title, minimized, focused, fullscreen)
-            .or_else(|| score_rbr_toplevel(app_id, title, minimized, focused, fullscreen))
-        else {
+        let score = (!class.is_empty())
+            .then(|| score_rbr_toplevel(class, title, minimized, focused, fullscreen))
+            .flatten()
+            .or_else(|| {
+                (!instance.is_empty())
+                    .then(|| score_rbr_toplevel(instance, title, minimized, focused, fullscreen))
+                    .flatten()
+            })
+            .or_else(|| score_rbr_toplevel(app_id, title, minimized, focused, fullscreen));
+        let Some(score) = score else {
             continue;
         };
         if best.as_ref().is_none_or(|(b, _)| score > *b) {
@@ -1195,14 +1209,12 @@ fn run_wayland_overlay(
         }
 
         if !should_show {
-            if active.take().is_some() {
-                state.current_surface_output = None;
-                state.closed = false;
+            if active.is_some() {
+                drop_active_surface(&mut active, gpu.as_ref(), &mut state, &conn);
                 info!(
                     "Hid Wayland layer-shell HUD surface (enabled={}, rbr_present={})",
                     cfg.enabled, rbr_window_present
                 );
-                let _ = conn.flush();
             }
             thread::sleep(Duration::from_millis(60));
             continue;
@@ -1231,10 +1243,7 @@ fn run_wayland_overlay(
                     output_mismatch,
                     compositor_moved_surface,
                 );
-                active = None;
-                state.current_surface_output = None;
-                state.closed = false;
-                let _ = conn.flush();
+                drop_active_surface(&mut active, gpu.as_ref(), &mut state, &conn);
             }
         }
 
@@ -1260,6 +1269,7 @@ fn run_wayland_overlay(
                 target_wl_output,
             );
             let (w, h) = apply_layer_layout(&layer, &cfg);
+            state.active_surface_id = Some(layer.wl_surface().id());
             state.width = w;
             state.height = h;
             state.configured = false;
@@ -1273,7 +1283,7 @@ fn run_wayland_overlay(
                     .map_err(|e| e.to_string())?;
             }
             if state.closed || stop.load(Ordering::Relaxed) {
-                state.closed = false;
+                state.clear_active_surface();
                 thread::sleep(Duration::from_millis(60));
                 continue;
             }
@@ -1455,54 +1465,37 @@ fn run_wayland_overlay(
                 }
             }
 
-            if let wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) = act.surface.get_current_texture()
-            {
-                let view = frame
-                    .texture
-                    .create_view(&wgpu::TextureViewDescriptor::default());
-                let mut encoder =
-                    gpu_ref
-                        .device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("stagepulse-wl-hud"),
-                        });
-
-                act.renderer.update_buffers(
-                    &gpu_ref.device,
-                    &gpu_ref.queue,
-                    &mut encoder,
-                    &clipped,
-                    &screen_desc,
-                );
-
-                {
-                    let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("stagepulse-wl-hud-pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &view,
-                            resolve_target: None,
-                            depth_slice: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    act.renderer
-                        .render(&mut rpass.forget_lifetime(), &clipped, &screen_desc);
+            let mut recreate_surface = false;
+            match act.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(frame) => {
+                    render_overlay_frame(gpu_ref, act, &clipped, &screen_desc, frame);
                 }
-
-                gpu_ref.queue.submit(Some(encoder.finish()));
-                gpu_ref.queue.present(frame);
+                wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                    render_overlay_frame(gpu_ref, act, &clipped, &screen_desc, frame);
+                    if let Some(_vk_init_guard) = vulkan_init_gate.try_begin_overlay_init() {
+                        act.surface.configure(&gpu_ref.device, &act.surface_cfg);
+                    }
+                }
+                wgpu::CurrentSurfaceTexture::Outdated => {
+                    if let Some(_vk_init_guard) = vulkan_init_gate.try_begin_overlay_init() {
+                        act.surface.configure(&gpu_ref.device, &act.surface_cfg);
+                    }
+                }
+                wgpu::CurrentSurfaceTexture::Lost => {
+                    warn!("Wayland HUD wgpu surface lost; recreating");
+                    recreate_surface = true;
+                }
+                wgpu::CurrentSurfaceTexture::Timeout
+                | wgpu::CurrentSurfaceTexture::Occluded
+                | wgpu::CurrentSurfaceTexture::Validation => {}
             }
 
             for id in &full_output.textures_delta.free {
                 act.renderer.free_texture(id);
+            }
+
+            if recreate_surface {
+                drop_active_surface(&mut active, gpu.as_ref(), &mut state, &conn);
             }
         }
 
@@ -1510,6 +1503,72 @@ fn run_wayland_overlay(
     }
 
     Ok(())
+}
+
+fn drop_active_surface(
+    active: &mut Option<ActiveSurface>,
+    gpu: Option<&OverlayGpu>,
+    state: &mut WaylandAppState,
+    conn: &Connection,
+) {
+    if let Some(gpu_ref) = gpu {
+        let _ = gpu_ref.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(Duration::from_millis(100)),
+        });
+    }
+    *active = None;
+    state.clear_active_surface();
+    let _ = conn.flush();
+}
+
+fn render_overlay_frame(
+    gpu_ref: &OverlayGpu,
+    act: &mut ActiveSurface,
+    clipped: &[egui::ClippedPrimitive],
+    screen_desc: &ScreenDescriptor,
+    frame: wgpu::SurfaceTexture,
+) {
+    let view = frame
+        .texture
+        .create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = gpu_ref
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("stagepulse-wl-hud"),
+        });
+
+    act.renderer.update_buffers(
+        &gpu_ref.device,
+        &gpu_ref.queue,
+        &mut encoder,
+        clipped,
+        screen_desc,
+    );
+
+    {
+        let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("stagepulse-wl-hud-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        act.renderer
+            .render(&mut rpass.forget_lifetime(), clipped, screen_desc);
+    }
+
+    gpu_ref.queue.submit(Some(encoder.finish()));
+    gpu_ref.queue.present(frame);
 }
 
 /// Minimal single-future executor so we don't need an extra runtime crate for two wgpu setup calls.
@@ -1605,8 +1664,35 @@ mod tests {
         let launcher = score_rbr_toplevel("rsf_launcher.exe", "RSF Launcher", true, false, false)
             .expect("launcher matches as fallback");
         assert!(sim > launcher);
+
+        let rerbr_sim =
+            score_rbr_toplevel("rerbr", "ReRBR", false, false, true).expect("ReRBR viewer matches");
+        let rerbr_launcher = score_rbr_toplevel("rerbr", "ReRBR 0.1.0-alpha.9", false, true, false)
+            .expect("ReRBR launcher matches as fallback");
+        assert!(rerbr_sim > rerbr_launcher);
+
         assert!(score_rbr_toplevel("stagepulse", "StagePulse", false, true, false).is_none());
         assert!(score_rbr_toplevel("discord", "Discord", false, false, false).is_none());
+        assert!(
+            score_rbr_toplevel(
+                "zen",
+                "JodusNodus/rerbr: Richard Burns Rally — Zen Browser",
+                false,
+                false,
+                false
+            )
+            .is_none()
+        );
+        assert!(
+            score_rbr_toplevel(
+                "zen",
+                "Richard Burns Rally - YouTube — Zen Browser",
+                false,
+                false,
+                false
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -1652,9 +1738,11 @@ mod tests {
     }
 
     #[test]
-    fn zoolander_clients_json_does_not_treat_launcher_as_rbr_game_window() {
+    fn zoolander_clients_json_does_not_treat_launcher_or_browser_as_rbr_game_window() {
         let sample = "ZLCTL 1\nOK json\n[\
             {\"app_id\":\"steam_app_default\",\"title\":\"RSF Launcher\",\"output\":\"DP-1\",\"minimized\":false,\"focused\":false,\"fullscreen\":false},\
+            {\"app_id\":\"rerbr\",\"title\":\"ReRBR 0.1.0-alpha.9\",\"output\":\"DP-1\",\"minimized\":false,\"focused\":false,\"fullscreen\":false},\
+            {\"app_id\":\"zen\",\"title\":\"JodusNodus/rerbr: Richard Burns Rally, rewritten from scratch in Rust. Native on Linux, macOS and Windows. — Zen Browser\",\"output\":\"DP-1\",\"minimized\":false,\"focused\":false,\"fullscreen\":false},\
             {\"app_id\":\"antigravity\",\"title\":\"RBR HUD Blink and Hide\",\"output\":\"DP-1\",\"minimized\":false,\"focused\":true,\"fullscreen\":false}\
         ]\n";
         assert_eq!(

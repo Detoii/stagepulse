@@ -1,50 +1,72 @@
-# StagePulse
+# ![StagePulse](docs/assets/stagepulse.webp)
 
-**Cross-platform DualSense / DualSense Edge procedural haptics, adaptive triggers, and grip/chassis HUD for rally & racing simulators.**
+**DualSense haptics, adaptive triggers and a live grip HUD for Richard Burns Rally**
 
-*Works with DSX* — runs natively (zero external apps on Windows & Linux) **or** alongside Steam DSX (`DSX.Mod.v1` Named Pipe on Windows DSX **3.2 Beta (`3.2.0.13+`, Steam `beta` branch)** with **Mod system** enabled, or DSX Linux Unix Socket; Legacy DSX UDP `:6969` for `3.1.x`) for virtual Xbox 360 emulation and wireless Bluetooth haptics + 3.5 mm audio.
+Windows & Linux · NGP / RallySimFans
+
+**[Releases](https://github.com/Detoii/StagePulse/releases)** · [Quick start](#getting-started) · [Setup guide](docs/getting_started.md)
+
+StagePulse turns RBR telemetry into feedback you can feel on a **DualSense or DualSense Edge**. Under hard braking, L2 chatters as the front wheels lock. Get back on the throttle and R2 vibrates as the wheels spin. Each grip carries the vibrations from the two wheels on its side.
+
+![Two HUD layouts from a gravel stage. Both front wheels lock at −100% slip, then the rear wheels spin at +52% and +47% as the SLIDE indicator lights up.](docs/assets/hud.webp)
+
+*One gravel corner, 2.5 seconds apart.* The four-corner HUD shows both front wheels locked. In the expanded view, the rear wheels are spinning and **SLIDE** signals oversteer. The outer bars track suspension travel.
 
 ## Getting started
 
-Start with a DualSense or DualSense Edge connected over USB and an RBR installation with NGP (such as RallySimFans).
+**Use USB, install `StagePulse Plugin.dll`, and keep the default profile.** The DLL supplies continuous wheel speeds so StagePulse can start the brake cue sooner. In [tarmac and snow tests](docs/rbr_ffb_and_lateral_dynamics.md#empirical-live-gains-measured-on-paired-simrec--ffbcsv-runs), StagePulse detected lockup **54–56 ms earlier** with the plugin than with NGP telemetry alone.
 
-1. Download a prebuilt release from [GitHub Releases](https://github.com/Detoii/StagePulse/releases) — **Windows** (installer `.exe` or portable `.zip`) or **Linux** (`.AppImage` with embedded `zsync` auto-update metadata for **Gear Lever** / **AppImageUpdate**, plus `.deb`, `.rpm`, and Arch `.pkg.tar.zst`, each bundling the optional 32-bit `StagePulse Plugin.dll`) — or build from source using the [Windows](docs/building_windows.md) or [Linux](docs/building_linux.md) guide (requires **Rust 1.95+** with the current lockfile).
-2. Follow the [first-run guide](docs/getting_started.md) to enable RSF telemetry, select the controller/audio backend, and check haptics before driving.
+1. **Install StagePulse.** Check [GitHub Releases](https://github.com/Detoii/StagePulse/releases) for Windows (installer or portable ZIP) and Linux (AppImage, Debian, RPM or Arch) packages. You can also build from source on [Windows](docs/building_windows.md) or [Linux](docs/building_linux.md). On Linux, run StagePulse natively alongside RBR under Wine or Proton.
+2. **Install the [RBR plugin](docs/getting_started.md#6-optional-ffbwheel-bridge).** With RBR closed, select your game folder in the Windows installer or copy `StagePulse Plugin.dll` into `<RBR>/Plugins/` yourself. Use the same 32-bit DLL under Wine or Proton.
+3. **Enable telemetry.** Before launching RBR, [enable UDP telemetry in the RSF launcher](docs/getting_started.md#2-enable-rbr-telemetry) at `127.0.0.1:6776`. Keep this stream enabled alongside the plugin.
+4. **Connect over USB.** In **Overlay & Diagnostics**, select **Native Direct**. Check that the controller audio device shows `48000 Hz, 4 ch`. Keep your speakers or headphones as the desktop output.
+5. **Test each grip.** In **Bench & IMU Calibration**, try **FL Lock** for the left grip and **RR Spin** for the right. Press **Stop** when you’re done.
+6. **Start a stage.** Switch **Live Telemetry → Telemetry Source** back to **Richard Burns Rally (NGP)**. Check that **Ground Speed** changes as you drive and look for **RBR Plugin :6777** in the header to confirm the DLL is active.
 
-The first-run guide also covers Bluetooth/DSX, sharing telemetry with SimHub, the optional RBR plugin, and troubleshooting.
+[Controller and audio setup](docs/getting_started.md#3-connect-the-controller-and-audio) · [HUD layouts and placement](docs/getting_started.md#read-and-position-the-hud) · [SimHub relay](docs/getting_started.md#2-enable-rbr-telemetry) · [Troubleshooting](docs/getting_started.md#troubleshooting)
 
-Recordings use your user data directory: `~/.local/share/stagepulse/recordings` on Linux (respecting `$XDG_DATA_HOME`) and `%LOCALAPPDATA%\Detoii\StagePulse\data\recordings` on Windows. Under **Overlay & Diagnostics → Recording & Replay**, choose a custom folder or click **Open recordings folder**. See [recording storage](docs/getting_started.md#recording-storage) for configuration and moving older sessions.
+## Replay a stage
 
-## Flagship Sim & Extensibility
-- **Flagship adapter:** Richard Burns Rally (NGP / RallySimFans) UDP telemetry (`:6776`, plus built-in UDP relay forwarder for SimHub & dashboards)
-- **Built for multi-sim growth:** Normalized `sim-telemetry` architecture ready for DiRT Rally 2.0, EA SPORTS WRC, Assetto Corsa, BeamNG, and more
+[Record a stage](docs/getting_started.md#recording-storage) and open it in [Session Replay](docs/getting_started.md#replay-a-session). StagePulse recreates the feedback from the recorded telemetry. Rewind to a tricky corner to see which wheel locked first and feel when it regained grip.
 
-## Key Features
-- **3-Layer Orthogonal Procedural 4-Ch PCM Haptics (`48 kHz`):** Wheel-speed-coupled front/rear slip calibrated to the DualSense Edge's HIL-measured `60–65 Hz` VCM mechanical resonance peak, transient suspension/curb/chassis-crash impacts, granular gravel/snow surface textures, **slip & impact sidechain ducking**, and **airborne droop gating**—with silent speaker channels (`ch0 = ch1 = 0.0`) and zero clipping.
-- **Lateral Understeer/Oversteer Separation + Optional `StagePulse Plugin.dll` FFB Bridge:** Online self-calibrating bicycle model separates front understeer washout from rear oversteer on pure UDP, and optionally pairs with the passive 32-bit `StagePulse Plugin.dll` (`127.0.0.1:6777`, `SPFB` v2) for raw steering-column torque (`car + 0xAEC`), continuous wheel angular velocity, and exact per-wheel RBR surface IDs.
-- **4 Adaptive Trigger Philosophies:** *Motorsport Purist* (whisper-light brake slope + lockup chatter), *Dynamic Load-Aware*, *Front-Corner 2×2 Spatial Anchor*, and *Featherweight Pure Cue*.
-- **Click-Through Telemetry HUD Overlay:** Pure-`egui` grip, wheel-speed delta, and suspension travel/impact HUD—native **`wlr-layer-shell`** on Linux Wayland (with automatic RBR monitor tracking and auto-hide when RBR is closed) and transparent click-through viewports on Windows & X11, plus system tray support.
-- **Built-In Bench, IMU Calibration Lab & `.simrec` Replay:** 7 wheel patterns, 60 s stepped-sine, instant corner pulses, automated VCM resonance sweep using the controller's onboard IMU, and synchronized `.simrec` + `.imu.csv` + `.ffb.csv` stage recording/replay.
+![Session Replay at 84.4 seconds on gravel. The six-second chart shows the yellow slip trace falling to full lock and climbing into wheelspin, alongside the left and right grip output.](docs/assets/replay.webp)
 
-## Documentation
-- [First Run & Troubleshooting](docs/getting_started.md)
-- [Tested Compatibility Matrix & Release Acceptance Record](docs/compatibility_matrix.md) — verified vs. open combinations across controllers, OSes, USB/BT, DSX versions, display systems, and fault recovery
-- [Building & Running on Windows](docs/building_windows.md) — dependencies, build, HIL commands, RBR plugin setup
-- [Building & Running on Linux](docs/building_linux.md) — dependencies, HID permissions, PipeWire setup
-- [Architecture & Protocol Blueprint](docs/architecture.md)
-- [DualSense Edge HIL Characterization Report](docs/dualsense_hil_report.md)
-- [RBR NGP Telemetry, Recording Formats & Car/Surface Findings](docs/rbr_telemetry_and_recordings.md)
-- [RBR/NGP FFB Internals & Lateral Dynamics Analysis](docs/rbr_ffb_and_lateral_dynamics.md)
-- [NOTICE](NOTICE) — Apache-2.0 protocol attribution for *DSX by Paliverse*
+The yellow line tracks the wheel with the most slip. In the gravel corner shown above, it drops to −1 at full lock, then climbs above zero as the wheels spin. Blue and violet show the output to the left and right grips.
 
-## Development checks
+### Controller defaults
 
-After Rust edits, run `cargo fmt --all`, then verify with `cargo fmt --all -- --check`. CI and release workflows enforce this check on Linux and Windows. Follow [AGENTS.md](AGENTS.md#verification--hil-commands) and the platform build guides for the remaining validation commands.
+The default profile reflects hours of driving stages in RBR and refining the feedback with help from a language model. Front and rear slip use distinct frequencies, and suspension hits briefly quiet the other effects so you can feel a rut mid-slide.
+
+No calibration or manual tuning is needed. For personal preferences, [Tactile Tuning & Profiles](docs/assets/tuning.webp) offers controls for grip strength, trigger behavior and shift lights. The bench also supports [grip calibration](docs/getting_started.md#optional-grip-calibration).
+
+## Choosing a connection
+
+| Connection | What you get |
+| --- | --- |
+| **Native Direct over USB** | Four-channel audio haptics at 48 kHz, adaptive triggers and LEDs. No companion app required. |
+| **Native Direct over Bluetooth** | Two-motor rumble, adaptive triggers and LEDs. |
+| **[DSX](docs/getting_started.md#5-bluetooth-and-dsx)** | Virtual controller emulation, trigger and LED commands via the mod interface or legacy UDP. Haptics depend on the audio device and DSX version. |
+
+**Start with USB for lower latency.** In [Native Direct tests on Linux](docs/dualsense_hil_report.md#9-linux-bluetooth-native-0x31-hil-verification-dec-9-2026), the DualSense Edge responded in about **34 ms over USB** and **82–97 ms over Bluetooth**. Hardware testing on the standard DualSense is still pending. See the [compatibility matrix](docs/compatibility_matrix.md) for coverage by platform.
+
+## Technical documentation
+
+| Guide | What it covers |
+| --- | --- |
+| [Architecture](docs/architecture.md) | Rust workspace, telemetry pipeline, haptic synthesis and HUD |
+| [Command-line diagnostics](docs/diagnostics.md) | Device checks and hardware-in-the-loop tests |
+| [DualSense Edge measurements](docs/dualsense_hil_report.md) | Actuator response, latency and replay comparisons |
+| [Telemetry and recordings](docs/rbr_telemetry_and_recordings.md) | NGP packet offsets, recording formats and analysis examples |
+| [Force feedback and lateral dynamics](docs/rbr_ffb_and_lateral_dynamics.md) | How the DLL supplies steering torque, continuous wheel speed and per-wheel surface IDs, plus measured changes in response time |
+
+### Development checks
+
+The locked dependencies require Rust 1.95 or newer. Follow the [Windows](docs/building_windows.md) or [Linux](docs/building_linux.md) build guide for native dependencies.
+
+After Rust edits, run `cargo fmt --all` and the [full local checks](AGENTS.md#verification--hil-commands). Run both debug and release tests. Debug assertions catch UI errors that can disappear in release builds. See the [CI](.github/workflows/ci.yml) and [release](.github/workflows/release.yml) workflows for the automated checks.
+
+To browse the Rust API, run `cargo doc --locked --workspace --no-deps` and open `target/doc/sim_telemetry/index.html`. Local captures in the ignored `recordings/` directory enable additional regression checks. Keep recordings and sidecars out of Git.
 
 ## License
 
-StagePulse is licensed under the [BSD 3-Clause License](LICENSE).
-Copyright (c) 2026 Detoi.
-
-Third-party dependencies and materials retain their respective licenses. See
-[NOTICE](NOTICE) for DSX protocol attribution.
+[BSD 3-Clause](LICENSE) · Copyright © 2026 Detoi. Third-party materials retain their respective licenses. See [NOTICE](NOTICE) for DSX protocol attribution.

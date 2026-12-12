@@ -1,0 +1,103 @@
+name: Bug Report
+description: Report a haptics, adaptive trigger, telemetry, audio, or HUD issue in StagePulse
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please check the [First Run & Troubleshooting guide](https://github.com/Detoii/StagePulse/blob/main/docs/getting_started.md#troubleshooting) and the [Tested Compatibility Matrix](https://github.com/Detoii/StagePulse/blob/main/docs/compatibility_matrix.md) first.
+
+  - type: input
+    id: version
+    attributes:
+      label: StagePulse version / package
+      description: Release tag or commit, plus package format (e.g. v0.1.0 Windows setup.exe, portable zip, AppImage, .deb, or built from source).
+      placeholder: "v0.1.0 (Windows setup.exe)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system & display server
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux — Wayland (wlroots / Hyprland / Sway / River)
+        - Linux — Wayland (KDE Plasma / KWin)
+        - Linux — Wayland (GNOME)
+        - Linux — X11
+        - Linux — SteamOS / Bazzite
+        - Other (specify below)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: controller
+    attributes:
+      label: Controller & connection
+      options:
+        - DualSense Edge (054c:0df2) — USB-C
+        - DualSense Edge (054c:0df2) — Bluetooth
+        - Standard DualSense (054c:0ce6) — USB-C
+        - Standard DualSense (054c:0ce6) — Bluetooth
+        - Other / Virtual controller
+    validations:
+      required: true
+
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Controller backend
+      options:
+        - Auto
+        - Native Direct (HID + 4-ch PCM)
+        - DSX v3 (Mod pipe / Unix socket)
+        - DSX Legacy UDP (:6969)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: sim
+    attributes:
+      label: Sim / telemetry source
+      options:
+        - Richard Burns Rally (RSF / NGP) — UDP only
+        - Richard Burns Rally (RSF / NGP) — UDP + StagePulse Plugin.dll
+        - ReRBR
+        - Bench / .simrec replay only
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: How can this be reproduced?
+      placeholder: |
+        1. Connect DualSense over USB-C
+        2. Start StagePulse and select ...
+        3. Launch RBR and enter a stage ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: "--self-check output and logs"
+      description: |
+        Quit the StagePulse GUI first, then run `stagepulse --self-check` from a terminal and paste the output here.
+        On Windows, GUI logs are also saved to `%LOCALAPPDATA%\Detoii\StagePulse\data\stagepulse.log`.
+      render: text
+    validations:
+      required: false

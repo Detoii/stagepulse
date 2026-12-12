@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: First Run & Troubleshooting
+    url: https://github.com/Detoii/StagePulse/blob/main/docs/getting_started.md
+    about: Setup steps for USB/BT, DSX, PipeWire/WASAPI, RBR telemetry, and common fixes.
+  - name: Tested Compatibility Matrix
+    url: https://github.com/Detoii/StagePulse/blob/main/docs/compatibility_matrix.md
+    about: Check verified vs. untested hardware, OS, DSX, and display combinations.

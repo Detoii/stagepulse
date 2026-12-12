@@ -176,10 +176,14 @@ jobs:
           $portable = Join-Path $env:RUNNER_TEMP "portable"
           Expand-Archive -Path "dist/windows/*.zip" -DestinationPath $portable
           $installed = Join-Path $env:RUNNER_TEMP "installed"
+          $installLog = Join-Path $env:RUNNER_TEMP "install.log"
           $setup = (Get-Item "dist/windows/*-setup.exe").FullName
-          $argsList = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="' + $installed + '"'
+          $argsList = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR="' + $installed + '" /LOG="' + $installLog + '"'
           $process = Start-Process $setup -ArgumentList $argsList -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "Installer verification failed" }
+          if ($process.ExitCode -ne 0) {
+            if (Test-Path $installLog) { Get-Content $installLog }
+            throw "Installer verification failed with exit code $($process.ExitCode)"
+          }
           foreach ($path in @("$portable/*/$name", "$installed/$name")) {
             if ((Get-FileHash $path -ErrorAction Stop).Hash -ne $expected) {
               throw "Missing or incorrect notices at $path"

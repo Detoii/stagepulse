@@ -47,11 +47,12 @@ cargo fmt --all -- --check
 $env:RUSTFLAGS = "-D warnings"
 cargo check --locked --workspace --all-targets
 Remove-Item Env:RUSTFLAGS
+cargo test --locked --workspace
 cargo test --locked --release --workspace
 cargo build --locked --release --bin stagepulse
 ```
 
-After Rust edits, run `cargo fmt --all` before repeating these checks. CI and release workflows check formatting on both Linux and Windows.
+After Rust edits, run `cargo fmt --all` before repeating these checks. CI runs the debug tests on Linux and Windows. Keep both local passes because debug assertions in egui can catch issues that release tests miss.
 
 The binary is `target\release\stagepulse.exe`. Recordings and their `.imu.csv` / `.ffb.csv` sidecars default to `%LOCALAPPDATA%\Detoii\StagePulse\data\recordings`, independently of the launch directory. Under **Overlay & Diagnostics → Recording & Replay**, enter an absolute folder path and click **Apply Folder**, then **Save Config**, or use **Open recordings folder** to find your sessions. See [recording storage](getting_started.md#recording-storage) for the `recordings_dir` setting, restoring the default, and moving older files. Recording files remain gitignored if you keep them in the checkout.
 
@@ -59,29 +60,27 @@ Some additional regression checks validate against local, ignored `recordings\*.
 
 ## 3. Headless diagnostics & HIL
 
-Close the GUI first so HID and audio are free. `--hil-characterize`, `--hil-fifo-stability`, and `--hil-replay` accept an optional `--backend auto|native|dsx|udp` override.
+Quit the GUI first. Start with the environment check. The remaining examples drive a stationary controller over USB and **overwrite existing HIL outputs**. Run them individually. The [diagnostics guide](diagnostics.md) explains the results, output paths and backend overrides.
 
 ```powershell
 .\target\release\stagepulse.exe --self-check
-# Omitted output paths use the configured recordings folder
-.\target\release\stagepulse.exe --hil-dsx-verify
+
+# Native USB with DSX closed
 .\target\release\stagepulse.exe --hil-characterize --backend native
+.\target\release\stagepulse.exe --hil-fifo-stability 10 4 --backend native
 
-# 10x cold-start low-FIFO bounce repeatability + 30 s active haptics stability
+# Replace session.simrec with an existing file. Use your custom folder if configured.
 $recordingsDir = Join-Path $env:LOCALAPPDATA 'Detoii\StagePulse\data\recordings'
-.\target\release\stagepulse.exe --hil-fifo-stability 10 4 "$recordingsDir\hil_fifo_stability.csv" --backend native
+.\target\release\stagepulse.exe --hil-replay "$recordingsDir\session.simrec" 5 12 "$recordingsDir\hil_replay_native.imu.csv" --backend native
 
-# Replay requires explicit paths. If you configured a custom folder,
-# set this variable to the Current folder shown in Recording & Replay instead.
-.\target\release\stagepulse.exe --hil-replay "$recordingsDir\<file>.simrec" <start_s> <dur_s> "$recordingsDir\<out>.imu.csv" --backend native
+# DSX only, after starting DSX and confirming DSX.Mod.v1 status is OK
+.\target\release\stagepulse.exe --console --hil-dsx-verify
 ```
-
-The first two HIL commands write `hil_dsx_verify.csv` and the `hil_lab\` subfolder, respectively. Explicit CLI paths are used as supplied; relative paths resolve from PowerShell's working directory.
 
 ## 4. RBR setup
 
 1. In RSF Launcher, enable **Advanced options**, open **Telemetry**, and enable **UDP Telemetry** with IP **127.0.0.1** and port **6776**. Follow the [first-run guide](getting_started.md#2-enable-rbr-telemetry) to check the StagePulse listen port and share telemetry with other apps.
-2. Optional FFB bridge: copy `plugins\rbr-stagepulse\dist\StagePulse Plugin.dll` into RBR's `Plugins\` folder. RBR is a 32-bit process, so this DLL **must be 32-bit**. The plugin serves `127.0.0.1:6777`.
+2. Optional FFB bridge: copy `plugins\rbr-stagepulse\dist\StagePulse Plugin.dll` into RBR's `Plugins\` folder. RBR is a 32-bit process, so this DLL **must be 32-bit**. The plugin sends UDP packets to StagePulse at `127.0.0.1:6777`.
 3. Use the launcher controls; do not manually edit `RichardBurnsRally.ini`.
 
 ### Rebuilding the plugin on Windows
@@ -94,6 +93,8 @@ zig cc -target x86-windows-gnu -shared -O2 -s -Wall -Wextra -o "dist\StagePulse 
 ```
 
 ### Packaging Windows releases locally
+
+Run the packaging script from the repository root using PowerShell 7 (`pwsh`). It needs the plugin DLL from the previous step, a path supplied with `-PluginDllPath`, or Zig on `PATH` to build it automatically.
 
 To build the portable `.zip` and (when Inno Setup 6 is installed) the `StagePulse-*-windows-x86_64-setup.exe` installer into `dist\windows\`:
 

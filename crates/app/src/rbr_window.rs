@@ -1,4 +1,4 @@
-//! Cross-platform Richard Burns Rally game window detection.
+//! Cross-platform RBR and ReRBR game window detection.
 //!
 //! Used by both the native Wayland layer-shell overlay (complementing `zwlr_foreign_toplevel_manager_v1`
 //! and Zoolander IPC) and the `eframe` secondary viewport fallback (Windows / X11 / GNOME Wayland).
@@ -12,7 +12,11 @@ const PROBE_INTERVAL: Duration = Duration::from_millis(400);
 pub fn is_rbr_game_window(app_id: &str, title: &str) -> bool {
     let app = app_id.to_ascii_lowercase();
     let ttl = title.to_ascii_lowercase();
-    app.contains("richardburnsrally")
+    // ReRBR's launcher and viewer share the Wayland app ID. Only the launcher
+    // appends a version to the title. On Windows the game binary is viewer.exe.
+    let viewer = app.rsplit(['/', '\\']).next().unwrap_or_default();
+    (ttl == "rerbr" && matches!(viewer, "" | "rerbr" | "viewer" | "viewer.exe"))
+        || app.contains("richardburnsrally")
         || app.contains("rbr_sse")
         || ttl.contains("richard burns rally")
 }
@@ -72,12 +76,29 @@ fn detect_rbr_process_linux() -> bool {
         if raw.is_empty() {
             continue;
         }
-        let lower = String::from_utf8_lossy(&raw).to_ascii_lowercase();
-        if lower.contains("richardburnsrally") || lower.contains("rbr_sse") {
+        if is_rbr_command_line(&raw) {
             return true;
         }
     }
     false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_rbr_command_line(raw: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(raw).to_ascii_lowercase();
+    if lower.contains("richardburnsrally") || lower.contains("rbr_sse") {
+        return true;
+    }
+    // ReRBR launches viewer --live <path>/rbr-standalone --live ...
+    // Avoid matching the launcher, headless tools or unrelated viewers.
+    let mut args = lower.split('\0');
+    if args.next().and_then(|exe| exe.rsplit('/').next()) != Some("viewer") {
+        return false;
+    }
+    args.any(|arg| arg == "--live")
+        && args
+            .next()
+            .is_some_and(|path| path.rsplit('/').next() == Some("rbr-standalone"))
 }
 
 #[cfg(target_os = "windows")]
@@ -141,17 +162,18 @@ fn detect_rbr_window_windows() -> bool {
             }
         }
 
-        let matched = if let Some(exe) = exe_name {
-            is_rbr_game_window(&exe, "")
-        } else {
+        let exe = exe_name.as_deref().unwrap_or_default();
+        let matched = if exe.is_empty()
+            || exe
+                .rsplit(['/', '\\'])
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("viewer.exe"))
+        {
             let mut title_buf = [0u16; 256];
             let n = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
-            if n > 0 {
-                let title = String::from_utf16_lossy(&title_buf[..n as usize]);
-                is_rbr_game_window("", &title)
-            } else {
-                false
-            }
+            n > 0 && is_rbr_game_window(exe, &String::from_utf16_lossy(&title_buf[..n as usize]))
+        } else {
+            is_rbr_game_window(exe, "")
         };
 
         if matched {
@@ -172,6 +194,23 @@ fn detect_rbr_window_windows() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rerbr_viewer_is_distinct_from_launcher_and_tools() {
+        assert!(is_rbr_game_window("rerbr", "ReRBR"));
+        assert!(is_rbr_game_window(r"C:\Games\ReRBR\viewer.exe", "ReRBR"));
+        assert!(is_rbr_game_window("", "ReRBR"));
+        assert!(!is_rbr_game_window("rerbr", "ReRBR 0.1.0"));
+        assert!(!is_rbr_game_window("rerbr", ""));
+        assert!(!is_rbr_game_window("viewer.exe", "Photo Viewer"));
+        assert!(!is_rbr_game_window("editor", "ReRBR"));
+        assert!(is_rbr_command_line(
+            b"/games/viewer\0--stage\0track-11_O\0--live\0/games/rbr-standalone\0--live\0"
+        ));
+        assert!(!is_rbr_command_line(b"/games/rerbr\0"));
+        assert!(!is_rbr_command_line(b"viewer\0--live\0other\0"));
+        assert!(!is_rbr_command_line(b"rbr-standalone\0--live\0"));
+    }
 
     #[test]
     fn matches_rbr_game_windows_and_rejects_launcher_and_tools() {

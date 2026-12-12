@@ -1,6 +1,6 @@
 # Building & Running StagePulse on Linux
 
-StagePulse runs natively on Linux while RBR runs under Wine/Proton. It uses PipeWire for controller audio and hidraw for adaptive triggers, LEDs, and input feedback.
+StagePulse runs natively on Linux alongside native ReRBR or original RBR under Wine/Proton. It uses PipeWire for controller audio and hidraw for adaptive triggers, LEDs, and input feedback.
 
 ## Dependencies
 
@@ -54,7 +54,7 @@ The rules grant active desktop-session access to both Sony IDs: DualSense `054c:
 
 For USB haptics, select the controller's **Pro Audio** or **Direct 4ch** profile in your desktop audio settings or `pavucontrol`. StagePulse must show an active **48000 Hz, 4 ch** endpoint. Leave your speakers/headphones as the normal desktop output.
 
-Continue with the [first-run guide](getting_started.md) for RSF telemetry, backend selection, bench checks, and troubleshooting. Native Wayland overlays use `wlr-layer-shell` where available; X11/GNOME use the viewport fallback.
+Continue with the [first-run guide](getting_started.md) for ReRBR or RSF telemetry, backend selection, bench checks, and troubleshooting. Native Wayland overlays use `wlr-layer-shell` where available; X11/GNOME use the viewport fallback.
 
 ## Optional RBR plugin
 
@@ -64,7 +64,7 @@ With Zig or the 32-bit MinGW-w64 C compiler (`i686-w64-mingw32-gcc`) installed:
 bash plugins/rbr-stagepulse/build.sh
 ```
 
-This produces `plugins/rbr-stagepulse/dist/StagePulse Plugin.dll`. With RBR closed, copy it into the game's `Plugins/` directory, including when the game runs under Wine/Proton. It is a **32-bit Windows DLL**, not a native Linux library. See the [bridge setup](getting_started.md#6-optional-ffbwheel-bridge).
+This produces `plugins/rbr-stagepulse/dist/StagePulse Plugin.dll`. With RBR closed, copy it into the game's `Plugins/` directory, including when the game runs under Wine/Proton. It is a **32-bit Windows DLL**, not a native Linux library. See the [bridge setup](getting_started.md#6-optional-ffbwheel-bridge-original-rbr-only).
 
 ## Packaging Linux releases locally
 

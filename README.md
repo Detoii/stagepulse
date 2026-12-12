@@ -6,17 +6,19 @@
 
 ## Getting started
 
-Start with a DualSense or DualSense Edge connected over USB and an RBR installation with NGP (such as RallySimFans).
+Start with a DualSense or DualSense Edge connected over USB and either **ReRBR** or **Richard Burns Rally with NGP** (such as RallySimFans).
 
 1. Download a prebuilt release from [GitHub Releases](https://github.com/Detoii/StagePulse/releases) — **Windows** (installer `.exe` or portable `.zip`) or **Linux** (`.AppImage` with embedded `zsync` auto-update metadata for **Gear Lever** / **AppImageUpdate**, plus `.deb`, `.rpm`, and Arch `.pkg.tar.zst`, each bundling the optional 32-bit `StagePulse Plugin.dll`) — or build from source using the [Windows](docs/building_windows.md) or [Linux](docs/building_linux.md) guide (requires **Rust 1.95+** with the current lockfile).
-2. Follow the [first-run guide](docs/getting_started.md) to enable RSF telemetry, select the controller/audio backend, and check haptics before driving.
+2. Follow the [first-run guide](docs/getting_started.md) to enable ReRBR or RSF telemetry, select the controller/audio backend, and check haptics before driving.
+
+In **ReRBR**, enable **Settings → Telemetry → Send NGP telemetry** at `127.0.0.1:6776`. Select **RBR (NGP) / ReRBR** in StagePulse and start a live drive. The optional DLL is for original RBR only.
 
 The first-run guide also covers Bluetooth/DSX, sharing telemetry with SimHub, the optional RBR plugin, and troubleshooting.
 
 Recordings use your user data directory: `~/.local/share/stagepulse/recordings` on Linux (respecting `$XDG_DATA_HOME`) and `%LOCALAPPDATA%\Detoii\StagePulse\data\recordings` on Windows. Under **Overlay & Diagnostics → Recording & Replay**, choose a custom folder or click **Open recordings folder**. See [recording storage](docs/getting_started.md#recording-storage) for configuration and moving older sessions.
 
 ## Flagship Sim & Extensibility
-- **Flagship adapter:** Richard Burns Rally (NGP / RallySimFans) UDP telemetry (`:6776`, plus built-in UDP relay forwarder for SimHub & dashboards)
+- **Live adapter:** ReRBR and Richard Burns Rally (NGP / RallySimFans) share the same UDP telemetry format (`:6776`, plus built-in UDP relay forwarder for SimHub & dashboards)
 - **Built for multi-sim growth:** Normalized `sim-telemetry` architecture ready for DiRT Rally 2.0, EA SPORTS WRC, Assetto Corsa, BeamNG, and more
 
 ## Key Features

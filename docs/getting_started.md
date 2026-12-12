@@ -1,6 +1,6 @@
 # First Run & Troubleshooting
 
-StagePulse currently supports **Richard Burns Rally with NGP**, including RallySimFans. Start with a DualSense or DualSense Edge over **USB** for 4-channel procedural audio haptics. DSX is optional for this setup.
+StagePulse supports **ReRBR** and **Richard Burns Rally with NGP**, including RallySimFans. Start with a DualSense or DualSense Edge over **USB** for 4-channel procedural audio haptics. DSX is optional for this setup.
 
 ## 1. Install or build, then launch
 
@@ -27,7 +27,17 @@ If building from source, launch the compiled binary directly (recordings are sto
 
 Leave your normal speakers/headphones as the desktop audio output. StagePulse selects the controller's haptic audio endpoint separately.
 
-## 2. Enable RBR telemetry
+## 2. Enable live telemetry
+
+### ReRBR
+
+In the ReRBR launcher, open **Settings → Telemetry**, enable **Send NGP telemetry**, and set **Address** to `127.0.0.1:6776`. For a command-line drive, pass `--telemetry-udp 127.0.0.1:6776` to `rbr-standalone --live`.
+
+Start a live drive. ReRBR sends the same 664-byte NGP packets as original RBR during driving. The stream stops during pause and at the end of the drive. ReRBR replay playback sends no packets. To revisit a drive in StagePulse, record it live and open the resulting `.simrec` in Session Replay.
+
+StagePulse estimates wheel speed and surfaces from UDP. ReRBR does not supply the optional RBR plugin's raw steering torque, wheel angular velocities or surface IDs. Skip the DLL installation.
+
+### RallySimFans and other NGP installations
 
 Close RBR before changing launcher settings. In **RSF Launcher**, enable **Advanced options** if necessary, open **Telemetry**, and enable **UDP Telemetry** with:
 
@@ -38,9 +48,11 @@ Close RBR before changing launcher settings. In **RSF Launcher**, enable **Advan
 
 These are the launcher settings documented by the [RBR UDP telemetry logger](https://github.com/mika-n/RBRUDPTelemetryLogger). Use the launcher controls; do not manually edit `RichardBurnsRally.ini`. Other NGP distributions need the equivalent UDP telemetry output enabled through their supported configuration interface. Unmodified RBR does not provide this NGP stream.
 
-In StagePulse, open **Overlay & Diagnostics** and find **RBR NGP UDP & Relay Forwarder**. Leave **Listen Port** at `6776`, leave relay targets empty initially, and click **Apply UDP / Relay**. The card should show **Listening on UDP port 6776**. This means the socket is ready; live telemetry starts when you enter a stage.
+### StagePulse settings for either game
 
-Only one application should listen on this port. To also feed SimHub or a dashboard, keep RBR sending to StagePulse on `6776`, configure the other application to listen on a different port (for example `6778`), and set StagePulse's **Relay Targets (CSV)** to `127.0.0.1:6778`. Separate multiple targets with commas. Never relay back to StagePulse's own listen port.
+In StagePulse, open **Overlay & Diagnostics** and find **RBR / ReRBR UDP & Relay**. Leave **Listen Port** at `6776`, leave relay targets empty initially, and click **Apply UDP / Relay**. The card should show **Listening on UDP port 6776**. This means the socket is ready; live telemetry starts when you enter a stage.
+
+Only one application should listen on this port. To also feed SimHub or a dashboard, keep the game sending to StagePulse on `6776`, configure the other application to listen on a different port (for example `6778`), and set StagePulse's **Relay Targets (CSV)** to `127.0.0.1:6778`. Separate multiple targets with commas. Never relay back to StagePulse's own listen port.
 
 If applying a new port fails, StagePulse displays the error and continues listening on its previous port. If the initial port is occupied, free it or choose an unused port in both the launcher and StagePulse, then click **Apply UDP / Relay** again.
 
@@ -67,15 +79,15 @@ Use your desktop's audio settings or `pavucontrol` to select the controller's **
 
 Open **Tactile Tuning** and start with a modest master gain. In **Bench & IMU Calibration**, try **FL Lock** and **RR Spin** under **Instant Wheel-Slip Pulses**. The controller should vibrate and the VCM meters should respond. Press **Stop** after testing. A responding meter alone confirms synthesis; feeling the pulse also confirms the audio route.
 
-Return to **Live Telemetry**, select **Richard Burns Rally (NGP)** as the source, then start an RBR stage. Speed, gear, wheel slip, and suspension readings should update while driving. The optional FFB bridge below is not required for this test.
+Return to **Live Telemetry**, select **RBR (NGP) / ReRBR** as the source, then start a live stage. Speed, wheel slip, and suspension readings should update while driving. The optional FFB bridge below is not required for this test.
 
-Enable **HUD Overlay** if desired. On Windows/X11, use borderless or windowed RBR. Linux compositors with `wlr-layer-shell` use the native overlay; GNOME uses the viewport fallback, whose fullscreen placement/click-through behavior depends on the desktop. If the HUD is hidden, check RBR detection and **Hide When No RBR** in the overlay settings.
+Enable **HUD Overlay** if desired. On Windows/X11, use borderless or windowed RBR. Linux compositors with `wlr-layer-shell` use the native overlay; GNOME uses the viewport fallback, whose fullscreen placement/click-through behavior depends on the desktop. If the HUD is hidden, check RBR detection and **Auto-Hide When No RBR / ReRBR Game Window** in the overlay settings.
 
 Click **Save Config** to persist your choices. Settings live in the OS user config directory; the save confirmation shows the exact path. Linux normally uses `~/.config/stagepulse/config.toml`; Windows uses `%APPDATA%\Detoii\StagePulse\config\config.toml`.
 
 ### Recording storage
 
-Recording is optional: under **Overlay & Diagnostics → Recording & Replay**, enable **Auto-record live RBR runs** or use **Record .simrec Session**. Sessions and their `.imu.csv` / `.ffb.csv` sidecars use these default folders, independently of the launch directory:
+Recording is optional: under **Overlay & Diagnostics → Recording & Replay**, enable **Auto-record live runs** or use **Record .simrec Session**. Sessions and their `.imu.csv` / `.ffb.csv` sidecars use these default folders, independently of the launch directory:
 
 | OS | Default recordings directory |
 |---|---|
@@ -125,7 +137,7 @@ On Windows **DSX 3.2 Beta (`3.2.0.13+`)**, set DSX's virtual controller mode to 
 
 For current hardware/OS/DSX test coverage, see the [Tested Compatibility Matrix](compatibility_matrix.md).
 
-## 6. Optional FFB/wheel bridge
+## 6. Optional FFB/wheel bridge (original RBR only)
 
 The passive **32-bit** `StagePulse Plugin.dll` adds raw FFB, continuous wheel angular velocity, and per-wheel surface IDs. Pure NGP UDP works without it.
 

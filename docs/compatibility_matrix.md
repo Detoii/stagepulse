@@ -70,6 +70,8 @@ It intentionally separates **measured hardware verification** from **CI/unit cov
 
 | Component | OS / Environment | Status | Evidence & Notes |
 |---|---|---|---|
+| **ReRBR NGP UDP (664 B)** | Native Linux | **Live Verified (Partial)** | Headless `rbr-standalone --live --pilot autopilot --frames -` over loopback with the Subaru Impreza GC8 555 GrpA. StagePulse received 38,114 consecutive packets on `track-11_O` and 16,114 on `track-20_N`, with wheel slip, suspension and impacts. HUD detection has unit coverage. Interactive viewer testing remains open. |
+| **ReRBR NGP UDP (664 B)** | Windows | **Untested (Acceptance Required)** | The app passed `cargo check` for the Windows GNU target. Confirm the HUD follows `viewer.exe` during a live drive. |
 | **RBR NGP UDP (`:6776`, 664 B) + UDP Relay Forwarder** | Linux (Proton/Wine) | **HIL Verified** | Validated across 22+ local `.simrec` recordings and live stages; live port reconfiguration & busy-port error retention unit-tested (`runtime.rs`). |
 | **RBR NGP UDP (`:6776`) + UDP Relay Forwarder** | Windows (Native RBR/RSF) | **Live Verified (Partial)** | Live Windows RBR NGP UDP (`:6776`) multi-stage runs verified; live SimHub UDP relay forwarding pass pending. |
 | **Optional `StagePulse Plugin.dll` (`SPFB` v2 `:6777`, 32-bit DLL)** | Linux (Proton/Wine) | **HIL Verified** | Paired `.simrec` + `.ffb.csv` recordings validate continuous wheel omega, FFB stiffness drop, and per-wheel surface IDs (`docs/rbr_ffb_and_lateral_dynamics.md`). |

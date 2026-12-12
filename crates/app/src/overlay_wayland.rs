@@ -987,9 +987,9 @@ fn resolve_target_output(
     if let Some((_, output, name)) = best_rbr {
         let output_id = output.id();
         let reason = if cfg.target_monitor.is_empty() {
-            "auto: RBR"
+            "auto: RBR / ReRBR"
         } else {
-            "fallback: RBR"
+            "fallback: RBR / ReRBR"
         };
         return Some(ResolvedTarget {
             output,
@@ -1006,9 +1006,9 @@ fn resolve_target_output(
             .find(|(_, info)| output_display_name(info) == rbr_out_name)
         {
             let reason = if cfg.target_monitor.is_empty() {
-                "auto: RBR"
+                "auto: RBR / ReRBR"
             } else {
-                "fallback: RBR"
+                "fallback: RBR / ReRBR"
             };
             return Some(ResolvedTarget {
                 output: out.clone(),
@@ -1622,6 +1622,17 @@ mod tests {
         raw.extend_from_slice(&2u32.to_ne_bytes()); // activated
         raw.extend_from_slice(&3u32.to_ne_bytes()); // fullscreen
         assert_eq!(parse_toplevel_state(&raw), (false, true, true));
+    }
+
+    #[test]
+    fn rerbr_hud_follows_the_viewer_even_when_the_launcher_is_focused() {
+        let sample = r#"[
+            {"app_id":"rerbr","title":"ReRBR 0.1.0","output":"DP-1","focused":true},
+            {"app_id":"rerbr","title":"ReRBR","output":"DP-2"}
+        ]"#;
+        let info = parse_zoolander_clients_rbr_info(sample).unwrap();
+        assert!(info.game_window_present);
+        assert_eq!(info.output.as_deref(), Some("DP-2"));
     }
 
     #[test]

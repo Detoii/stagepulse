@@ -14,7 +14,7 @@ impl GameId {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::SyntheticBench => "Test Bench",
-            Self::RbrNgp => "Richard Burns Rally (NGP)",
+            Self::RbrNgp => "RBR (NGP) / ReRBR",
             Self::ReplayFile => "Session Replay (.simrec)",
         }
     }

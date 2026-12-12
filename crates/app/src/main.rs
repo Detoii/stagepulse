@@ -1465,7 +1465,7 @@ fn run_self_check() {
                 println!("Wayland layer-shell    : SUPPORTED (Layer::Overlay click-through ready)");
                 println!("Wayland auto target    : {}", diag.active_target);
                 println!(
-                    "RBR game window        : {}",
+                    "RBR / ReRBR window     : {}",
                     if diag.rbr_window_present {
                         "detected"
                     } else {
@@ -1479,7 +1479,7 @@ fn run_self_check() {
             None => {
                 println!("Wayland layer-shell    : unavailable (will use viewport fallback)");
                 println!(
-                    "RBR game window        : {}",
+                    "RBR / ReRBR window     : {}",
                     if rbr_window::probe_now() {
                         "detected"
                     } else {
@@ -1501,7 +1501,7 @@ fn run_self_check() {
             }
         );
         println!(
-            "RBR game window        : {}",
+            "RBR / ReRBR window     : {}",
             if rbr_window::probe_now() {
                 "detected"
             } else {

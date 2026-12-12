@@ -55,7 +55,7 @@ After Rust edits, run `cargo fmt --all` before repeating these checks. CI and re
 
 The binary is `target\release\stagepulse.exe`. Recordings and their `.imu.csv` / `.ffb.csv` sidecars default to `%LOCALAPPDATA%\Detoii\StagePulse\data\recordings`, independently of the launch directory. Under **Overlay & Diagnostics → Recording & Replay**, enter an absolute folder path and click **Apply Folder**, then **Save Config**, or use **Open recordings folder** to find your sessions. See [recording storage](getting_started.md#recording-storage) for the `recordings_dir` setting, restoring the default, and moving older files. Recording files remain gitignored if you keep them in the checkout.
 
-Some additional regression checks validate against local, ignored `recordings\*.simrec` files and skip when those files are absent. Continue with the [first-run guide](getting_started.md) for controller/audio setup, RSF telemetry, and a bench test before driving.
+Some additional regression checks validate against local, ignored `recordings\*.simrec` files and skip when those files are absent. Continue with the [first-run guide](getting_started.md) for controller/audio setup, ReRBR or RSF telemetry, and a bench test before driving.
 
 ## 3. Headless diagnostics & HIL
 
@@ -78,9 +78,13 @@ $recordingsDir = Join-Path $env:LOCALAPPDATA 'Detoii\StagePulse\data\recordings'
 
 The first two HIL commands write `hil_dsx_verify.csv` and the `hil_lab\` subfolder, respectively. Explicit CLI paths are used as supplied; relative paths resolve from PowerShell's working directory.
 
-## 4. RBR setup
+## 4. RBR and ReRBR setup
 
-1. In RSF Launcher, enable **Advanced options**, open **Telemetry**, and enable **UDP Telemetry** with IP **127.0.0.1** and port **6776**. Follow the [first-run guide](getting_started.md#2-enable-rbr-telemetry) to check the StagePulse listen port and share telemetry with other apps.
+For ReRBR, enable **Settings → Telemetry → Send NGP telemetry** at `127.0.0.1:6776` and start a live drive. Skip the plugin.
+
+For original RBR with RallySimFans
+
+1. In RSF Launcher, enable **Advanced options**, open **Telemetry**, and enable **UDP Telemetry** with IP **127.0.0.1** and port **6776**. Follow the [first-run guide](getting_started.md#2-enable-live-telemetry) to check the StagePulse listen port and share telemetry with other apps.
 2. Optional FFB bridge: copy `plugins\rbr-stagepulse\dist\StagePulse Plugin.dll` into RBR's `Plugins\` folder. RBR is a 32-bit process, so this DLL **must be 32-bit**. The plugin serves `127.0.0.1:6777`.
 3. Use the launcher controls; do not manually edit `RichardBurnsRally.ini`.
 

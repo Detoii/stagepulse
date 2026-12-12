@@ -1090,7 +1090,7 @@ fn draw_diagnostics_tab(
                 let (vis_text, vis_col) = if view.hud_visible {
                     ("HUD Visibility: Visible", PALETTE.ok)
                 } else if hud_cfg.hide_when_no_rbr && !view.hud_rbr_detected {
-                    ("HUD Visibility: Hidden (no RBR game window)", PALETTE.warn)
+                    ("HUD Visibility: Hidden (no RBR / ReRBR game window)", PALETTE.warn)
                 } else {
                     ("HUD Visibility: Starting…", PALETTE.text_muted)
                 };
@@ -1101,7 +1101,7 @@ fn draw_diagnostics_tab(
             ui.space_group();
             if !view.hud_monitors.is_empty() || !hud_cfg.target_monitor.is_empty() {
                 let selected_label = if hud_cfg.target_monitor.is_empty() {
-                    "Auto (Follow RBR)".to_string()
+                    "Auto (Follow RBR / ReRBR)".to_string()
                 } else {
                     view.hud_monitors
                         .iter()
@@ -1115,7 +1115,7 @@ fn draw_diagnostics_tab(
                         ui.selectable_value(
                             &mut hud_cfg.target_monitor,
                             String::new(),
-                            "Auto (Follow RBR)",
+                            "Auto (Follow RBR / ReRBR)",
                         );
                         for mon in view.hud_monitors {
                             ui.selectable_value(
@@ -1161,7 +1161,7 @@ fn draw_diagnostics_tab(
             );
             ui.toggle_switch(
                 &mut hud_cfg.hide_when_no_rbr,
-                "Auto-Hide When No RBR Game Window",
+                "Auto-Hide When No RBR / ReRBR Game Window",
             );
             ui.toggle_switch(
                 &mut hud_cfg.blink_on_show,
@@ -1329,7 +1329,7 @@ fn draw_diagnostics_tab(
         });
 
         right.space_group();
-        right.card("RBR NGP UDP & Relay Forwarder", |ui| {
+        right.card("RBR / ReRBR UDP & Relay", |ui| {
             if let Some(error) = view.rbr_udp_error {
                 ui.callout(CalloutKind::Warning, error);
             }
@@ -1337,6 +1337,11 @@ fn draw_diagnostics_tab(
                 Some(port) => format!("Listening on UDP port {port}"),
                 None => "UDP receiver unavailable".to_string(),
             });
+            if let Some(port) = view.rbr_udp_listen_port {
+                ui.muted_label(&format!(
+                    "ReRBR Settings → Telemetry → Send NGP telemetry to 127.0.0.1:{port}. Start a live drive."
+                ));
+            }
             ui.horizontal(|ui| {
                 ui.label("Listen Port:");
                 ui.add(egui::DragValue::new(view.udp_port).range(1024..=65535));
@@ -1357,7 +1362,7 @@ fn draw_diagnostics_tab(
                 }
             });
             ui.muted_label(&format!(
-                "FFB / Wheel-Omega Bridge: {} (drop StagePulse Plugin.dll in RBR/Plugins/ for zero-latency omega + raw FFB on :6777)",
+                "FFB / Wheel-Omega Bridge: {}. Original RBR only. ReRBR uses UDP estimates without the plugin.",
                 view.rbr_ffb_source.short_label()
             ));
         });
@@ -1405,7 +1410,7 @@ fn draw_diagnostics_tab(
             if ui
                 .toggle_switch(
                     view.auto_record_live,
-                    "Auto-record live RBR runs (splits on stage change / 5s idle)",
+                    "Auto-record live runs (splits on stage change / 5s idle)",
                 )
                 .changed()
             {

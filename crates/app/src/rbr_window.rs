@@ -7,14 +7,72 @@ use std::time::{Duration, Instant};
 
 const PROBE_INTERVAL: Duration = Duration::from_millis(400);
 
-/// Returns `true` if the window metadata identifies the Richard Burns Rally game window
-/// (excluding RSF Launcher and unrelated windows such as StagePulse or workspace folders).
+fn app_basename(app_id: &str) -> &str {
+    app_id.rsplit(['/', '\\']).next().unwrap_or(app_id).trim()
+}
+
+fn is_wrapper_or_empty(base_lower: &str) -> bool {
+    base_lower.is_empty()
+        || base_lower.starts_with("steam_app_")
+        || base_lower == "steam"
+        || base_lower == "wine"
+        || base_lower.starts_with("wine-")
+        || base_lower.starts_with("wine64")
+        || base_lower.starts_with("proton")
+        || base_lower == "gamescope"
+        || base_lower == "explorer.exe"
+        || base_lower == "lutris"
+        || base_lower == "heroic"
+}
+
+fn is_classic_rbr_binary(base_lower: &str) -> bool {
+    (base_lower.contains("richardburnsrally") || base_lower.contains("rbr_sse"))
+        && !base_lower.contains("launcher")
+}
+
+fn is_classic_rbr_title(ttl_lower: &str) -> bool {
+    let ttl = ttl_lower.trim();
+    if ttl == "richard burns rally" {
+        return true;
+    }
+    if let Some(rest) = ttl.strip_prefix("richard burns rally") {
+        let is_delim = rest.starts_with([' ', '-', '(', ':']);
+        let looks_like_browser_or_tool = rest.contains("zen browser")
+            || rest.contains("firefox")
+            || rest.contains("chrome")
+            || rest.contains("chromium")
+            || rest.contains("microsoft edge")
+            || rest.contains("brave")
+            || rest.contains("vivaldi")
+            || rest.contains("opera")
+            || rest.contains("librewolf")
+            || rest.contains("youtube")
+            || rest.contains("github")
+            || rest.contains("google search")
+            || rest.contains("antigravity")
+            || rest.contains("visual studio");
+        return is_delim && !looks_like_browser_or_tool;
+    }
+    false
+}
+
+/// Returns `true` if the window metadata identifies a Richard Burns Rally game window
+/// (excluding RSF Launcher, browsers, editors, and unrelated tools).
 pub fn is_rbr_game_window(app_id: &str, title: &str) -> bool {
-    let app = app_id.to_ascii_lowercase();
+    let base = app_basename(app_id).to_ascii_lowercase();
     let ttl = title.to_ascii_lowercase();
-    app.contains("richardburnsrally")
-        || app.contains("rbr_sse")
-        || ttl.contains("richard burns rally")
+    if is_classic_rbr_binary(&base) {
+        return true;
+    }
+    is_wrapper_or_empty(&base) && is_classic_rbr_title(&ttl)
+}
+
+/// Returns `true` if the window metadata identifies the RSF Launcher window
+/// (used for low-priority monitor placement fallback, never treated as an active game window).
+pub fn is_rbr_launcher_window(app_id: &str, title: &str) -> bool {
+    let base = app_basename(app_id).to_ascii_lowercase();
+    let ttl = title.trim().to_ascii_lowercase();
+    base.contains("rsf_launcher") || (is_wrapper_or_empty(&base) && ttl.starts_with("rsf launcher"))
 }
 
 /// Throttled fallback probe for detecting whether RBR is currently open when native
@@ -53,6 +111,21 @@ pub fn probe_now() -> bool {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn is_rbr_process_cmdline(raw: &[u8]) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let Some(argv0) = raw
+        .split(|&b| b == 0)
+        .find(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).to_ascii_lowercase())
+    else {
+        return false;
+    };
+    is_classic_rbr_binary(app_basename(&argv0))
+}
+
 #[cfg(target_os = "linux")]
 fn detect_rbr_process_linux() -> bool {
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -69,11 +142,7 @@ fn detect_rbr_process_linux() -> bool {
         let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
             continue;
         };
-        if raw.is_empty() {
-            continue;
-        }
-        let lower = String::from_utf8_lossy(&raw).to_ascii_lowercase();
-        if lower.contains("richardburnsrally") || lower.contains("rbr_sse") {
+        if is_rbr_process_cmdline(&raw) {
             return true;
         }
     }
@@ -141,18 +210,15 @@ fn detect_rbr_window_windows() -> bool {
             }
         }
 
-        let matched = if let Some(exe) = exe_name {
-            is_rbr_game_window(&exe, "")
+        let mut title_buf = [0u16; 256];
+        let n = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+        let title = if n > 0 {
+            String::from_utf16_lossy(&title_buf[..n as usize]).into_owned()
         } else {
-            let mut title_buf = [0u16; 256];
-            let n = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
-            if n > 0 {
-                let title = String::from_utf16_lossy(&title_buf[..n as usize]);
-                is_rbr_game_window("", &title)
-            } else {
-                false
-            }
+            String::new()
         };
+
+        let matched = is_rbr_game_window(exe_name.as_deref().unwrap_or(""), &title);
 
         if matched {
             let found = unsafe { &mut *(lparam as *mut bool) };
@@ -174,7 +240,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matches_rbr_game_windows_and_rejects_launcher_and_tools() {
+    fn matches_rbr_game_windows_and_rejects_launchers_browsers_and_tools() {
+        // Classic RBR / RSF
         assert!(is_rbr_game_window(
             "richardburnsrally_sse.exe",
             "Richard Burns Rally - DirectX9"
@@ -188,9 +255,42 @@ mod tests {
             ""
         ));
 
+        // Launchers & unrelated apps/browsers
         assert!(!is_rbr_game_window("rsf_launcher.exe", "RSF Launcher"));
+        assert!(!is_rbr_game_window(
+            "C:\\Games\\RichardBurnsRally\\RSF_Launcher.exe",
+            "RSF Launcher"
+        ));
         assert!(!is_rbr_game_window("steam_app_default", "RSF Launcher"));
         assert!(!is_rbr_game_window("stagepulse", "StagePulse"));
         assert!(!is_rbr_game_window("antigravity", "RBR HUD Blink and Hide"));
+        assert!(!is_rbr_game_window(
+            "zen",
+            "Richard Burns Rally - YouTube — Zen Browser"
+        ));
+        assert!(!is_rbr_game_window(
+            "",
+            "Richard Burns Rally - YouTube — Zen Browser"
+        ));
+
+        // Launcher helper
+        assert!(is_rbr_launcher_window("rsf_launcher.exe", "RSF Launcher"));
+        assert!(!is_rbr_launcher_window(
+            "zen",
+            "Richard Burns Rally — Zen Browser"
+        ));
+    }
+
+    #[test]
+    fn linux_cmdline_probe_distinguishes_game_from_launcher_and_tools() {
+        assert!(is_rbr_process_cmdline(
+            b"Z:\\Games\\RBR\\RichardBurnsRally_SSE.exe\0"
+        ));
+        assert!(!is_rbr_process_cmdline(
+            b"Z:\\Games\\RBR\\RSF_Launcher.exe\0"
+        ));
+        assert!(!is_rbr_process_cmdline(
+            b"cat\0/home/detoi/RichardBurnsRally/notes.txt\0"
+        ));
     }
 }

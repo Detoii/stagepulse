@@ -3,6 +3,10 @@ Copyright (c) 2026 Detoi
 
 StagePulse is licensed under the BSD 3-Clause License. See LICENSE.
 Third-party dependencies and materials retain their respective licenses.
+See THIRD-PARTY-NOTICES.txt in application distributions for dependency and
+font licenses, copyright notices and MPL-2.0 source downloads. To generate
+this file from a checkout, run packaging/notices.py with Python 3.9+ and
+the argument linux or windows.
 
 Works with DSX.
 This project implements a client for the DSX Mod System protocol (DSX.Mod.v1 and

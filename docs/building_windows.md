@@ -94,7 +94,7 @@ zig cc -target x86-windows-gnu -shared -O2 -s -Wall -Wextra -o "dist\StagePulse 
 
 ### Packaging Windows releases locally
 
-Run the packaging script from the repository root using PowerShell 7 (`pwsh`). It needs the plugin DLL from the previous step, a path supplied with `-PluginDllPath`, or Zig on `PATH` to build it automatically.
+Run the packaging script from the repository root using PowerShell 7 (`pwsh`) with Cargo and Python 3.9+ (`python`) on `PATH`. Both packages include `THIRD-PARTY-NOTICES.txt` alongside the executable. It needs the plugin DLL from the previous step, a path supplied with `-PluginDllPath`, or Zig on `PATH` to build it automatically.
 
 To build the portable `.zip` and (when Inno Setup 6 is installed) the `StagePulse-*-windows-x86_64-setup.exe` installer into `dist\windows\`:
 

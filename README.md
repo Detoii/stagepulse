@@ -69,4 +69,4 @@ To browse the Rust API, run `cargo doc --locked --workspace --no-deps` and open 
 
 ## License
 
-[BSD 3-Clause](LICENSE) · Copyright © 2026 Detoi. Third-party materials retain their respective licenses. See [NOTICE](NOTICE) for DSX protocol attribution.
+[BSD 3-Clause](LICENSE) · Copyright © 2026 Detoi. Third-party materials retain their respective licenses. See [NOTICE](NOTICE) for DSX protocol attribution. Application packages include `THIRD-PARTY-NOTICES.txt` with dependency and font licenses and links to MPL source archives.

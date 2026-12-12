@@ -69,6 +69,8 @@ This produces `plugins/rbr-stagepulse/dist/StagePulse Plugin.dll`. With RBR clos
 
 ## Packaging Linux releases locally
 
+Packaging requires Python 3.9+ and Cargo. The script generates `THIRD-PARTY-NOTICES.txt` from the locked Linux dependencies and installs it under `/usr/share/licenses/stagepulse/` in each package. It also creates `StagePulse-<version>-rbr-plugin.zip` with the DLL and its BSD license.
+
 The packaging script builds the plugin with Zig or MinGW-w64 if the DLL is missing. With `nfpm` and `appimagetool` available (or using `--skip-nfpm` / `--skip-appimage`), you can build `.deb`, `.rpm`, `.pkg.tar.zst`, and `.AppImage` artifacts into `dist/linux/`:
 
 ```bash

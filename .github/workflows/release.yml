@@ -36,7 +36,7 @@ jobs:
           apt-get install -y --no-install-recommends \
             build-essential ca-certificates curl file git pkg-config \
             libclang-dev libpipewire-0.3-dev libudev-dev libwayland-dev libxkbcommon-dev \
-            gcc-mingw-w64-i686 zsync
+            gcc-mingw-w64-i686 zsync python3 libarchive-tools
 
       - uses: actions/checkout@v4
 
@@ -102,11 +102,14 @@ jobs:
           export APPIMAGE_RUNTIME_FILE="${RUNNER_TEMP}/pkg-tools/runtime-x86_64"
           bash packaging/linux/build-packages.sh --version "${{ steps.version.outputs.version }}"
 
-      - name: Upload RBR plugin DLL for Windows job
+      - name: Verify Linux notices and standalone plugin ZIP
+        run: bash packaging/linux/verify-notices.sh
+
+      - name: Upload licensed plugin ZIP for Windows job
         uses: actions/upload-artifact@v4
         with:
-          name: rbr-plugin-dll
-          path: 'plugins/rbr-stagepulse/dist/StagePulse Plugin.dll'
+          name: rbr-plugin-zip
+          path: 'dist/linux/*-rbr-plugin.zip'
           if-no-files-found: error
 
       - name: Upload Linux release assets
@@ -116,6 +119,7 @@ jobs:
           path: |
             dist/linux/*
             !dist/linux/SHA256SUMS.txt
+            !dist/linux/*.dll
           if-no-files-found: error
 
   build-windows:
@@ -131,11 +135,15 @@ jobs:
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
-      - name: Download 32-bit RBR plugin DLL
+      - name: Download licensed plugin ZIP
         uses: actions/download-artifact@v4
         with:
-          name: rbr-plugin-dll
-          path: plugins/rbr-stagepulse/dist
+          name: rbr-plugin-zip
+          path: plugin-archive
+
+      - name: Extract 32-bit RBR plugin
+        shell: pwsh
+        run: Expand-Archive -Path "plugin-archive/*-rbr-plugin.zip" -DestinationPath "plugins/rbr-stagepulse/dist"
 
       - name: Run workspace tests
         run: cargo test --locked --workspace
@@ -160,6 +168,24 @@ jobs:
         run: |
           pwsh -NoProfile -File packaging/windows/build-packages.ps1 -Version "${{ needs.build-linux.outputs.version }}"
 
+      - name: Verify portable and installed notices
+        shell: pwsh
+        run: |
+          $name = "THIRD-PARTY-NOTICES.txt"
+          $expected = (Get-FileHash "target/windows/$name").Hash
+          $portable = Join-Path $env:RUNNER_TEMP "portable"
+          Expand-Archive -Path "dist/windows/*.zip" -DestinationPath $portable
+          $installed = Join-Path $env:RUNNER_TEMP "installed"
+          $setup = (Get-Item "dist/windows/*-setup.exe").FullName
+          $argsList = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="' + $installed + '"'
+          $process = Start-Process $setup -ArgumentList $argsList -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Installer verification failed" }
+          foreach ($path in @("$portable/*/$name", "$installed/$name")) {
+            if ((Get-FileHash $path -ErrorAction Stop).Hash -ne $expected) {
+              throw "Missing or incorrect notices at $path"
+            }
+          }
+
       - name: Upload Windows release assets
         uses: actions/upload-artifact@v4
         with:
@@ -175,6 +201,13 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - name: Check out public beta notes
+        if: github.ref_name == 'v0.1.0'
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: docs/releases
+          persist-credentials: false
+
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -203,12 +236,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if [[ "$GITHUB_REF_NAME" == "v0.1.0" ]]; then
+            exec gh release create "$GITHUB_REF_NAME" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft --prerelease \
+              --title "StagePulse ${GITHUB_REF_NAME} Public Beta" \
+              --notes-file "docs/releases/${GITHUB_REF_NAME}.md"
+          fi
+
           cat > release-notes.md << 'EOF'
           ### Downloads
           - **Windows:** `StagePulse-*-windows-x86_64-setup.exe` (installer with optional RBR plugin copy) or `StagePulse-*-windows-x86_64.zip` (portable).
           - **Linux (AppImage):** `StagePulse-*-x86_64.AppImage` supports distros such as Arch, SteamOS, and Bazzite. The host baseline is glibc 2.36+ and PipeWire 0.3.50+. It supports automatic delta updates in **Gear Lever** (leave **Source** set to **Default**) and **AppImageUpdate**.
           - **Linux (native packages):** `.deb` (Debian 12+, Ubuntu 24.04+, Mint 22+, or Pop!_OS 24.04+), `.rpm` (Fedora/Nobara/openSUSE), and `.pkg.tar.zst` (Arch/CachyOS/EndeavourOS via `sudo pacman -U`). Native packages automatically install the DualSense udev rules, desktop entry, and `/usr/share/stagepulse/StagePulse Plugin.dll`.
-          - **Optional 32-bit RBR FFB plugin:** `StagePulse Plugin.dll` is bundled in the Windows/Linux packages and also attached standalone above for manual copy into RBR's `Plugins/` folder.
+          - **Optional 32-bit RBR FFB plugin:** `StagePulse Plugin.dll` is bundled in the Windows/Linux packages and also available in `StagePulse-*-rbr-plugin.zip` with its license. Extract the DLL into RBR's `Plugins/` folder.
 
           Verify downloads with `SHA256SUMS.txt` or GitHub Artifact Attestations. See [First Run & Troubleshooting](https://github.com/Detoii/StagePulse/blob/main/docs/getting_started.md) for setup instructions.
           EOF

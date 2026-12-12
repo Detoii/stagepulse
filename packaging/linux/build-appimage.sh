@@ -59,6 +59,11 @@ install -m 0644 "${REPO_ROOT}/packaging/stagepulse.png" "${APPDIR}/usr/share/ico
 ln -s "stagepulse.png" "${APPDIR}/.DirIcon"
 install -m 0644 "${SCRIPT_DIR}/stagepulse.metainfo.xml" "${APPDIR}/usr/share/metainfo/stagepulse.metainfo.xml"
 install -m 0644 "${REPO_ROOT}/packaging/70-stagepulse-dualsense.rules" "${APPDIR}/usr/share/stagepulse/70-stagepulse-dualsense.rules"
+if [[ -z "${STAGEPULSE_NOTICES:-}" ]]; then
+    python3 "${REPO_ROOT}/packaging/notices.py" linux
+    STAGEPULSE_NOTICES="${REPO_ROOT}/target/linux/THIRD-PARTY-NOTICES.txt"
+fi
+install -m 0644 "${STAGEPULSE_NOTICES}" "${APPDIR}/usr/share/licenses/stagepulse/THIRD-PARTY-NOTICES.txt"
 install -m 0644 "${REPO_ROOT}/LICENSE" "${APPDIR}/usr/share/licenses/stagepulse/LICENSE"
 install -m 0644 "${REPO_ROOT}/NOTICE" "${APPDIR}/usr/share/licenses/stagepulse/NOTICE"
 

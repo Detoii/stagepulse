@@ -72,6 +72,9 @@ if (-not (Test-Path $DefaultPluginDll)) {
 
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 
+python (Join-Path $RepoRoot "packaging\notices.py") windows
+if ($LASTEXITCODE -ne 0) { throw "Third-party notice generation failed" }
+
 # 1. Portable ZIP
 $BundleName = "StagePulse-$Version-windows-x86_64"
 $StageRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("stagepulse-pkg-" + [guid]::NewGuid().ToString("N"))
@@ -84,6 +87,7 @@ try {
     Copy-Item -Force $DefaultPluginDll (Join-Path $StageDir "rbr-plugin\StagePulse Plugin.dll")
     Copy-Item -Force (Join-Path $RepoRoot "LICENSE") (Join-Path $StageDir "LICENSE")
     Copy-Item -Force (Join-Path $RepoRoot "NOTICE") (Join-Path $StageDir "NOTICE")
+    Copy-Item -Force (Join-Path $RepoRoot "target\windows\THIRD-PARTY-NOTICES.txt") $StageDir
     Copy-Item -Force (Join-Path $ScriptDir "README.txt") (Join-Path $StageDir "README.txt")
 
     if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }

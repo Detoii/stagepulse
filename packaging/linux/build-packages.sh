@@ -4,7 +4,7 @@ set -euo pipefail
 # Builds Linux distribution artifacts for StagePulse into dist/linux/:
 #   - .deb, .rpm, .pkg.tar.zst (via nfpm)
 #   - .AppImage (via packaging/linux/build-appimage.sh)
-#   - standalone StagePulse Plugin.dll and udev rules
+#   - standalone RBR plugin ZIP and udev rules
 #   - SHA256SUMS.txt
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -71,6 +71,7 @@ if [[ ! -f "${PLUGIN_DLL}" ]]; then
 fi
 
 mkdir -p "${OUT_DIR}"
+python3 packaging/notices.py linux
 
 if [[ "${SKIP_NFPM}" -eq 0 ]]; then
     if ! command -v "${NFPM_BIN}" >/dev/null 2>&1 && [[ ! -x "${NFPM_BIN}" ]]; then
@@ -89,11 +90,14 @@ fi
 
 if [[ "${SKIP_APPIMAGE}" -eq 0 ]]; then
     echo "Building AppImage..."
-    OUT_DIR="${OUT_DIR}" STAGEPULSE_VERSION="${STAGEPULSE_VERSION}" \
+    STAGEPULSE_NOTICES="${REPO_ROOT}/target/linux/THIRD-PARTY-NOTICES.txt" \
+        OUT_DIR="${OUT_DIR}" STAGEPULSE_VERSION="${STAGEPULSE_VERSION}" \
         bash "${SCRIPT_DIR}/build-appimage.sh"
 fi
 
-install -m 0644 "${PLUGIN_DLL}" "${OUT_DIR}/StagePulse Plugin.dll"
+# Retire the loose DLL from earlier runs before hashing release assets.
+rm -f "${OUT_DIR}/StagePulse Plugin.dll"
+python3 -m zipfile -c "${OUT_DIR}/StagePulse-${STAGEPULSE_VERSION}-rbr-plugin.zip" "${PLUGIN_DLL}" LICENSE
 install -m 0644 "${REPO_ROOT}/packaging/70-stagepulse-dualsense.rules" "${OUT_DIR}/70-stagepulse-dualsense.rules"
 
 (

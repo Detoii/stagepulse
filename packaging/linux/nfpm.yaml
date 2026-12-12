@@ -83,6 +83,11 @@ contents:
     file_info:
       mode: 0644
 
+  - src: target/linux/THIRD-PARTY-NOTICES.txt
+    dst: /usr/share/licenses/stagepulse/THIRD-PARTY-NOTICES.txt
+    file_info:
+      mode: 0644
+
 scripts:
   postinstall: packaging/linux/postinstall.sh
   postremove: packaging/linux/postremove.sh
